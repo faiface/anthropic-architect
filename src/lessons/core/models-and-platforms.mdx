@@ -1,0 +1,389 @@
+Two decisions get made early in every Claude project, often casually: **which model** (and how hard it should think), and **which door** the system uses to reach it. Both are expensive to get wrong. The wrong model configuration quietly costs 3x what it should, or misses its quality bar on the cases that matter. The wrong platform turns up three months in, when the team discovers that the feature their design depends on doesn't exist on the cloud route procurement already signed for.
+
+This lesson gives you the current lineup, the dials that matter (model tier, thinking and effort), how models are versioned and retired, and a map of where Claude is offered, from chat apps to cloud marketplaces.
+
+<Callout type="mental">
+**Choose a model *configuration* by measured cost per completed task. Choose a *platform* by the constraints you can't change, then verify every feature you need exists there.** Model tier and effort are tuning knobs you revisit with evals. Identity, billing, residency and compliance are fixed constraints that decide which doors are open at all.
+</Callout>
+
+## The lineup (November 2026)
+
+Claude comes in tiers. Higher tiers are more capable on hard reasoning and long-horizon agentic work, and cost more per token. All current models share the same API surface, a **1M-token context window**, and up to **128K output tokens** per request.
+
+| Model | ID | Positioning | Input / output per 1M tokens | Default effort | Thinking |
+|---|---|---|---|---|---|
+| Claude Fable 5.2 | `claude-fable-5-2` | Most capable generally available model: the hardest reasoning and long-running agentic work | $8 / $40 | `high` | Always on |
+| Claude Opus 5.5 | `claude-opus-5-5` | The default workhorse for agentic coding and knowledge work | $4 / $20 | `medium` | Always on |
+| Claude Sonnet 5.5 | `claude-sonnet-5-5` | Balance of speed and capability for everyday coding, agents and high-volume work | $2 / $10 | `high` | On by default; can be turned off |
+| Claude Haiku 5.5 | `claude-haiku-5-5` | Cheapest and fastest: classification, routing, extraction, sub-agent tasks | $0.10 / $0.50 (above 100K-token prompts: $0.50 / $2.50) | `medium` | On by default; can be turned off at lower effort |
+
+<Callout type="warn" title="Prices are illustrative">
+These are list prices from Anthropic's pricing page as of November 2026. They change with every model generation, and modifiers stack on top: prompt caching (reads at a small fraction of input price), batch processing (50% off), fast mode (premium), US-only data residency (1.1x). Check current pricing before you put a number in a business case.
+</Callout>
+
+A few details that matter for architecture:
+
+- **Output costs 5x input** on every current model. Designs that read a lot and write a little are cheap; designs that generate long documents are not.
+- **Haiku 5.5's price steps up for prompts over 100K tokens.** It's priced for short, high-volume calls. Feeding it 300K-token contexts erodes most of its advantage.
+- **Claude Fable 5.2 has a data-retention requirement**: it needs 30-day retention, so organizations on zero data retention can't use it. That's a compliance constraint on model choice, not just a price difference. (A variant, Claude Mythos 5.2, is the same model offered only to organizations verified through Anthropic's access programs.)
+- Older models (Opus 5, Sonnet 5, the 4.x family) are still served, but new work should start on the current ones.
+
+## Choosing a model: capability, latency, cost
+
+The three axes trade against each other, and each workload weights them differently.
+
+| Workload | What dominates | Typical starting point |
+|---|---|---|
+| Interactive copilot, user waiting | Latency (time to first token, total time) and quality | Opus 5.5 at `low`/`medium` effort, or Sonnet 5.5 |
+| Long-running coding or research agent | Quality and task completion | Opus 5.5; Fable 5.2 where evals at higher effort still fall short |
+| High-volume classification, routing, extraction | Cost per item and throughput | Haiku 5.5 or Sonnet 5.5 at `low` effort |
+| Nightly analysis of 100K documents | Cost; latency irrelevant | Whatever passes evals, through the Batch API |
+
+Anthropic's own guidance is to **start with Opus 5.5 for most workloads, tune effort, and move up to Fable only when evals at higher effort still fall short**. That ordering matters: changing effort is a one-line config change that keeps your prompts, caches and behavior profile. Changing models is a migration.
+
+### Measure cost per completed task, not cost per request
+
+Per-token price is the wrong unit. What the business pays for is a **completed task**: a resolved ticket, a merged fix, a correctly extracted invoice. A cheaper model that needs more turns, more retries, or more human cleanup can cost more per outcome.
+
+A hypothetical agentic task, each turn reading 20K input tokens and writing 1K output tokens:
+
+| | Cheaper model ($2 / $10) | Pricier model ($4 / $20) |
+|---|---|---|
+| Cost per turn | $0.04 + $0.01 = $0.05 | $0.08 + $0.02 = $0.10 |
+| Turns to finish | 14 | 6 |
+| Cost per attempt | $0.70 | $0.60 |
+| Success rate | 70% | 92% |
+| **Cost per completed task** | **$1.00** | **$0.65** |
+
+And that ignores the human time spent on the 30% that failed. The numbers are invented; the pattern is common. Anthropic's migration notes for current models report exactly this kind of effect: newer models finishing agentic work in far fewer requests, so cost per task drops even when price per token doesn't.
+
+### Tiering and routing
+
+When traffic is mixed, you don't have to pick one model for everything:
+
+<Diagram
+  caption="A tiered support pipeline: a cheap model handles routing and easy cases; hard cases go to a stronger model; validation failures escalate."
+  chart={`
+flowchart LR
+  T["Incoming ticket"] --> R["Haiku 5.5: classify intent and complexity"]
+  R -->|"simple FAQ"| A["Haiku 5.5: answer from KB"]
+  R -->|"complex or account-specific"| O["Opus 5.5: agent with tools"]
+  A --> V{"Code: validate answer"}
+  V -->|"fails"| O
+  V -->|"passes"| U["Reply to customer"]
+  O --> U
+`}
+/>
+
+Common tiering patterns:
+
+- **Classifier front door:** a Haiku-tier call routes each request to the right handler and model.
+- **Cheap workers, strong orchestrator:** in multi-agent systems, reading-heavy sub-tasks (summarize this file, scan these search results) run on a cheaper model; planning and synthesis stay on the stronger one.
+- **Escalation on failure:** try the cheap path, and escalate when deterministic validation fails or explicit criteria say the case is hard.
+
+Routing isn't free, and the costs are easy to miss:
+
+- The router has its own latency and its own error rate. A misrouted hard case gets a bad answer.
+- **Prompt caches are per model.** Two tiers means two caches to warm, and switching models *within* a conversation starts the cache over and drops the earlier model's thinking. Route per conversation or per task, not turn by turn.
+- Every extra model is another configuration to eval, monitor and migrate.
+
+Before building a cascade, try the simpler move: **the strongest suitable model at a lower effort level.** It often matches the cascade's cost without the routing complexity.
+
+<ExamTip>
+**Evals gate every model change.** If a scenario says a team switched models (to save money, or because a new one was released) and quality complaints followed, the right answer involves running the eval suite on both configurations and comparing quality, latency and cost per task before committing, and rolling back or pinning if needed. "Migrate to the newest model because it's better" and "switch to the cheaper model because the demo looked fine" are both answers the exam marks wrong. Decide on measurements, not vibes.
+</ExamTip>
+
+## Thinking and effort
+
+The previous lessons established what thinking is: reasoning tokens generated before (and, in agent loops, between) visible output. On current models you control it with two things.
+
+**Adaptive thinking** (`thinking: {"type": "adaptive"}`) lets the model decide *whether and how much* to think for each request, based on how hard the request is. It's the only thinking mode on the newest models; the old fixed `budget_tokens` setting returns a 400.
+
+**Effort** (`output_config: {"effort": ...}`) is the dial for how much work the model puts in overall: thinking, but also how much text it writes and how many tool calls it makes in an agent loop. Levels are `low`, `medium`, `high`, `xhigh` and `max`.
+
+| Model | Default effort | Can thinking be turned off? |
+|---|---|---|
+| Fable 5.2 | `high` (thinks before almost every reply at `high` and above) | No. Effort is the only control. |
+| Opus 5.5 | `medium` | No. `{"type": "disabled"}` returns a 400 at every effort level. |
+| Sonnet 5.5 | `high` | Not with `disabled` (400). `{"type": "between_tools"}` at `high` or below turns it off. |
+| Haiku 5.5 | `medium` | `{"type": "disabled"}` is accepted at `high` or below. |
+
+### When to raise or lower effort
+
+- **Start at the default (or `medium`) and sweep the neighbors on your evals.** Effort names don't mean the same amount of thinking across models, so never carry a setting across a migration without re-measuring. Set effort explicitly in code so a changed default doesn't silently change your cost profile.
+- **Go lower** (`low`) for chat, classification, extraction, simple tool tasks and latency-sensitive paths. On long agent runs, watch for the model stopping early or skipping verification at low effort.
+- **Go higher** (`high`, `xhigh`) for hard coding, research and long unattended runs. Reserve `xhigh` and `max` for work where you've *measured* a quality gain; tokens and latency grow quickly at the top.
+- **To get less thinking, lower effort; don't write "think less" in the prompt.** On current models, prose instructions to skip deliberation have little or unreliable effect at medium effort and above. The dial is the control.
+- **Effort is part of the cache key.** Changing top-level effort between requests restarts the prompt cache. A per-message effort change (in beta) adjusts effort for one turn while keeping the cached prefix, which suits sessions that are mostly easy with occasional hard turns.
+
+### Seeing (and paying for) thinking
+
+On current models, thinking display defaults to **omitted**: the response contains `thinking` blocks whose text is empty. The thinking still happened and is **still billed as output tokens**. Set `display: "summarized"` to get a readable summary for logs or a "show reasoning" UI. Raw chains of thought aren't returned.
+
+Two practical rules follow:
+
+- **Size `max_tokens` for thinking plus answer.** Thinking counts toward `max_tokens`. A limit sized for a no-thinking era model truncates replies (`stop_reason: "max_tokens"`).
+- **Pass thinking blocks back unchanged** when you continue a conversation or tool loop. Append the assistant's `content` exactly as returned.
+
+```python title="research_step.py"
+import anthropic
+
+client = anthropic.Anthropic()
+
+with client.messages.stream(
+    model="claude-opus-5-5",
+    max_tokens=64000,                                   # room for thinking + a long answer
+    thinking={"type": "adaptive", "display": "summarized"},
+    output_config={"effort": "high"},                   # explicit, not the default
+    system=ANALYST_INSTRUCTIONS,
+    messages=[{"role": "user", "content": question_with_documents}],
+) as stream:
+    for text in stream.text_stream:
+        print(text, end="", flush=True)
+    final = stream.get_final_message()
+
+print("\n", final.stop_reason, final.usage.output_tokens)  # output_tokens includes thinking
+```
+
+## Context window, output size and streaming
+
+All current models take **1M tokens** of context at standard pricing (Haiku 5.5 excepted, as noted) and can return up to **128K tokens** in one response.
+
+- **Stream large outputs.** Non-streaming requests with large `max_tokens` (above roughly 16K) risk HTTP timeouts; the SDKs push you toward streaming. Streaming also improves perceived latency for anything user-facing.
+- **A large window is capacity, not a target.** Accuracy degrades as context fills with low-signal material. Use the window for genuinely relevant content and manage long sessions deliberately (the context engineering lesson covers how).
+- **Read limits at runtime** rather than hard-coding them. The Models API reports each model's context window, output cap and capability flags:
+
+```python
+m = client.models.retrieve("claude-opus-5-5")
+print(m.max_input_tokens, m.max_tokens)                       # context window, output cap
+print(m.capabilities["effort"]["max"]["supported"])           # nested capability flags
+```
+
+## Model lifecycle: versions, deprecation and migration
+
+Models are versioned products with a lifecycle:
+
+| Stage | Meaning |
+|---|---|
+| **Active** | Fully supported and recommended. |
+| **Legacy** | No longer receiving updates; may be deprecated later. |
+| **Deprecated** | Still works, but has a recommended replacement and a retirement date. |
+| **Retired** | Requests fail. |
+
+Anthropic gives at least **60 days' notice** before retiring a publicly released model, by email to customers with active usage and in the docs. These dates apply to Anthropic-operated platforms; Amazon Bedrock and Google's Vertex AI set their own schedules, so the same model can retire on different dates depending on your route.
+
+What this means for production:
+
+- **Pin exact model IDs** in configuration (`claude-opus-5-5`, not "whatever is newest"), log the model ID with every call, and treat a model change as a release with its own eval run, not a dependency bump.
+- **Budget migration effort.** Moving to a new model can involve:
+  - **API breaking changes.** For example, Opus 5.5 rejects disabled thinking and forced `tool_choice` that Opus 5 accepted; current models reject assistant prefill and sampling parameters.
+  - **Behavior changes.** Newer models follow instructions more literally. Prompts written to push older models ("CRITICAL: you MUST use this tool") now cause over-triggering and rigid behavior. Migration often means *removing* prompt text.
+  - **Tokenizer changes.** Claude 4.7 and later models produce about 30% more tokens for the same text than earlier tokenizers, which moves cost estimates and `max_tokens` headroom.
+  - **Re-tuning effort.** Defaults and calibration differ per model.
+
+<Steps>
+  <Step title="Baseline">Run your eval suite on the current model and record quality, latency percentiles and cost per task.</Step>
+  <Step title="Port">Fix API-level breaking changes; set effort explicitly; re-check `max_tokens`.</Step>
+  <Step title="Re-tune prompts">Remove workarounds written for the old model one at a time, re-running evals after each.</Step>
+  <Step title="Compare and decide">Same evals, same cases. Ship only if the new configuration wins (or ties at lower cost) on what matters.</Step>
+  <Step title="Roll out gradually">Canary a slice of traffic, watch production metrics, keep the old ID ready for rollback.</Step>
+</Steps>
+
+## Where Claude is available
+
+Claude is reachable through many doors. It helps to sort them into three layers, because each layer answers a different question.
+
+<Diagram
+  caption="Three layers of entry points. User-facing apps for people; build-time interfaces for engineers; delivery routes that decide whose cloud, identity and billing the API traffic runs through."
+  chart={`
+flowchart TB
+  subgraph U["User-facing apps"]
+    U1["Claude.ai web, desktop, mobile"]
+    U2["Team and Enterprise plans"]
+    U3["Claude in Slack and other integrations"]
+  end
+  subgraph B["Build-time interfaces"]
+    B1["Claude API + SDKs"]
+    B2["Claude Agent SDK"]
+    B3["Claude Code"]
+    B4["Managed Agents"]
+    B5["MCP servers"]
+  end
+  subgraph D["Delivery routes for API traffic"]
+    D1["Claude API (direct)"]
+    D2["Claude Platform on AWS"]
+    D3["Amazon Bedrock"]
+    D4["Claude on Google Cloud (Anthropic managed)"]
+    D5["Vertex AI (Google managed)"]
+    D6["Microsoft Foundry"]
+  end
+  B --> D
+`}
+/>
+
+**User-facing apps** are for people using Claude directly: chatting, analyzing files, working in Projects, using connectors and Skills. The organization configures them (SSO, admin controls, which connectors are allowed) but doesn't write the loop.
+
+**Build-time interfaces** are what engineers build with:
+
+| Interface | What it is | You own |
+|---|---|---|
+| Claude API + SDKs | The Messages API: one request, one response | Everything: loop, tools, state, hosting |
+| Claude Agent SDK | The Claude Code harness as a library: built-in file/bash/search tools, subagents, hooks, permissions | Hosting and configuration; the loop is provided |
+| Claude Code | The agentic coding product (CLI, IDE, desktop), configured per repo and per org | Configuration (CLAUDE.md, settings, hooks, skills, MCP) |
+| Managed Agents (beta) | Anthropic hosts the agent loop and a sandbox per session | Agent configuration, tools, credentials in vaults |
+| MCP servers | A standard way to expose tools and data to any MCP-capable host | The server and its auth |
+
+**Delivery routes** decide where your API traffic goes, whose identity system authenticates it, and who bills you:
+
+| Route | Operated by | Auth | Billing | Feature parity |
+|---|---|---|---|---|
+| **Claude API** (first party) | Anthropic | API keys, workload identity federation | Anthropic | Everything first, including betas |
+| **Claude Platform on AWS** | Anthropic, reached through AWS | AWS IAM (SigV4) | AWS Marketplace | Same-day parity with the Claude API, with a few documented exceptions; bare model IDs |
+| **Amazon Bedrock** | AWS | AWS IAM | AWS | A subset; IDs prefixed `anthropic.`; own release and retirement schedule |
+| **Claude Models on Google Cloud (Anthropic managed)** | Anthropic, reached through Google Cloud | Google Cloud IAM | Google Cloud Marketplace | Follows the Claude API, with a few exceptions |
+| **Vertex AI** (Claude Models on Google Cloud, Google managed) | Google | Google Cloud IAM | Google Cloud | A subset; own schedule |
+| **Microsoft Foundry** | Anthropic-hosted or Azure-hosted deployments | Azure | Azure Marketplace | Varies by hosting option |
+
+In code, the Anthropic-operated cloud routes are mostly a client swap. The request body stays the same:
+
+```python
+from anthropic import Anthropic, AnthropicAWS, AnthropicGoogleCloud
+
+client = Anthropic()             # Claude API: ANTHROPIC_API_KEY
+client = AnthropicAWS()          # Claude Platform on AWS: AWS credentials, AWS_REGION, workspace ID
+client = AnthropicGoogleCloud()  # Claude on Google Cloud (Anthropic managed): Google ADC, project, workspace ID
+
+client.messages.create(model="claude-opus-5-5", max_tokens=1024, messages=[...])
+```
+
+### What changes across routes
+
+**Feature availability.** Core features (Messages, streaming, tool use, structured outputs, thinking and effort, prompt caching, citations, PDFs, 1M context) work everywhere. Newer and Anthropic-hosted features don't. A sample from Anthropic's availability matrix:
+
+| Feature | Claude API | Platform on AWS | Bedrock | Vertex AI | Foundry |
+|---|---|---|---|---|---|
+| Message Batches API | Yes | Yes | No | No | No |
+| Files API | Yes | Yes | No | No | Anthropic-hosted only |
+| Code execution, Agent Skills via API | Yes | Yes | No | No | Anthropic-hosted only |
+| Web fetch tool | Yes | Yes | No | No | Yes |
+| MCP connector | Beta | Beta | No | No | Beta |
+| Managed Agents | Beta | Beta | No | No | No |
+| `inference_geo` data residency | Yes | Yes | No (regional endpoints instead) | No (regional endpoints instead) | No (data-zone deployments instead) |
+
+This table drifts as features ship. The point is the habit: **list the features your design needs, and check each against the route before committing.**
+
+**Identity and auth.** Cloud routes let enterprises use the IAM roles, policies and audit trails they already have, instead of managing Anthropic API keys. For security teams this is often the deciding factor.
+
+**Billing and procurement.** Cloud routes are invoiced through the cloud provider's billing or marketplace, which matters to organizations that buy software through existing cloud agreements.
+
+**Data residency.** On the Anthropic-operated routes, `inference_geo: "us"` keeps inference in the US at a 1.1x price multiplier. Bedrock and Vertex offer regional or multi-region endpoints at a 10% premium over their global endpoints.
+
+**Compliance posture and operator.** Who operates the service determines whose contracts, certifications and data-handling terms apply. Bedrock and Vertex are services of AWS and Google respectively. Claude Platform on AWS and the Anthropic-managed Google Cloud route are operated by Anthropic, reached through the cloud provider's identity and billing.
+
+<ExamTip>
+Two patterns show up repeatedly. **(1) A regulated customer that must use its existing AWS account, IAM and billing** → Amazon Bedrock or Claude Platform on AWS, not direct API keys. If the design also needs features Bedrock lacks (Batches, Managed Agents, code execution, Skills via the API), Claude Platform on AWS keeps the AWS identity and billing *with* first-party feature parity. **(2) A design depends on a feature that's only on the first-party API or in beta** → verify availability on the customer's route before committing, and document the dependency as a risk. Distractors assume every feature exists on every platform.
+</ExamTip>
+
+### Which customizations live at which layer
+
+A common design error is putting a customization at the wrong layer: trying to configure a chat app's behavior through code, or expecting an API integration to pick up a Claude.ai Project.
+
+| Layer | Where customization lives |
+|---|---|
+| Claude apps | Projects (instructions plus knowledge), Skills, connectors to company tools, org admin settings |
+| Claude API | Your system prompt, tool definitions, structured output schemas, model and effort choices, caching layout |
+| Agent SDK | The above, plus built-in tool permissions, hooks, subagent definitions |
+| Claude Code | CLAUDE.md files, settings and permissions, hooks, skills, subagents, MCP configuration, plugins |
+| Managed Agents | Agent definitions (model, system prompt, tools, skills, MCP servers), environments, credential vaults |
+| MCP server | Reusable tools and data that any MCP-capable host can connect to |
+
+If the same capability must reach several hosts (Claude Code, Claude Desktop and a custom agent), the layer for it is an **MCP server** or a **Skill**, not a copy-pasted prompt in each.
+
+## Speed and price tiers
+
+Three service options trade money against time. The cost and latency lesson goes deeper; here's the map.
+
+<Compare>
+  <Option title="Message Batches" verdict="neutral">
+    Asynchronous processing at **50% of standard prices**. Most batches finish within an hour, the maximum is 24 hours, and there's no latency guarantee. Results arrive in any order, keyed by `custom_id`. For evals, backfills, nightly classification: anything no one is waiting on.
+  </Option>
+  <Option title="Fast mode" verdict="neutral">
+    Up to **2.5x higher output tokens per second** at premium pricing (Opus 5.5: $8 / $40 per million tokens, double the standard rate), set with `speed: "fast"`. Available on a limited set of models and routes, and not combinable with batches. For latency-critical, user-facing generation where the budget allows.
+  </Option>
+  <Option title="Priority Tier" verdict="neutral">
+    A legacy capacity-commitment tier for more predictable availability under load. New commitments are no longer sold, and current 5.x models don't support it, so don't design new systems around it. Match latency needs with model choice, effort, streaming and fast mode instead.
+  </Option>
+</Compare>
+
+<ExamTip>
+Match the tier to the SLA. A job with a next-morning deadline belongs on the Batch API. A pre-merge check that blocks a developer does not: batches have no latency guarantee. A complaint about slow long answers is usually solved by **streaming** (perceived latency) or lower effort before anyone pays for fast mode.
+</ExamTip>
+
+<KeyTakeaways>
+- Current tiers: Fable 5.2 (most capable), Opus 5.5 (default), Sonnet 5.5 (balanced), Haiku 5.5 (cheap and fast). All have 1M context and 128K output; output costs 5x input.
+- Start with Opus 5.5, tune effort, and move tiers only when evals say so. Judge by cost per completed task, not cost per request.
+- Tier and route by task or conversation, not turn by turn: caches are per model, and every model is another thing to eval.
+- Effort is the main dial for thinking, cost and latency. Defaults differ by model (Opus 5.5: `medium`), so set it explicitly and lower effort rather than prompting "think less".
+- Thinking is billed as output even when its text is omitted, and it counts toward `max_tokens`.
+- Pin model IDs, watch deprecation notices (60 days minimum), and treat a model change as an eval-gated release.
+- Delivery routes differ in operator, auth, billing, residency and features. Check every needed feature against the customer's route before committing.
+- Put customizations at the right layer: prompts and tools in the API, Projects and connectors in apps, CLAUDE.md and settings in Claude Code, shared capabilities in MCP servers or Skills.
+</KeyTakeaways>
+
+<QuizSet>
+
+<Quiz
+  scenario="A team migrates its document-review service from Opus 5.5 to Haiku 5.5 to cut cost. Spot checks of ten outputs looked fine, so they shipped. Two weeks later, reviewers report more missed contract clauses."
+  question="What should the team have done first?"
+  options={[
+    { text: "Moved to Fable 5.2 instead, since quality problems indicate the task needs the most capable model.", why: "That's another unmeasured swap, in the opposite direction, at higher cost." },
+    { text: "Kept Haiku 5.5 but added 'Be thorough and never miss a clause' to the prompt, since the misses look like inattention.", why: "Emphasis doesn't make up for a capability gap, and on current models it tends to cause over-triggering elsewhere." },
+    { text: "Raised Haiku 5.5's effort to max, so the cheaper model reasons as carefully as Opus 5.5 did.", why: "Possibly part of the answer, but only an eval can tell you whether it closes the gap, and max effort may erase the cost savings that motivated the move." },
+    { text: "Run their eval suite on both setups, including lower effort on Opus 5.5, and compared quality and cost per review.", correct: true, why: "Evals gate model changes. Comparing configurations on the same cases, including cheaper effort on the stronger model, turns the decision into a measurement." },
+  ]}
+/>
+
+<Quiz
+  scenario="A logistics company runs everything in AWS. Security requires that all access go through existing IAM roles and that spend appear on the AWS bill. The design uses the Message Batches API for nightly shipment-exception summarization and Managed Agents for a long-running carrier-dispute investigation workflow. No health or other regulated personal data is involved."
+  question="Which delivery route fits best?"
+  options={[
+    { text: "Amazon Bedrock, because it's the AWS-native option for Claude models.", why: "Bedrock satisfies IAM and billing, but Anthropic's Message Batches API and Managed Agents aren't available there." },
+    { text: "The first-party Claude API with keys stored in AWS Secrets Manager.", why: "It works technically but violates the requirement that access go through IAM roles and that spend appear on the AWS bill." },
+    { text: "Claude Platform on AWS, billed through AWS Marketplace.", correct: true, why: "It uses AWS IAM and AWS Marketplace billing while keeping first-party feature parity, including Batches and Managed Agents (beta)." },
+    { text: "Microsoft Foundry, since it supports Anthropic-hosted deployments.", why: "That moves identity and billing to Azure, which the customer doesn't use." },
+  ]}
+/>
+
+<Quiz
+  question="An Opus 5.5 integration ported from Opus 5 still sends thinking: {type: 'disabled'} to keep latency low. What happens, and what's the right change?"
+  options={[
+    { text: "It works; Opus 5.5 still accepts disabled thinking at medium effort or below, as Opus 5 did.", why: "That was Opus 5's rule. On Opus 5.5 thinking is always on, and disabled returns a 400 at every effort level." },
+    { text: "It returns a 400. Drop the thinking field (or send adaptive) and set effort to low, then re-run evals.", correct: true, why: "Effort is the only thinking control on Opus 5.5. Low effort keeps thinking short; evals confirm quality holds." },
+    { text: "It returns a 400. Keep thinking off by adding 'Answer immediately without thinking' to the system prompt.", why: "Prose is a weaker, less reliable control than effort, and the model can't stop thinking entirely anyway." },
+    { text: "It succeeds, but thinking runs anyway and isn't billed because no thinking text is returned.", why: "The request fails. And when thinking runs, it's billed as output tokens even if the text is omitted." },
+  ]}
+/>
+
+<Quiz
+  scenario="After enabling adaptive thinking at high effort on a report generator, about 8% of responses end with stop_reason max_tokens and a cut-off final section. max_tokens is set to 4,000, sized for the report length."
+  question="What's the most direct fix?"
+  options={[
+    { text: "Raise max_tokens to leave room for thinking plus the report, and stream the response.", correct: true, why: "Thinking counts toward max_tokens. A limit sized for the visible output alone truncates when the model thinks a lot." },
+    { text: "Set thinking display to omitted, so thinking tokens stop counting against max_tokens.", why: "Display only controls what's returned. The thinking still happens and still counts toward max_tokens and billing." },
+    { text: "Add an instruction telling the model to keep its thinking under 1,000 tokens per report.", why: "Prose limits on thinking are unreliable; the budget control is effort plus an adequate max_tokens." },
+    { text: "Retry truncated responses, since only 8% are affected and most retries should complete.", why: "Retries at the same cap mostly hit the same limit and add cost." },
+  ]}
+/>
+
+<Quiz
+  scenario="A support platform handles 2M tickets a month. 80% are simple FAQ questions; 20% need account lookups and multi-step reasoning. Everything currently runs on Opus 5.5 at high effort."
+  question="Which change is the most defensible first step to reduce cost?"
+  options={[
+    { text: "Move all traffic to Haiku 5.5 now and escalate the 20% of hard tickets to humans, since Haiku handles FAQs well.", why: "An unmeasured blanket swap that shifts cost to human agents, likely raising cost per resolved ticket." },
+    { text: "Route per ticket: a cheap classifier sends FAQs to a cheaper setup and complex ones to Opus 5.5, both paths eval-gated.", correct: true, why: "Tiering by task type with eval gating targets the cost where it's safe. Trying lower effort on Opus 5.5 for the FAQ path is a reasonable variant to compare." },
+    { text: "Route each conversation turn to whichever model is cheapest for that turn, so even hard tickets use Haiku 5.5 when possible.", why: "Switching models mid-conversation restarts the prompt cache and drops the earlier model's thinking, and adds router errors on every turn." },
+    { text: "Move all ticket handling to the Message Batches API to take the 50% discount on every ticket.", why: "Customers are waiting on replies; batches can take up to 24 hours with no latency guarantee." },
+  ]}
+/>
+
+</QuizSet>

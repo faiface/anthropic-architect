@@ -1,0 +1,233 @@
+"The AI gave a wrong answer" is a symptom, not a diagnosis. The cause might be a retrieval index that missed last night's update, a prompt with two conflicting rules, a tool that returned an empty list instead of an error, a summary that dropped the one number that mattered, or a loop that parsed a truncated response. Each needs a different fix, and the wrong fix is expensive: teams routinely upgrade to a bigger model to fix what was a stale index.
+
+This lesson gives you a method for finding the real cause, a map from symptoms to layers, and the habits that let a team diagnose these problems without calling in the person who built the system.
+
+<Callout type="mental">
+**The model only knows what was in its context window.** So split every failure in two: **was the right information in the context?** If not, the problem is upstream (retrieval, tools, context management, the template). If it was, the problem is in what the model did with it (the prompt, the model's capability, the effort level), or in what your code did with the output (orchestration). You answer that question by reading the exact request the model received, not the code you think built it.
+</Callout>
+
+## A diagnosis method
+
+<Steps>
+  <Step title="Reproduce">Get the failing case's trace: request ID, prompt version, model, the **rendered** request (system prompt, messages, tools, retrieved documents) and the full response with `stop_reason` and `usage`. If you can't reproduce from logs, you have an observability problem to fix first.</Step>
+  <Step title="Isolate the layer">Read the rendered context. Was the needed fact present? Were the instructions clear and non-conflicting? Did the response finish normally? Did your code handle the response correctly? This usually narrows it to one layer.</Step>
+  <Step title="Hypothesize">State a specific, testable cause: "the chunk with the new refund window isn't in the index", not "retrieval is flaky".</Step>
+  <Step title="Test">Run the cheapest experiment that distinguishes your hypothesis from the alternatives. Replay the logged request with the fact inserted, or with the conflicting rule removed, or several times to measure how often it fails.</Step>
+  <Step title="Fix at the root">Fix the layer that's broken. A prompt patch for a retrieval failure hides the problem until the next document update.</Step>
+  <Step title="Add a regression case">Turn the failing input into an eval case, with the label that would have caught it. Every incident should leave the eval suite stronger.</Step>
+</Steps>
+
+### Replay: the most useful diagnostic tool
+
+If your system logs the exact request body for each model call (with appropriate redaction and access control; see *Observability & monitoring at scale*), you can replay a failure in isolation and run counterfactual experiments on it. Here's a replay script for a single RAG answer step:
+
+```python title="replay.py"
+import json, anthropic
+
+client = anthropic.Anthropic()
+logged = json.load(open("traces/req_01HXYZ.json"))   # exact body production sent
+
+def run(body: dict, n: int = 5) -> list[str]:
+    """Replay the same request n times; return the text answers."""
+    answers = []
+    for _ in range(n):
+        r = client.messages.create(**body)
+        if r.stop_reason != "end_turn":
+            answers.append(f"<{r.stop_reason}>")
+            continue
+        answers.append(next(b.text for b in r.content if b.type == "text"))
+    return answers
+
+# 1. Is it reproducible, or a rare sample? (sampling variance vs systematic failure)
+print(run(logged))
+
+# 2. Context hypothesis: insert the passage that *should* have been retrieved.
+fixed = json.loads(json.dumps(logged))
+fixed["messages"][-1]["content"].insert(0, {"type": "text", "text": open("expected_chunk.txt").read()})
+print(run(fixed))
+
+# 3. Capability hypothesis: same context, more effort (or a more capable model).
+probe = logged | {"output_config": {**logged.get("output_config", {}), "effort": "high"}}
+print(run(probe))
+```
+
+How to read the three experiments:
+
+| Result | What it means |
+|---|---|
+| Original fails 1 time in 5 | Sampling variance on a borderline case. Look for ambiguity in the prompt or the case, and measure pass^k on similar cases |
+| Original fails 5 in 5, passes once the right passage is inserted | **Context failure**: retrieval, a tool, or context management didn't deliver the fact |
+| Fails even with the right passage, passes at higher effort or on a stronger model | **Capability or effort mismatch** for this case |
+| Fails with the right passage at any effort and on a stronger model | **Prompt or specification problem**: the instructions don't say what you think, or conflict |
+
+The capability probe is diagnostic, not a fix. It tells you the failure is fixable by spending more, which is a trade-off to weigh against cheaper fixes (a clearer instruction, a worked example, a decomposed step).
+
+<Callout type="warn" title="Replaying agent steps">
+For a single call, replay the logged request as-is. For a step deep inside an agent loop, the logged request includes earlier assistant turns and their thinking blocks. Thinking blocks are tied to the conversation and model that produced them, so editing earlier turns or switching models mid-history can be rejected or can drop that reasoning. Replay agent failures from a clean point (the user turn that started the task, with tool results stubbed from the trace) when you change anything other than the last message.
+</Callout>
+
+## The layers and their signatures
+
+<Diagram
+  caption="A first-pass triage: locate the failing layer before changing anything."
+  chart={`
+flowchart TD
+  A[Failing case with full trace] --> B{Response finished normally?}
+  B -- "no: max_tokens, refusal, error" --> C[Orchestration or platform]
+  B -- yes --> D{Needed facts in the rendered context?}
+  D -- no --> E[Retrieval, tools or context management]
+  D -- yes --> F{Passes with more effort or a stronger model?}
+  F -- yes --> G[Model or effort mismatch]
+  F -- no --> H[Prompt or specification]
+`}
+/>
+
+### Prompt failure
+
+The instructions are ambiguous, conflicting, buried, or contradicted by examples. Signatures: the model does something **consistently** wrong that a careful human reading the same prompt might also do; behavior changes when you reword an instruction; outputs copy the structure of a few-shot example where it doesn't fit; a rule added for one case breaks another. Check the rendered system prompt for two rules that can't both be satisfied ("always answer from the policy" plus "never say you don't know"), for instructions that only make sense with context the model doesn't have, and for template bugs: an empty variable, a placeholder rendered literally, a policy document that silently failed to load.
+
+### Retrieval failure
+
+The relevant passage wasn't retrieved, or a stale or wrong version was. Signatures: **confident, specific, wrong answers** that match an old document version; failures concentrated on new products, new terms, exact identifiers (error codes, SKUs); failures that started with a data or index change rather than a prompt change. First check: search the index directly for the passage that should have been retrieved, compare ingest counts with source counts, and check the embedding model version on both sides. The *RAG pipelines: chunking & indexing* lesson has the full table of retrieval failure modes; treat it as part of this lesson.
+
+### Hallucination
+
+The model asserts things not supported by its context or by fact: invented fees, fake citations, API parameters that don't exist. It's most likely when the context lacks the answer and nothing tells the model that "I can't find that" is acceptable, or when retrieval returned something adjacent but not relevant. Detect it with **grounding checks**: citations that must resolve to a retrieved passage (the Citations API returns exact cited spans), an LLM judge that checks each claim against the provided sources, and a code check that flags answers produced when retrieval came back empty. Fix it with explicit permission to say the information isn't available, required citations, and empty-retrieval handling in code.
+
+### Model mismatch
+
+The task is too hard for the model tier or the effort level, or (the other direction) a capable model is spending money on a task a cheaper one handles. Signatures of under-powering: failures concentrate on cases with multi-step reasoning, many constraints or long inputs; the context is right; the replay probe at higher effort or with a stronger model passes. Remember that defaults differ: Opus 5.5 defaults to medium effort and Sonnet 5.5 to high, so a model swap can change effort silently. Signatures of over-powering: a simple classification route with high cost and latency, where an eval shows a smaller model or lower effort holds quality.
+
+### Tool failures
+
+Wrong tool chosen, right tool with bad parameters, or a tool that failed **silently**. Read the tool calls in the transcript. Wrong selection usually traces to overlapping or vague tool descriptions. Bad parameters trace to an underspecified schema (fix with clearer descriptions and `strict: true`). The nastiest case is a tool that catches an exception and returns an empty result: the model sees "no orders found" and confidently tells the customer they have no orders. Tools must return errors as errors (`is_error: true` with a useful message), so the model can retry or say what went wrong.
+
+### Context problems
+
+Long sessions degrade: an instruction from the system prompt is ignored after 80 turns, a fact stated early gets contradicted later, an exact amount disappears after compaction summarized it into "a few hundred dollars". Signatures: failures correlate with conversation length or tool-result volume, not with the content of the request. Fixes live in *Context engineering*: trim tool results at the source, clear stale results, keep critical facts in a persistent case-facts block rather than trusting summaries, and isolate bulky subtasks in subagents.
+
+### Orchestration bugs
+
+Your code mishandles a correct response. Signatures: half-parsed JSON (`max_tokens` not handled), an agent loop that exits before tools run (checking for text instead of `stop_reason == "tool_use"`), tool results sent back in separate messages or with mismatched IDs, a server-tool turn abandoned at `pause_turn`, a retry that executed a side-effecting tool twice. These show up as failures the model "couldn't have made": read the response and it's fine, the bug is in what happened next.
+
+### Platform issues
+
+Rate limits and overload show up as latency spikes and errors under load, not as wrong answers (unless your harness turns errors into empty outputs). Refusals come back as HTTP 200 with `stop_reason: "refusal"` and a category in `stop_details`; treat a sudden refusal increase as a signal to look at the inputs, not as quality noise. Model changes, including a version bump behind an alias you didn't pin, change behavior globally: if every route shifted at once, check what model actually served the requests.
+
+## Symptom → cause → first check
+
+| Symptom | Likely cause | First check |
+|---|---|---|
+| Confident wrong answers right after a document refresh; latency and model unchanged | Retrieval or index: partial re-index, stale duplicates, embedding mismatch | Query the index for the updated passage; compare ingest counts; check embedding model IDs |
+| Works in testing, wrong in production on new product names | Index coverage gap; eval set built before the new products existed | Search the index for the new names; check the ingest pipeline for the new sources |
+| Error-code or SKU queries miss documents that exist | Pure vector search on exact identifiers | Run the same query with BM25; add hybrid search |
+| Invented fees, citations or API fields | Answer not in context; no permission to say "not found" | Check retrieval results for those cases; require citations |
+| Agent ignores an instruction late in long sessions | Context rot or lost instructions | Correlate failures with turn count; check context size per turn |
+| An exact figure changes after a long conversation | Compaction or summarization lost a detail | Compare pre- and post-compaction context; add a case-facts block |
+| "You have no orders" for customers who have orders | Tool swallowed an error and returned empty success | Tool logs for exceptions at that timestamp; `is_error` handling |
+| Wrong tool called for similar requests | Overlapping tool descriptions | Read both descriptions side by side; check tool-selection eval |
+| Malformed or half JSON in about 2% of responses | Truncation at `max_tokens` | `stop_reason` distribution on failures |
+| Agent sometimes loops until the iteration cap | Tool results not returned, or no stop condition | Transcript: are `tool_result`s present and matched to IDs? |
+| Same input passes sometimes, fails sometimes | Borderline case, ambiguous instruction, low effort | Replay 10 times; measure the failure rate; check the case's label |
+| Quality dropped on every route on the same day | Model or platform change; shared prompt module changed | Served model in logs; deploy history of shared prompt components |
+| Cost doubled with no traffic change | Cache invalidated (timestamp in prefix, reordered tools), or thinking tokens up | `cache_read_input_tokens` trend; diff two consecutive request prefixes |
+| Sudden spike in refusals | New input pattern (injected content, a new data source), or a policy-sensitive topic in new docs | Sample refused inputs; check `stop_details` categories |
+| Fine for English, poor for other languages | Eval and examples only in English; retrieval corpus gaps | Stratified eval by language; retrieval recall by language |
+| Hard reasoning cases fail; easy ones fine | Model tier or effort too low for that slice | Replay failing cases at higher effort |
+
+<ExamTip>
+This is the official D4 sample question: after a document refresh, a RAG assistant gives **confident wrong answers, while latency and the model are unchanged**. Look first at **retrieval and indexing**: a broken or partial re-index, duplicate stale versions, an embedding-model mismatch. The clues are in the stem: the trigger was a data change, and nothing about the model or prompt changed. Distractors: switch to a bigger model, rewrite the prompt to "only use the latest information", raise the temperature (doesn't exist on current models), or add a fact-checking agent. The pattern generalizes: **the timing of the change points at the layer**.
+</ExamTip>
+
+## Reading transcripts well
+
+Transcripts are the primary debugging tool, and reading them is a skill. When you open one:
+
+- **Start from the rendered request, not the code.** Look at the exact system prompt, tool list, retrieved documents and message history the model received. Template code that "obviously" includes the policy doesn't matter if the variable was empty.
+- **Check the ending first.** `stop_reason`, the last tool call, whether every `tool_use` got a `tool_result`. Many "model" failures are visible here.
+- **Find the first divergence.** In a multi-step trace, the visible error (wrong final answer at step 12) is usually downstream of an earlier one (wrong search query at step 3). Walk forward from the start and mark the first step a careful human would have done differently.
+- **Look at tool results as the model saw them.** Truncated payloads, error strings embedded in success responses, 50KB of JSON where the relevant field is buried on line 900.
+- **Read passing transcripts too.** A pass for the wrong reason (it guessed, or read a leaked answer) is a failure waiting to happen.
+- **Read several, then count.** One vivid failure invites overfitting. Read 10 to 20 failures, label each with a cause, and fix the most frequent cause first.
+
+<ExamTip>
+"Answers were fine in testing, but in production the assistant gives wrong answers about products launched this quarter." Look at **retrieval and index coverage** (were the new product docs ingested and indexed?) and at the **eval set's age** (it predates the products, so it couldn't catch this). Not: a stronger model, a prompt instruction to "be careful with new products", or a lower effort setting. And when "the agent follows the formatting rule early in a session but ignores it after many turns", the answer is **context management** (trimming, clearing stale tool results, restating via a mid-conversation system message), not a bigger model.
+</ExamTip>
+
+## Making teams self-sufficient
+
+An architect who is the only person able to debug the system has built a bottleneck. Blueprint objective 7.3 asks you to support debugging and operational issue resolution, which in practice means making diagnosis a team capability:
+
+- **Write the symptom map down.** The table above, adapted to your system's layers, is a runbook. Put it where on-call engineers look first, with links to the dashboards and queries for each "first check".
+- **Make traces one click away.** Every user report should carry an ID that leads to the full trace: rendered context, tool calls, model, prompt version. If reproducing a failure takes a day of log archaeology, nobody will do it.
+- **Ship a replay tool.** A script like the one above, wired to your trace store, turns "the model is flaky" into a five-minute experiment.
+- **Encode runbooks as Skills.** A debugging runbook packaged as a Claude Code Skill (with scripts that pull traces, diff request prefixes, query the index) lets any engineer run the standard investigation with Claude's help. *Enabling teams & CI* covers using Claude Code for incident investigation.
+- **Close the loop into evals.** Each incident becomes a regression case with its root-cause tag. Over time, the tag distribution tells you which layer deserves investment.
+- **Do blameless reviews by layer.** "Retrieval missed the updated policy because the re-index job failed silently" leads to an alert on ingest counts. "The model hallucinated" leads nowhere.
+
+<KeyTakeaways>
+- Split every failure: was the right information in the context? If not, look upstream (retrieval, tools, context management, templates). If so, look at the prompt, the model or effort, and your orchestration code.
+- Method: reproduce from the trace, isolate the layer, hypothesize specifically, test with the cheapest discriminating experiment, fix the root cause, add a regression case.
+- Replay logged requests with counterfactual edits: repeat runs (variance), insert the missing fact (context), raise effort or the model (capability).
+- The timing of a regression points at the layer: data change → index; deploy → prompt or code; every route at once → model or platform.
+- Silent tool errors, truncation and unhandled stop reasons masquerade as model failures. Check the ending of the transcript first.
+- Make diagnosis a team skill: symptom maps, one-click traces, replay tools, runbooks as Skills, and incidents turned into eval cases.
+</KeyTakeaways>
+
+<QuizSet>
+
+<Quiz
+  scenario="A procurement assistant answers questions from a policy library. After the quarterly policy refresh, it confidently states the old approval threshold of $5,000 instead of the new $10,000. Latency, token usage and the model are unchanged."
+  question="Where should you look first?"
+  options={[
+    { text: "The model: upgrade to a more capable one that's better at noticing which policy is newer.", why: "The model can only use what's retrieved. Nothing about the model changed, and the trigger was a data update." },
+    { text: "The retrieval index: were the refreshed docs ingested, and are old versions still indexed?", correct: true, why: "Confident answers matching an old document version right after a refresh point to a stale or partial re-index or duplicate versions. Query the index for the new passage first." },
+    { text: "The system prompt: add 'always prefer the most recent policy version' so the model picks right.", why: "If the old passage is the one retrieved, the model has no newer policy to prefer. A prompt patch hides an index bug." },
+    { text: "The effort setting: lower it, since overthinking can pull in stale figures from training data.", why: "Effort doesn't explain a version-specific factual error that began with a data change, and the old threshold matches the old document, not training data." },
+  ]}
+/>
+
+<Quiz
+  scenario="A support agent occasionally tells customers they have no open orders when they do. Transcripts show the agent calling get_orders, receiving an empty list, and replying politely. The order service's logs show timeouts at those exact times."
+  question="What is the root cause, and the right fix?"
+  options={[
+    { text: "Hallucination; add an instruction never to say there are no orders without double-checking.", why: "The model reported exactly what the tool told it. The tool lied, not the model, and double-checking would get the same empty list." },
+    { text: "Model mismatch; route order questions to a stronger model that sanity-checks tool results.", why: "A stronger model would also trust an empty success response; it can't tell it from a real empty list." },
+    { text: "The tool turns timeouts into an empty success; return an is_error result with a retryable message.", correct: true, why: "Silent tool failures masquerade as model failures. Returning errors as errors, and handling retries, lets the model retry or tell the customer the lookup failed." },
+    { text: "Context rot; the order list gets lost as long support conversations push it out of focus.", why: "The transcript shows the tool returned an empty list on the call itself; this isn't a long-context effect." },
+  ]}
+/>
+
+<Quiz
+  scenario="You replay a failing contract-review request five times: it fails all five. You insert the clause that should have been retrieved: still fails five out of five. At effort 'high', and on a more capable model, it still fails, always choosing the same wrong interpretation."
+  question="What's the most likely layer?"
+  options={[
+    { text: "Retrieval: the index is missing the clause, or ranks it too low to make it into context.", why: "You inserted the clause and it still failed, so missing context isn't the cause." },
+    { text: "Sampling variance on a borderline case where both readings of the clause are defensible.", why: "Five out of five failures, consistently the same interpretation, is systematic, not random." },
+    { text: "Model capability: contract review at this depth needs a specialized, domain-tuned model.", why: "More effort and a stronger model didn't help, which argues against a pure capability gap." },
+    { text: "The prompt or spec: its instructions lead every model to that same reading.", correct: true, why: "When the right context, more effort and a stronger model all fail the same way, the instructions (or the case's label) are the likely problem. Re-read the rendered prompt and the expected answer." },
+  ]}
+/>
+
+<Quiz
+  question="About 2% of an extraction pipeline's outputs fail JSON parsing, and the failures are all on the longest input documents. What should you check first?"
+  options={[
+    { text: "The stop_reason on the failing responses, expecting max_tokens truncation.", correct: true, why: "Failures concentrated on long inputs and malformed JSON are the signature of hitting the output cap. Handle max_tokens explicitly and raise the cap (streaming if large)." },
+    { text: "Whether the model needs more few-shot examples of valid JSON for long documents.", why: "With structured outputs or a clear schema, valid shape isn't the issue; the response is being cut off." },
+    { text: "Whether the long documents contain prompt injection that derails the format.", why: "Possible in general, but the length correlation points to truncation, which is cheaper to verify." },
+    { text: "The embedding model that indexes the documents, since long ones get chunked badly.", why: "Extraction from provided documents doesn't involve retrieval embeddings or chunking." },
+  ]}
+/>
+
+<Quiz
+  scenario="On-call engineers escalate every LLM quality issue to the one architect who built the system. Diagnosis takes days because traces must be reassembled from three log systems."
+  question="Which investment does the most for team self-sufficiency?"
+  options={[
+    { text: "Monthly prompt-engineering training for on-call staff, so they can reason about failures.", why: "Helpful background, but it doesn't give them the evidence or tools to diagnose a specific failure." },
+    { text: "Upgrading every route to the most capable model, so there are far fewer incidents left to diagnose.", why: "Expensive, and most incidents (retrieval, tools, orchestration) aren't capability problems." },
+    { text: "A system-prompt instruction to explain its reasoning, so engineers can read why it failed.", why: "Self-reports aren't diagnostic evidence of retrieval or tool failures, and requests to dump reasoning can be refused on current models." },
+    { text: "One-click traces, a replay tool, a symptom-to-cause runbook, and each incident kept as an eval.", correct: true, why: "This makes diagnosis a repeatable team process: evidence is at hand, the standard experiments are scripted (the runbook can be packaged as a Skill), and the suite learns from each incident." },
+  ]}
+/>
+
+</QuizSet>

@@ -1,0 +1,452 @@
+On its own, Claude can only produce text. It can't look up an order, query a warehouse, read a file or send an email. **Tool use** is how a model that only generates tokens ends up acting on real systems, and almost every agent, copilot and integration you'll design depends on it.
+
+The mechanism is simpler than the marketing suggests, and the details matter. Most production tool-use bugs (agents that stop early, loop forever, proceed on bad data, or quietly lose the ability to call tools in parallel) come from getting the protocol slightly wrong. This lesson goes down to the wire: what the model sees, what it emits, what your code must send back, and how to write a loop that holds up.
+
+<Callout type="mental">
+**Claude never executes anything.** It writes a structured *request* ("call `get_order` with `{"order_id": "A-1001"}`") and stops. Your code decides whether and how to run it, then sends the result back as the next user turn. An agent is a loop around that exchange: **model proposes, code disposes, repeat until the model stops asking.** (Server tools are the exception that proves the rule: there, Anthropic's infrastructure plays the role of "your code".)
+</Callout>
+
+## What the model sees
+
+A tool definition has three required parts:
+
+```json title="a client tool definition"
+{
+  "name": "get_order",
+  "description": "Look up a customer order by its order ID (format A-####). Returns status, items, shipping address, carrier and tracking number, and whether the address can still be changed. Use when the customer asks about a specific order. Does not return payment details.",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "order_id": {"type": "string", "description": "Order ID, e.g. A-1001"}
+    },
+    "required": ["order_id"]
+  }
+}
+```
+
+- **`name`** must match `^[a-zA-Z0-9_-]{1,128}$`. It's how Claude refers to the tool and how your code dispatches it.
+- **`description`** is prompt text, and the single most important factor in whether Claude uses the tool correctly. *Designing tools for agents* is largely about writing it.
+- **`input_schema`** is JSON Schema for the arguments.
+
+Optional fields you'll meet: `strict: true` (constrained decoding guarantees the input matches the schema; see *Structured output & extraction*), `input_examples` (sample inputs for tools with complex parameters), `defer_loading` (for tool search), `allowed_callers` (for programmatic tool calling), `cache_control`, and `eager_input_streaming`.
+
+None of this is a separate channel. As *How Claude sees the world* explained, the API renders everything into one token sequence: it constructs a tool-use system prompt containing instructions for how to call tools, the definitions as JSON Schema, and then your own system prompt. Tools render **first**, before `system` and `messages`. Two consequences:
+
+1. **Every tool costs input tokens on every request**, used or not. A few hundred tokens of tool-use instructions plus each definition. Forty tools with rich schemas can be tens of thousands of tokens.
+2. **The tool list is the front of the cache prefix.** Change it per request and nothing caches (see *Prompt caching, modular prompts & Skills*).
+
+Claude was trained to emit a special structured form when it decides to call a tool. The API parses that into a `tool_use` content block and ends the response with `stop_reason: "tool_use"`.
+
+## The protocol on the wire
+
+Here's one complete exchange. A customer asks about two orders; Claude calls the same tool twice in parallel, gets both results, and answers.
+
+<Trace title="A tool-use exchange with two parallel calls">
+  <Turn who="code" title="request #1: tools + user message">
+
+```json
+{
+  "model": "claude-opus-5-5",
+  "max_tokens": 16000,
+  "tools": [{"name": "get_order", "description": "Look up a customer order by its order ID...", "input_schema": {"...": "..."}}],
+  "messages": [
+    {"role": "user", "content": "Where are orders A-1001 and A-1002? Can I still change the address on A-1002?"}
+  ]
+}
+```
+
+  </Turn>
+  <Turn who="assistant" title="response #1 · stop_reason: tool_use" note="One assistant turn, two tool_use blocks. Each has its own id.">
+
+```json
+{
+  "role": "assistant",
+  "stop_reason": "tool_use",
+  "content": [
+    {"type": "text", "text": "Let me look up both orders."},
+    {"type": "tool_use", "id": "toolu_01A", "name": "get_order", "input": {"order_id": "A-1001"}},
+    {"type": "tool_use", "id": "toolu_01B", "name": "get_order", "input": {"order_id": "A-1002"}}
+  ]
+}
+```
+
+  </Turn>
+  <Turn who="tool" title="your code runs get_order twice (concurrently is fine)">
+    The API is waiting for nothing. It has already returned. Your code dispatches each block by `name`, runs it, and builds one `tool_result` per `tool_use` id.
+  </Turn>
+  <Turn who="code" title="request #2: history + ALL results in ONE user message">
+
+```json
+{
+  "messages": [
+    {"role": "user", "content": "Where are orders A-1001 and A-1002? Can I still change the address on A-1002?"},
+    {"role": "assistant", "content": ["...the exact content blocks from response #1..."]},
+    {"role": "user", "content": [
+      {"type": "tool_result", "tool_use_id": "toolu_01A",
+       "content": "{\"status\": \"delivered\", \"delivered_at\": \"2026-11-12\", \"carrier\": \"DHL\"}"},
+      {"type": "tool_result", "tool_use_id": "toolu_01B",
+       "content": "{\"status\": \"packing\", \"address_change_allowed\": true, \"ships_by\": \"2026-11-17\"}"}
+    ]}
+  ]
+}
+```
+
+  </Turn>
+  <Turn who="assistant" title="response #2 · stop_reason: end_turn">
+    "A-1001 was delivered by DHL on 12 November. A-1002 is still being packed and ships by the 17th, so yes, you can still change its address..."
+  </Turn>
+</Trace>
+
+### The rules that make it work
+
+These are strict, and violating them produces either a 400 or quietly degraded behaviour:
+
+| Rule | What happens if you break it |
+|---|---|
+| Append the assistant turn with its **full `content`** (text, `tool_use`, thinking, server-tool blocks), unmodified. | Dropping `tool_use` blocks makes the following `tool_result`s orphans (400). Dropping thinking blocks loses reasoning and can break the cache. |
+| Every `tool_use` gets a `tool_result` with the matching **`tool_use_id`**. | 400: "tool_use ids were found without tool_result blocks immediately after". |
+| The `tool_result` message comes **immediately after** the assistant turn. No messages in between. | 400. |
+| In that user message, **`tool_result` blocks come first**; any text goes after them. | 400 for text before results. |
+| **All results for one assistant turn go in one user message.** | Works, but separate messages "teach" Claude to stop making parallel calls, so later turns get slower. |
+| Never send a `tool_result` for a **server** tool (`srvtoolu_...` ids). | 400. The server already produced that result. |
+
+A `tool_result`'s `content` can be a string or a list of `text`, `image`, `document` or `search_result` blocks, so a tool can return a screenshot or a PDF. Set `is_error: true` when the tool failed (more below).
+
+<ExamTip>
+Protocol bugs show up in scenarios as behaviour. "The agent answers before the lookup runs" → the loop checks for text instead of `stop_reason == "tool_use"`. "The agent used to call three tools at once, now it calls them one at a time" → results are being returned in separate user messages. "Intermittent 400s about missing tool results" → the code executes only the first `tool_use` block, or drops blocks when appending the assistant turn. The fix is always to follow the protocol, never to prompt around it.
+</ExamTip>
+
+## A correct agent loop
+
+The SDK offers a Tool Runner that runs this loop for you (next section), and it's the recommended default. Write the loop by hand once anyway, because every harness (the Tool Runner, the Agent SDK, Managed Agents) is this loop with more features, and you need to know what each branch means.
+
+```python title="agent_loop.py"
+import json
+import anthropic
+
+client = anthropic.Anthropic()
+MODEL = "claude-opus-5-5"
+MAX_STEPS = 25                       # hard cap: a confused agent must not loop forever
+
+
+class AgentStopped(Exception):
+    """Raised when the run ends without a usable answer."""
+
+
+def run_agent(user_input: str) -> str:
+    messages = [{"role": "user", "content": user_input}]
+
+    for step in range(MAX_STEPS):
+        response = client.messages.create(
+            model=MODEL,
+            max_tokens=16000,                       # non-streaming: keep under SDK timeout limits
+            system=SYSTEM_PROMPT,
+            tools=TOOLS,
+            thinking={"type": "adaptive"},
+            messages=messages,
+        )
+        log_usage(step, response.usage)             # tokens per step: your cost telemetry
+
+        match response.stop_reason:
+            case "end_turn" | "stop_sequence":
+                messages.append({"role": "assistant", "content": response.content})
+                return "".join(b.text for b in response.content if b.type == "text")
+
+            case "tool_use":
+                # Keep the assistant turn exactly as returned: tool_use AND thinking blocks.
+                messages.append({"role": "assistant", "content": response.content})
+                results = [execute(b) for b in response.content if b.type == "tool_use"]
+                messages.append({"role": "user", "content": results})   # ONE message, all results
+
+            case "pause_turn":
+                # A server tool (web search, code execution...) paused a long turn.
+                # Send it back as-is; the server resumes. Do NOT add a "continue" message.
+                messages.append({"role": "assistant", "content": response.content})
+
+            case "max_tokens":
+                # Output was cut off. A tool_use input may be incomplete: never execute it.
+                raise AgentStopped("truncated: raise max_tokens or reduce the task")
+
+            case "refusal":
+                # Safety classifiers stopped the turn; any tool_use here may be partial.
+                raise AgentStopped(f"refused: {response.stop_details}")
+
+            case "model_context_window_exceeded":
+                raise AgentStopped("context full: compact or trim tool results")
+
+            case other:
+                raise AgentStopped(f"unexpected stop_reason: {other}")
+
+    raise AgentStopped(f"no answer after {MAX_STEPS} steps")
+```
+
+And the executor, which is where most of the real engineering lives:
+
+```python title="execute.py"
+from pydantic import ValidationError
+
+def execute(block) -> dict:
+    """Run one tool_use block and return its tool_result. Never raises."""
+    def result(content, is_error=False):
+        return {"type": "tool_result", "tool_use_id": block.id,
+                "content": content, "is_error": is_error}
+
+    handler = HANDLERS.get(block.name)
+    if handler is None:
+        return result(f"Unknown tool '{block.name}'. Available: {', '.join(HANDLERS)}.", True)
+
+    try:
+        args = handler.input_model.model_validate(block.input)    # validate before acting
+    except ValidationError as e:
+        return result(f"Invalid input for {block.name}: {e.errors()}. Fix the arguments and retry.", True)
+
+    try:
+        output = handler.run(args)                                 # retries transient failures internally
+    except BusinessRuleError as e:
+        return result(f"Not allowed: {e}. Do not retry; explain this to the customer.", True)
+    except UpstreamUnavailable as e:
+        return result(f"{block.name} is temporarily unavailable ({e}). "
+                      "Tell the customer you'll follow up; do not guess the data.", True)
+
+    return result(json.dumps(output, sort_keys=True))
+```
+
+Things this loop gets right that demo code often doesn't:
+
+- **It branches on `stop_reason`**, not on whether the response contains text. Claude often writes text *and* calls tools in the same turn.
+- **It handles every `tool_use` block**, not just the first.
+- **It never executes tools from a truncated or refused turn.** A `max_tokens` cut can leave a `tool_use` whose input parses as a valid but *partial* object.
+- **It caps iterations.** Without a cap, a model stuck in a retry pattern burns money until someone notices.
+- **The executor never raises into the loop.** Every failure becomes a `tool_result` with `is_error: true` and a message that tells Claude what to do next.
+- **It validates input before acting**, because tool inputs are untrusted model output. (`strict: true` on the definition guarantees schema shape; your code still checks business validity.)
+
+In production you'd add approval gates for side-effecting tools, persistence of the transcript so a run can resume, per-step timeouts, and tracing. *Agent harnesses: loop to managed* covers those.
+
+### The same agent with the Tool Runner
+
+The Tool Runner (beta in the SDKs) generates schemas from typed functions, runs the loop, executes tools, and feeds results back:
+
+```python title="runner.py"
+import json
+import anthropic
+from anthropic import beta_tool
+
+client = anthropic.Anthropic()
+
+@beta_tool
+def get_order(order_id: str) -> str:
+    """Look up a customer order by its order ID (format A-####).
+
+    Returns status, items, carrier, tracking number and whether the
+    shipping address can still be changed. Does not return payment details.
+
+    Args:
+        order_id: Order ID, e.g. A-1001.
+    """
+    return json.dumps(orders_api.get(order_id), sort_keys=True)
+
+runner = client.beta.messages.tool_runner(
+    model="claude-opus-5-5",
+    max_tokens=16000,
+    system=SYSTEM_PROMPT,
+    tools=[get_order, update_shipping_address],
+    messages=[{"role": "user", "content": user_input}],
+    max_iterations=25,
+)
+final = runner.until_done()        # or: for message in runner: ... to observe each turn
+print(final.stop_reason)           # still check it: a capped run can end on tool_use or pause_turn
+```
+
+If a tool function raises, the runner catches the exception and sends Claude a `tool_result` with `is_error: true` carrying the exception's type and message. Recent SDK versions also resume `pause_turn` automatically. The runner isn't a black box: iterating it yields each assistant message *before* its tools run, so you can inspect pending calls and gate them, and you can intercept or modify tool results. "I need an approval step" is not a reason to drop to the manual loop: gate inside the tool function (return "the user declined" instead of executing) or intervene per iteration.
+
+Write the manual loop when you need something the runner doesn't expose: a custom transport, unusual request shapes, or control flow that interleaves unrelated work mid-loop.
+
+## Parallel tool calls
+
+By default, Claude may emit several `tool_use` blocks in one turn when the calls are independent: reading three files, looking up two orders, querying four regions. The API doesn't prescribe execution order: run independent, read-only calls concurrently (`asyncio.gather`) to cut latency, and run calls with side effects or ordering dependencies sequentially.
+
+Parallelism is valuable, and it's fragile in one specific way: **the history teaches it.** If your code has ever returned results in separate user messages, Claude sees a transcript in which parallel calls "didn't happen", and it tends to stop making them. Anthropic's docs also suggest a system-prompt nudge when you want more parallelism (invoke all independent operations simultaneously rather than sequentially).
+
+To turn it off, set `disable_parallel_tool_use: true` inside `tool_choice`: with `auto`, Claude then calls **at most one** tool per turn. Do this when your tools genuinely can't run concurrently and you'd rather not serialize them yourself, or when each call's result should inform the next. Even then, the code-level fix is often better: run them sequentially in your executor and keep Claude's planning parallel.
+
+## `tool_choice`: who decides whether to call
+
+| Value | Meaning |
+|---|---|
+| `{"type": "auto"}` | Claude decides whether to call tools and which. The default when tools are present. |
+| `{"type": "none"}` | Claude may not call tools this turn. |
+| `{"type": "any"}` | Claude must call at least one tool. |
+| `{"type": "tool", "name": "..."}` | Claude must call this specific tool. |
+
+**On the newest models (Opus 5.5, Sonnet 5.5, Fable 5.x), `any` and `tool` return a 400.** Forcing was also always a blunt instrument: the API prefilled the turn, so the model couldn't think or explain before the call. The current idioms:
+
+- **Steer with `auto` and the prompt.** "Use `create_support_case` to open a case for this ticket." Then **check that the call happened**, because `auto` doesn't guarantee one, and re-prompt or route if not.
+- **Keep the argument guarantee with `strict: true`.** If a call is made, its input matches the schema exactly.
+- **If the tool only existed to get JSON back, use structured outputs** (`output_config.format`) instead of a fake tool. *Structured output & extraction* covers this.
+
+<ExamTip>
+A design that relies on `tool_choice: {"type": "tool"}` to force an extraction call on Opus 5.5 will fail with a 400. The right answer is structured outputs for "I need JSON back", or `auto` with clear instructions plus `strict: true` and a check that the call was made for "I need this action taken". Watch for distractors that add `temperature: 0` or assistant prefill: both are rejected by current models.
+</ExamTip>
+
+## Errors: tell Claude the truth, usefully
+
+A tool result is the model's only window onto what happened. If a lookup fails and your code returns `"[]"` or `"{}"` without `is_error`, Claude reads that as a successful lookup that found nothing, and it will confidently tell the customer they have no orders. **An empty success on failure is the most dangerous tool bug there is**, because nothing downstream can tell it apart from the truth.
+
+Return failures with `is_error: true` and a message that says what went wrong and what to do next. Different failures need different guidance:
+
+| Failure class | Example | What the result should say | Should Claude retry? |
+|---|---|---|---|
+| **Transient** | Upstream timeout, 503, rate limit | "Inventory service unavailable after 3 retries. Try again later or proceed without stock data and say so." | Maybe later; your code should already have retried with backoff |
+| **Validation** | Bad ID format, missing field, date in the wrong format | "order_id must look like A-1234; got '1234'. Ask the customer to confirm the ID." | Yes, with corrected input |
+| **Not found** | Valid ID, no record | "No order A-1234 for this customer. Check the ID or search by email." | Possibly with different input |
+| **Business rule** | Refund over the policy limit, account not verified | "Refund of $640 exceeds the $500 agent limit. Do not retry. Offer escalation to a supervisor." | No: explain or escalate |
+| **Permission** | Caller lacks access | "Not authorized to view billing for this account." | No |
+
+Claude handles these well. Given a clear validation error, it typically corrects and retries a couple of times before giving up and explaining. Given a business-rule error that says "do not retry", it moves on to the alternative. Given an opaque `"Error 500"`, it guesses. Keep stack traces and internal hostnames out of results: they waste tokens and leak implementation details into a context that may be shown to users.
+
+<ExamTip>
+"A subagent's search tool times out and returns an empty list; the orchestrator writes a report saying there's no evidence." The fix is a **structured error result** (`is_error: true`, failure type, what was attempted, any partial results), so the caller can retry or route around it. Silent empty success is the anti-pattern; "add a prompt telling the agent to double-check empty results" is the weak distractor.
+</ExamTip>
+
+## Client tools, Anthropic-defined tools and server tools
+
+Not every tool is one you write. There are three kinds, and they differ in who defines the schema and who executes the call.
+
+| Kind | Examples (`type`) | Schema defined by | Executed by | You handle |
+|---|---|---|---|---|
+| **User-defined client tools** | Your `get_order`, `create_case`, ... | You | Your code | `tool_use` → `tool_result` |
+| **Anthropic-defined client tools** | `bash_20250124`, `text_editor_20250728` (named `str_replace_based_edit_tool`), `memory_20250818`, `computer_toolset_20260801` | Anthropic (built into the model; no `input_schema`) | **Your code**, in your environment | `tool_use` → `tool_result`, plus sandboxing |
+| **Server tools** | `web_search_20260209`, `web_fetch_20260209`, `code_execution_20260120`, tool search | Anthropic | **Anthropic's infrastructure** | Nothing per call; results appear in the response |
+
+**Anthropic-defined client tools** exist because the model has been trained on their exact interfaces, so it uses them more reliably than an equivalent tool you'd invent. Declare them by `type` and `name` only. But Anthropic hosts nothing for them: the shell the `bash` tool runs in, the files the text editor edits, and the store behind memory are yours. Treat their inputs as untrusted model output: confine file paths to a root directory, run commands in a sandbox with an allowlist and timeouts.
+
+**Server tools** run inside the API call. Claude emits a `server_tool_use` block, Anthropic executes it, and a result block (for example `web_search_tool_result`) appears **in the same assistant turn**, followed by Claude's continued reasoning. You never send a `tool_result` for them. Failures come back as HTTP 200 with an error object inside the result block, so check the content, not just the status code.
+
+Because a server-side turn can involve many internal iterations (search, read, search again), the API may pause a long one and return `stop_reason: "pause_turn"`. Append the response as the assistant turn and send the request again; the server picks up where it left off. Don't add a "please continue" user message.
+
+The **MCP connector** (`mcp_servers` plus an `mcp_toolset` entry, beta) is a related server-side mechanism: Anthropic connects to a remote MCP server and runs its tools for you. *Model Context Protocol in depth* covers it.
+
+<Deep title="Thinking and tool use: why you must pass blocks back untouched">
+With adaptive thinking, Claude can think before a tool call and again after the results come back, interleaved within one agentic turn. The thinking blocks (often with their text omitted, but always carrying a signature) are part of the assistant content. Send them back exactly as received on the next request. On current models, prior-turn thinking is preserved and bound to the conversation that produced it, so modifying or reordering it, or editing earlier turns client-side, can invalidate it, break the prompt cache from that point, and on some models cause a 400. The simple rule (`messages.append({"role": "assistant", "content": response.content})`) handles all of this correctly. Anything clever is a liability.
+</Deep>
+
+## Programmatic tool calling
+
+Standard tool use costs one model round trip per sequential call, and every intermediate result lands in the context. "Check budget compliance for 20 employees" becomes 20 round trips and thousands of expense line items in the window, almost none of which matter to the final answer.
+
+**Programmatic tool calling** lets Claude write a script that calls your tools as functions inside the code execution sandbox. When the script calls a tool, execution pauses and the API returns an ordinary `tool_use` block to you. You run the tool and send the result back. The result goes **to the running code, not into Claude's context**. The script loops, filters and aggregates, and only its final output reaches Claude.
+
+You opt a tool in with `allowed_callers`:
+
+```python title="ptc_request.py"
+response = client.messages.create(
+    model="claude-opus-5-5",
+    max_tokens=16000,
+    tools=[
+        {"type": "code_execution_20260120", "name": "code_execution"},
+        {
+            "name": "get_expenses",
+            "description": "Expense line items for one employee and quarter. "
+                           "Returns a JSON array of objects: date, category, amount_eur, approved.",
+            "input_schema": {
+                "type": "object",
+                "properties": {"employee_id": {"type": "string"}, "quarter": {"type": "string"}},
+                "required": ["employee_id", "quarter"],
+            },
+            "allowed_callers": ["code_execution_20260120"],   # callable from Claude's code
+        },
+    ],
+    messages=[{"role": "user", "content": "Which of my 20 reports exceeded their Q3 travel budget?"}],
+)
+```
+
+The `tool_use` blocks that arrive carry a `caller` field identifying the code-execution run that made them. A few protocol differences matter: the user message answering a programmatic call may contain **only** `tool_result` blocks (no text), results must be text, you must pass the `container` ID back on the continuation, and a pending call times out after a few minutes. `allowed_callers` is guidance, not a security boundary: be ready for a direct call to any tool you define. Strict tools and MCP-connector tools can't be called programmatically.
+
+Anthropic reports meaningful savings: on agentic search benchmarks, adding programmatic tool calling improved scores while using about a quarter fewer input tokens. It pays when there are many dependent calls or large intermediate results to filter. It doesn't when there's a single call or Claude genuinely needs to reason over every intermediate result.
+
+## Eager input streaming
+
+When you stream a response that calls a tool, the API by default buffers and validates each tool parameter before streaming it. For a tool whose input is a whole file or document, that can mean a long silent gap. Setting `eager_input_streaming: true` on the tool streams the input fragments as they're generated. The trade-off: the API no longer validates that parameter, so you must validate the accumulated input yourself before running the tool, and treat `stop_reason: "max_tokens"` with a `tool_use` present as a truncated, non-executable call.
+
+## Security in one paragraph
+
+Two directions of untrusted data cross the tool boundary. **Tool inputs** are model output: validate them, confine paths, scope queries, and enforce authorization in code. Never let the model supply the identity it acts as. **Tool results** often carry content from outside your control (web pages, emails, documents, third-party APIs) and can contain instructions aimed at the model, which is indirect prompt injection. Keep such content inside `tool_result` blocks rather than the system prompt, and design so that even a fully manipulated model can only do what the current user is allowed to do. *Auth & security of integrations* and *Guardrails & prompt injection* go deep on both.
+
+<KeyTakeaways>
+- Tools are rendered into the prompt (first in order, before `system`). Each definition costs tokens on every request and forms the front of the cache prefix.
+- Claude emits `tool_use` blocks and stops with `stop_reason: "tool_use"`; your code executes and replies with `tool_result` blocks keyed by `tool_use_id`, immediately after, results first, all results for a turn in one user message.
+- Always append the full `response.content`, branch on `stop_reason` (`tool_use`, `end_turn`, `pause_turn`, `max_tokens`, `refusal`, `model_context_window_exceeded`), never execute tools from a truncated or refused turn, and cap iterations.
+- Prefer the Tool Runner; it handles the loop, errors and approval hooks. Write the manual loop when you need control it doesn't expose.
+- Forced `tool_choice` (`any`/`tool`) returns 400 on the newest models: use `auto` with instructions plus `strict: true`, check the call happened, or use structured outputs.
+- Report failures with `is_error: true` and actionable, class-specific messages. Never return empty success on failure.
+- Client tools run in your code; Anthropic-defined client tools (bash, text editor, memory, computer use) have fixed schemas but still run in your environment; server tools run on Anthropic's infrastructure and may `pause_turn`.
+- Programmatic tool calling moves chains of calls into code so intermediate results never touch the context.
+</KeyTakeaways>
+
+<QuizSet>
+
+<Quiz
+  scenario="A team's manual agent loop looks like this: call the API; if the response contains any text block, return that text to the user; otherwise run the tools and loop. Users report the agent often replies 'Let me check that for you' and then nothing happens."
+  question="What's the root cause?"
+  options={[
+    { text: "The model is too small to plan multi-step tool use, so it announces a lookup it never actually issues.", why: "The model did plan the call. It emitted text plus a tool_use block, and the code exited before running it." },
+    { text: "The loop branches on the presence of text, not on stop_reason; one turn can hold text and tool_use.", correct: true, why: "stop_reason == 'tool_use' is the control signal. A turn can contain both text and tool_use blocks, so checking for text exits early." },
+    { text: "tool_choice is left at 'auto', which lets Claude narrate; setting it to 'any' would force the call.", why: "Forcing with 'any' returns a 400 on Opus 5.5, and it wouldn't fix a loop that ignores the tool calls Claude already makes." },
+    { text: "The system prompt doesn't forbid preamble, so Claude ends its turn right after announcing the lookup.", why: "Claude didn't end its turn; it emitted text plus a tool_use block. Prompting around a protocol bug is fragile. The loop must branch on stop_reason." },
+  ]}
+/>
+
+<Quiz
+  question="Claude's response contains three tool_use blocks. How should your code send the results?"
+  options={[
+    { text: "Three separate user messages, one tool_result each, in the order the calls appeared.", why: "The API accepts this, but it teaches Claude to stop making parallel calls. All results for one turn belong in one user message." },
+    { text: "One user message: a short text summary first, then the three tool_result blocks.", why: "tool_result blocks must come first in the message. Text before them is a 400." },
+    { text: "One user message with three tool_result blocks matched by tool_use_id, then optional text.", correct: true, why: "This is the documented format: immediately after the assistant turn, results first, all in one message." },
+    { text: "Only the first call's result; Claude will re-request the other two once it has used it.", why: "Every tool_use needs a matching tool_result in the next message, or the request fails with a 400." },
+  ]}
+/>
+
+<Quiz
+  scenario="A CRM lookup tool catches all exceptions and returns an empty JSON array when the CRM API times out. During an outage, the sales copilot told several account managers that their key accounts 'have no open opportunities'."
+  question="What's the best fix?"
+  options={[
+    { text: "Add a system prompt rule: 'If a lookup returns no results, tell the user the data may be unavailable.'", why: "Then real empty results get the same hedge, and the model still can't tell a failure from a genuine empty result. The information is missing at the source." },
+    { text: "Return is_error: true with a message saying the CRM timed out and no data should be inferred.", correct: true, why: "The tool must report failure truthfully and actionably. The model then explains the outage instead of asserting a false fact." },
+    { text: "Switch to a larger model that is better at noticing when an empty result looks suspicious.", why: "An empty array is indistinguishable from a true 'none'. No model can recover information the tool threw away." },
+    { text: "Disable the tool automatically during CRM outages so the agent never sees misleading results.", why: "Removing the tool doesn't fix the misleading contract. The agent may then answer from memory, and the next partial failure still looks like success." },
+  ]}
+/>
+
+<Quiz
+  question="An agent uses the web_search server tool and sometimes receives stop_reason 'pause_turn'. What should the code do?"
+  options={[
+    { text: "Return the partial text to the user; pause_turn signals the answer is complete enough to show.", why: "The turn is unfinished. Returning it gives the user a partial answer." },
+    { text: "Send a tool_result for each server_tool_use block, then call the API again to continue.", why: "Server tools already produced their results. Sending a tool_result for a srvtoolu id is a 400." },
+    { text: "Append a user message saying 'Continue' so the model knows to resume, then call again.", why: "The docs say not to. The API detects the trailing server tool block and resumes on its own; an extra user message changes the conversation." },
+    { text: "Append the response as the assistant turn, re-send otherwise unchanged, and cap continuations.", correct: true, why: "That lets the server resume the paused server-side loop. A continuation cap prevents runaway loops." },
+  ]}
+/>
+
+<Quiz
+  scenario="An extraction service on Opus 5.5 started failing with HTTP 400 after a model upgrade. It defines a record_invoice tool and sets tool_choice to that tool to force Claude to return the extracted fields as the tool's input."
+  question="What's the most appropriate change?"
+  options={[
+    { text: "Use structured outputs with the invoice schema and drop the fake tool.", correct: true, why: "Forced tool_choice is rejected on Opus 5.5. The tool only existed to get JSON back, which is exactly what structured outputs (output_config.format) do, with schema guarantees." },
+    { text: "Switch tool_choice to 'any', since only forcing a specific named tool was removed.", why: "'any' is also forced tool use and is rejected on the same models." },
+    { text: "Add an assistant prefill of '{' so the response is forced to start as a JSON object.", why: "Prefill is rejected on current models too." },
+    { text: "Pin the service permanently to the previous model, which still accepts forced tool_choice.", why: "It works short term but ties the system to an aging model and skips the supported mechanism. Any model change should go through evals, not be driven by a deprecated idiom." },
+  ]}
+/>
+
+<Quiz
+  scenario="A finance agent must compute total spend per vendor across 300 invoices, each fetched with get_invoice. In the current design, Claude calls get_invoice 300 times; the context fills with invoice JSON, and runs are slow and expensive."
+  question="Which approach best addresses this?"
+  options={[
+    { text: "Enable compaction so the accumulated invoice JSON is summarized automatically as the context fills.", why: "Summarizing financial data loses exact figures, and the round trips remain. It treats the symptom." },
+    { text: "Raise max_tokens and the iteration cap so the agent has room to finish all 300 calls.", why: "That lets the expensive pattern run longer. It doesn't reduce round trips or context." },
+    { text: "Use programmatic tool calling (or an aggregate tool) so code sums invoices and Claude sees totals.", correct: true, why: "Intermediate results stay out of the context and round trips collapse into one script. An aggregate tool achieves the same at the source." },
+    { text: "Set disable_parallel_tool_use so invoices arrive one at a time and context grows more gradually.", why: "That makes it slower, and the same 300 results still land in the context." },
+  ]}
+/>
+
+</QuizSet>

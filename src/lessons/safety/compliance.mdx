@@ -1,0 +1,415 @@
+A hospital wants an assistant that drafts discharge summaries. A German insurer wants claims triage. A federal agency wants document analysis. A bank wants to delete a customer's data on request, including whatever ended up in your vector index. None of these projects fails on prompt quality. They fail, or stall for months in security review, because nobody could answer three questions: **which rules apply, which controls satisfy them, and what evidence proves it.**
+
+Blueprint objective 5.4 names GDPR, HIPAA and FedRAMP. The exam won't ask you to recite articles of law. It asks you to make architecture choices that keep a design compliant: picking a platform route that can carry the workload, using only features covered by the customer's data arrangement, keeping regulated data out of places it shouldn't be, and being able to prove all of it later.
+
+<Callout type="mental">
+**Compliance is a mapping: each obligation → a named control → an owner → an evidence artifact.** Your architecture decides which controls are even possible. The platform route decides whose contracts and certifications apply, the feature set decides what data is stored where, and your data flows decide what can be deleted, audited and explained.
+</Callout>
+
+<Callout type="warn" title="Read this lesson as a map, not as legal advice">
+Certifications, eligibility lists and regulatory timelines change. Everything Anthropic-specific below was checked against Anthropic's documentation in November 2026, but in a real engagement you confirm current status with Anthropic (the Trust Center, your contract, your account team) and with the cloud provider, and you involve the customer's legal and compliance owners. The durable skill is the method.
+</Callout>
+
+## From obligation to control to evidence
+
+Auditors and security reviewers think in **control matrices**. Each row takes one obligation and answers: what mechanism satisfies it, who owns that mechanism, and what artifact proves it works. Build this table during design, not after launch. It turns vague worries ("is this GDPR compliant?") into a list of concrete, checkable items, and gaps show up as empty cells.
+
+| Obligation | Control | Owner | Evidence |
+|---|---|---|---|
+| GDPR data minimization | PII detection and pseudonymization before any prompt is built | Platform engineering | Redaction test suite results; sampled prompt audits |
+| GDPR right to erasure | Subject-ID lineage on every derived store, plus an erasure job | Data engineering | Erasure tickets with per-store deletion confirmations |
+| GDPR processor terms and transfers | DPA with the model provider; documented transfer mechanism | Legal / privacy | Executed DPA, SCCs, transfer impact assessment |
+| HIPAA business associate requirement | BAA signed; HIPAA-enabled organization used only for PHI workloads | Security and legal | Signed BAA; org configuration export; CI test showing ineligible features are rejected |
+| HIPAA minimum necessary | Retrieval scoped to the current encounter; field-level filtering of records | Application team | Design doc; access logs showing scoped queries |
+| Data residency (contractual) | Workspace restricted to `allowed_inference_geos: ["us"]` | Platform engineering | Admin API export of workspace settings; usage reports by inference geo |
+| No customer data in vendor training | Commercial terms; ZDR where contracted | Procurement | Contract clauses; ZDR confirmation from the vendor |
+| Accountability for consequential decisions | Human approval gate with decision records | Operations | Approval logs with reviewer, evidence and outcome |
+| AI transparency to users | Disclosure in the UI that AI is involved | Product | UI screenshots; release checklist |
+| Auditability | Append-only log of model, prompt version, tool calls and policy decisions | Platform engineering | Log retention configuration; a reconstructed sample decision |
+
+The "evidence" column is what separates a real control from an intention. "We redact PII" is an intention. "Here's the redaction test suite, its pass rate on 2,000 labeled examples, and last month's sampled audit" is evidence.
+
+<ExamTip>
+The exam's prep objective says: **map each compliance obligation to a named control, owner and evidence artifact.** When an answer option offers a policy statement ("the team will be trained not to paste PHI"), and another offers a technical control with evidence ("a HIPAA-enabled org with a BAA, and the API rejects ineligible features"), the second is almost always the better answer. Policies matter, but controls you can prove are what pass audits.
+</ExamTip>
+
+## Who processes the data depends on the route
+
+Before any regulation, settle the **data processor** question. Under GDPR, HIPAA and most enterprise contracts, the customer is responsible for choosing processors that meet their obligations. Which company processes the prompts depends on the delivery route (*Models, thinking & platforms* introduced the routes):
+
+| Route | Data processor | Whose retention, BAA and certifications apply |
+|---|---|---|
+| Claude API (first party) | Anthropic | Anthropic's terms, DPA, ZDR and HIPAA arrangements |
+| Claude Platform on AWS | Anthropic (reached through AWS) | Anthropic's retention policy; ZDR on request; **HIPAA readiness not available** on this route |
+| Claude Models on Google Cloud (Anthropic managed) | Anthropic | Anthropic's retention policy; ZDR on request (an existing ZDR arrangement doesn't carry over to the new organization this route creates) |
+| Claude in Microsoft Foundry | Anthropic | HIPAA-eligible with a BAA with Anthropic plus the HIPAA configuration on the Azure subscription |
+| Amazon Bedrock | AWS | AWS's data handling, BAA and compliance programs |
+| Vertex AI (Google managed) | Google | Google Cloud's data handling, BAA and compliance programs |
+
+This is why "use Bedrock" or "use Vertex" is a compliance decision, not just a procurement one. On those routes the cloud provider is the processor, so the customer's existing AWS or Google agreements, BAAs, regional controls and authorizations carry the workload. The trade-off is feature parity: Bedrock and Vertex AI don't offer every first-party feature, so check each feature the design needs on the route you choose.
+
+## Anthropic's data controls
+
+### Training and retention
+
+Two commitments come up in every security review:
+
+- **No training on commercial data by default.** Anthropic doesn't use inputs or outputs from its commercial products (the API, Claude for Work, Claude Gov and others under the Commercial Terms) to train models by default. Consumer plans follow different terms, which is one reason enterprises shouldn't let staff use personal accounts for company data.
+- **Bounded retention.** The platform documentation describes the design: retained data is never used for training without express permission, only what's technically necessary is kept, and data is purged on the shortest practical schedule. Anthropic's privacy center gives the standard backstop for commercial accounts: inputs and outputs are deleted automatically within 30 days, unless you've chosen longer retention for a feature (the Files API, for example) or agreed different terms (such as ZDR).
+
+Some retention applies **regardless of arrangement**. If content is flagged by Anthropic's trust and safety systems for a Usage Policy violation, inputs and outputs may be kept for up to 2 years, and data can be retained where the law requires it (legal holds). Contracts and DPIAs should mention this rather than promise "zero, always".
+
+### Zero data retention (ZDR)
+
+Under a ZDR arrangement, Anthropic doesn't store prompts or responses at rest after the API response is returned. It's arranged through Anthropic's sales team, enabled **per organization** (a new organization needs it enabled separately), and covers the Messages and Token Counting APIs for eligible features, plus Claude Code used with a ZDR organization's API keys.
+
+The crucial detail is the **feature eligibility table**. A feature that needs to store state can't be zero-retention:
+
+| ZDR-eligible (Messages API) | **Not** ZDR-eligible |
+|---|---|
+| Messages API and token counting | Message Batches (results retained 29 days) |
+| Prompt caching (KV cache held in memory for the TTL only) | Files API (kept until deleted or expired) |
+| Structured outputs and strict tools (*qualified*: the JSON schema is cached up to 24 hours) | Code execution and programmatic tool calling (container data up to 30 days) |
+| Thinking, effort, fast mode, 1M context | Agent Skills via the API |
+| Citations, search results, PDFs sent inline | MCP connector |
+| Client-side tools: bash, text editor, memory, computer use | Message threads |
+| Web search and web fetch (but **not** their dynamic-filtering variants) | Managed Agents (sessions persist until deleted), except self-hosted |
+| Context editing, threshold compaction, tool search | The Console and its playground |
+| `inference_geo` data residency | Covered Models (Fable 5.x, Mythos 5.x) unless expressly authorized |
+
+The trap: **under ZDR, the API does not block ineligible features.** Using one is treated as a choice to step outside the ZDR arrangement for that data, and the feature's own retention applies. So a ZDR customer's compliance depends on your code never using those features. Enforce it in the shared client wrapper rather than trusting every developer to remember:
+
+```python title="zdr_guard.py"
+COVERED_MODEL_PREFIXES = ("claude-fable-", "claude-mythos-")   # require 30-day retention
+
+class ComplianceViolation(Exception):
+    pass
+
+def assert_zdr_safe(params: dict) -> None:
+    """Called by the shared client wrapper before every Messages request in a ZDR org."""
+    model = params["model"]
+    if model.startswith(COVERED_MODEL_PREFIXES):
+        raise ComplianceViolation(f"{model} requires 30-day retention; not allowed under ZDR.")
+    for key in ("mcp_servers", "thread", "container"):
+        if params.get(key):
+            raise ComplianceViolation(f"'{key}' is not ZDR-eligible.")
+    for tool in params.get("tools", []):
+        tool_type = tool.get("type", "")
+        if tool_type.startswith("code_execution"):
+            raise ComplianceViolation("Code execution is not ZDR-eligible.")
+        if tool_type in ("web_search_20260209", "web_fetch_20260209"):
+            raise ComplianceViolation("Dynamic-filtering web tools are not ZDR-eligible; use the basic versions.")
+
+# The wrapper also exposes no Batches, Files or Managed Agents methods at all.
+```
+
+Pair it with a test in CI, and re-check the eligibility table when you adopt any new feature or beta. It changes as features ship.
+
+### Covered Models and the 30-day requirement
+
+Claude Fable 5.2 and the other Fable and Mythos models are **Covered Models**. They require 30-day data retention and aren't available under ZDR unless Anthropic expressly authorizes it. A request from an organization or workspace whose retention doesn't meet the requirement fails with `400 invalid_request_error` ("your organization or workspace must have data retention enabled"), even though the payload is valid.
+
+A ZDR organization that wants Fable for one workload can enable standard 30-day retention **for a single workspace** (not the Default Workspace) while the rest of the organization stays ZDR. Architecturally, that workspace becomes a separate data-handling zone with its own documented scope: which workloads may use it, and which data may be sent there. On Bedrock and Vertex AI the 30-day requirement also applies, but the retained data stays within the cloud provider's environment.
+
+<ExamTip>
+"A ZDR customer wants a feature that isn't ZDR-eligible" (Batches for nightly scoring, code execution for analysis, the MCP connector, Managed Agents, Fable 5.2) → **they can't use it without stepping outside their arrangement.** Good answers: an eligible alternative (synchronous Messages calls instead of Batches, a client-side tool in your own sandbox instead of server-side code execution, your own MCP client instead of the connector, a non-covered model), or a deliberate, documented exception approved by the data owner, such as a separate workspace with 30-day retention for non-sensitive data. "It's fine, the API would have rejected it" is wrong. Under ZDR it doesn't.
+</ExamTip>
+
+### HIPAA readiness
+
+For protected health information, Anthropic offers **HIPAA readiness** on the Claude API. With a signed Business Associate Agreement (BAA) and a HIPAA-enabled organization, you can process PHI using eligible features. Eligible organizations can review and execute Anthropic's standard BAA directly in the Console (on the data retention settings page). Organizations that need a negotiated BAA go through sales.
+
+How it differs from ZDR:
+
+- It's a **broader set of safeguards** (encryption, access controls, audit logging) rather than immediate deletion. If you handle PHI, it's the arrangement to use, and you don't also need ZDR.
+- It's **enforced by the API.** A HIPAA-enabled organization that sends a request with an ineligible feature gets a 400 listing the offending features. (A few client-side tools are accepted but remain outside HIPAA coverage.)
+- It's **permanent and organization-wide.** Once enabled, an administrator can't disable it. If you need both HIPAA and general-purpose workloads, use separate organizations.
+
+The eligible set is narrower than ZDR's. The Messages API, token counting, prompt caching, structured outputs, thinking and effort, citations, inline PDFs, web search (basic), `inference_geo`, and client-side tools such as bash, text editor, memory and computer use are covered. Not covered, among others: Batches, the Files API (including PDFs sent through it), code execution, Agent Skills, the MCP connector, message threads, Managed Agents, web fetch, context editing, threshold compaction, tool search, the advisor tool, and most beta features. HIPAA readiness also doesn't cover Claude Code, Console usage, or Claude Platform on AWS. On Bedrock and Vertex AI, the cloud provider's HIPAA program and BAA apply.
+
+One detail is easy to miss and very exam-friendly: **never put PHI in JSON schemas.** Structured outputs compile your schema into a grammar that's cached separately from message content and doesn't get the same protections. Property names, `enum` values, `const` values and `pattern` regexes must contain no patient data. Patient-specific information belongs only in message content.
+
+### Data residency: `inference_geo` and workspace geo
+
+Two separate settings govern where data goes on Anthropic-operated routes:
+
+- **Inference geo** controls where model inference runs. Set `inference_geo` per request to `"global"` (the default) or `"us"`. US-only inference costs 1.1x standard pricing on current models. The response's `usage.inference_geo` reports where it actually ran. Workspaces can enforce policy with `allowed_inference_geos` (a request outside the list gets a 400) and `default_inference_geo`.
+- **Workspace geo** controls where data is stored at rest and where endpoint processing happens. It's fixed when the workspace is created, and `"us"` is currently the only option.
+
+```python
+response = client.messages.create(
+    model="claude-opus-5-5",
+    max_tokens=1024,
+    inference_geo="us",          # rejected with a 400 if the workspace doesn't allow it
+    messages=[{"role": "user", "content": "Summarize this case file."}],
+)
+assert response.usage.inference_geo == "us"   # evidence for the audit log
+```
+
+Notice what's missing: there's **no EU inference geo** on the first-party routes today. A customer that requires processing inside the EU therefore looks at cloud routes with regional controls, such as Vertex AI's EU multi-region endpoint or Bedrock's European regions, after checking that the needed models and features exist there. On Bedrock and Vertex AI, `inference_geo` doesn't apply: the region comes from the endpoint or inference profile. On Foundry, Azure-hosted deployments can use the US Data Zone deployment type.
+
+For workspace-level policy, enforce residency in configuration, not in code. A developer who forgets `inference_geo` on one call shouldn't break the customer's contract. With `allowed_inference_geos: ["us"]` and `default_inference_geo: "us"` on the workspace, every key in it is held to the rule.
+
+### Encryption keys, certifications and the Trust Center
+
+- **Customer-managed encryption keys (CMEK):** organizations can register a key held in their own cloud KMS and attach it to a workspace (via the Admin API's external keys). Know one side effect: in a CMEK organization, structured outputs and strict tool use aren't available on Fable and Mythos models, so those workloads validate output in code.
+- **Certifications:** Anthropic lists SOC 2 Type I and Type II, ISO/IEC 27001:2022 (information security management) and ISO/IEC 42001:2023 (AI management systems), plus the HIPAA-ready configuration, for its commercial offerings. Reports and documentation are on the **Anthropic Trust Center** (trust.anthropic.com), some under NDA. Security reviewers will ask for them, so point them there early.
+- **DPA:** Anthropic's Data Processing Addendum, with Standard Contractual Clauses, is incorporated into its Commercial Terms.
+
+## The regulations, from an architect's seat
+
+### GDPR
+
+GDPR applies whenever you process personal data of people in the EU. For an LLM system, the obligations that shape architecture are:
+
+| Principle or right | What it means for the design |
+|---|---|
+| **Lawful basis** (Art. 6) and **purpose limitation** | Know why each piece of personal data enters a prompt. Data collected for support can't silently be reused to build marketing profiles. |
+| **Data minimization** | Send the model only the fields the task needs. Pseudonymize identifiers where the task doesn't need them. |
+| **Transparency** | Tell people that AI processes their data, and how. |
+| **Access and erasure** (Arts. 15, 17) | You must be able to find and delete a person's data **everywhere it went**: transcripts, logs, traces, vector indexes, caches, eval sets, review queues. |
+| **Automated decisions** (Art. 22) | Decisions with legal or similarly significant effects, based solely on automated processing, trigger rights to human intervention and explanation. Design a human review path for them. |
+| **Processors** (Art. 28) | A DPA with each processor, including the model provider and your vector database host. |
+| **International transfers** (Chapter V) | Data leaving the EU needs a transfer mechanism, such as an adequacy decision or SCCs, with a documented assessment. |
+| **DPIA** (Art. 35) | High-risk processing, which many AI use cases are, needs a data protection impact assessment before launch. |
+
+Be precise about residency. GDPR doesn't flatly forbid processing outside the EU. It requires a lawful transfer mechanism. Many EU customers nevertheless *contractually* require EU-only processing, and that requirement, not GDPR itself, often drives the platform choice. Ask which one you're dealing with during discovery.
+
+### HIPAA
+
+HIPAA governs **protected health information** handled by covered entities (providers, health plans, clearinghouses) and their **business associates**: vendors that create, receive, maintain or transmit PHI on their behalf. A model provider processing PHI is a business associate, so the rule is simple: **no BAA, no PHI.** That applies to every component PHI touches, including the LLM provider, the vector database, the observability backend, the eval tooling and the human review platform.
+
+Other obligations that shape the design:
+
+- **Minimum necessary:** use and disclose only the PHI the task needs. Retrieval scoped to the current patient encounter beats "load the whole chart".
+- **Security Rule safeguards:** access controls, audit logs, encryption, integrity controls, for PHI at rest and in transit, in *your* systems too.
+- **No PHI in places the BAA doesn't cover:** logs shipped to an uncovered SaaS tool, error messages in a ticketing system, JSON schemas, user profile metadata, analytics events.
+
+### FedRAMP and government workloads
+
+FedRAMP authorizes **cloud services** for US federal use at Low, Moderate or High impact levels. A model on its own isn't a cloud service, so authorization attaches to the platform that hosts it. As of November 2026, Anthropic's public sector guidance says:
+
+| Route | Authorization status (verify before relying on it) |
+|---|---|
+| Claude API from Anthropic (including Claude Platform on AWS) | **Not FedRAMP authorized** today |
+| Amazon Bedrock in AWS GovCloud (US) | FedRAMP High, and approved for DoD IL4/IL5 workloads; AWS authorizes each model separately. The path for ITAR-controlled data |
+| Amazon Bedrock, commercial US East/West regions | FedRAMP Moderate |
+| Google Vertex AI with Assured Workloads | FedRAMP High (not an IL5 environment) |
+| Claude for Government | Anthropic's FedRAMP High product, running inside Palantir's FedStart boundary (not IL5) |
+| Claude Enterprise | Not authorized; Anthropic is pursuing FedRAMP Moderate |
+
+The architectural lesson is the durable part: **a government workload typically reaches Claude through an authorized cloud environment**, and the specific model and region must be on that environment's authorized list. Check the provider's current service list and the agency's authorization boundary, and expect fewer features than on the first-party API.
+
+### Other frameworks you'll meet
+
+- **SOC 2:** an auditor's report on a vendor's controls (Type I: designed correctly at a point in time; Type II: operating effectively over a period). Customers ask for the vendor's report, and your own system may need one.
+- **ISO/IEC 27001 and 42001:** certified management systems for information security and for AI governance respectively. 42001 is increasingly requested for AI vendors and is a useful framework for your own AI governance.
+- **EU AI Act:** a risk-tiered regulation. Some practices are **prohibited** outright (in force since February 2025). **High-risk** systems, including AI used in employment decisions, credit scoring, education and access to essential services, face requirements for risk management, data governance, documentation, logging, human oversight and accuracy. **Transparency obligations** require telling people they're interacting with AI and labeling certain AI-generated content. **General-purpose AI model** providers such as Anthropic have their own obligations (since August 2025), separate from those of companies deploying the models. Application dates for high-risk obligations were pushed back by the EU's 2026 "Digital Omnibus" agreement (to December 2027 for standalone high-risk systems under the provisional deal), so check the current timeline.
+- **Sectoral rules:** PCI DSS for card data (keep card numbers out of prompts and logs entirely), GLBA for US financial data, FERPA for student records, state privacy laws such as CCPA/CPRA.
+
+## Data handling architecture
+
+Most compliance controls are data-flow design. The diagram below shows a pattern that works across regulations.
+
+<Diagram
+  caption="A compliance-aware data flow. Identifiers are swapped for tokens before prompts are built, the mapping lives in a separate vault, every derived store is tagged with subject IDs for erasure, and logs hold metadata and references rather than raw content."
+  chart={`
+flowchart TD
+  S["Source systems: CRM, EHR, tickets"] --> P["Pseudonymizer: detect PII, swap for tokens"]
+  P --> V[("Token vault: token to real value")]
+  P --> B["Prompt builder: minimum necessary fields"]
+  B --> M["Claude via the compliant route"]
+  M --> R["Re-identify for the authorized user"]
+  R --> U[Authorized user]
+  B --> L[("Audit log: IDs, versions, decisions")]
+  S --> E["Embedding pipeline, tagged with subject_id"]
+  E --> X[("Vector index")]
+  X --> B
+`}
+/>
+
+### Pseudonymization before the prompt
+
+Many tasks don't need real identities. A complaint classifier doesn't need the customer's name, and a contract summarizer doesn't need the counterparty's bank account. Replace identifiers with stable tokens before building the prompt, and swap them back only for users authorized to see them.
+
+```python title="pseudonymize.py"
+import re
+import secrets
+
+PATTERNS = {
+    "EMAIL": re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+"),
+    "PHONE": re.compile(r"\+?\d[\d\s().-]{7,}\d"),
+    "IBAN": re.compile(r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b"),
+}
+
+def pseudonymize(text: str, vault, conversation_id: str) -> str:
+    """Swap identifiers for tokens. The mapping lives in a separate, access-controlled vault."""
+    for kind, pattern in PATTERNS.items():
+        def swap(m):
+            token = f"[{kind}_{secrets.token_hex(3)}]"
+            vault.put(conversation_id, token, m.group())
+            return token
+        text = pattern.sub(swap, text)
+    return text   # names and free-text identifiers need an NER model on top of the regexes
+
+def reidentify(text: str, vault, conversation_id: str, viewer) -> str:
+    if not viewer.may_see_identifiers:
+        return text
+    for token, value in vault.items(conversation_id):
+        text = text.replace(token, value)
+    return text
+```
+
+Know the limits. Regexes miss names and free-text identifiers, so production systems add a named-entity model. Removing identifiers can hurt quality when the task genuinely depends on them. And **pseudonymized data is still personal data under GDPR**, because the vault can reverse it. It reduces exposure and narrows who can see what. It doesn't take the system out of scope.
+
+### Tenant segregation
+
+Multi-tenant systems need isolation enforced by structure, not instructions (*Auth & security of integrations* covers the access-control side): separate indexes or namespaces per tenant, tenant ID taken from the authenticated session, per-tenant encryption keys where contracts require them, caches and logs keyed by tenant, and separate workspaces or organizations where tenants have different data arrangements (one ZDR, one HIPAA, one standard).
+
+### Erasure across derived stores
+
+An erasure request is where weak architectures get caught. The customer deletes the person from the CRM, and the person lives on in a dozen places your LLM system copied them to. Make **lineage** a design rule: every derived artifact carries the subject IDs and source document IDs it came from, so erasure is a query, not an investigation.
+
+| Store | What lingers | How to erase |
+|---|---|---|
+| Conversation transcripts | Full text of chats | Delete by subject ID; respect your retention schedule |
+| Application logs and traces | Prompts, outputs, tool arguments if you logged them | Log metadata and references by default; delete or expire content logs |
+| **Vector index** | Embeddings and chunk text from the person's documents | Delete chunks by `subject_id` or source document metadata; re-run any derived summaries |
+| Semantic or response caches (yours) | Cached answers keyed by similar prompts | Key by tenant and subject; purge on erasure |
+| Prompt cache (Anthropic's) | KV representations held in memory | Expires with its TTL (minutes to an hour); nothing to do |
+| Files API uploads | Uploaded documents | Delete through the API; they persist until deleted or expired |
+| Batch results | Inputs and outputs of batch jobs | Retained 29 days on Anthropic's side; delete your copies |
+| Managed Agents sessions and memory stores | Transcripts and memories | Persist until you delete them; delete via the API |
+| Eval datasets built from production | Real cases copied into test sets | Tag cases with subject IDs; remove or re-anonymize |
+| Human review queues and labeled data | Evidence bundles, reviewer notes | Same lineage tags; purge |
+| Backups | Everything | Documented expiry; erasure takes effect as backups age out |
+
+<ExamTip>
+"A user exercises their right to erasure. The team deletes them from the main database and the conversation store. What did they miss?" Look for **embeddings in the vector index** (the most common answer), your own response caches, logs and traces, eval datasets built from production, and files stored with the model provider. The best answer adds lineage tagging so every derived store can be purged by subject ID.
+</ExamTip>
+
+## Audit trails and reproducibility
+
+When a regulator, auditor or customer asks "why did the system decide this, on 3 March, for this person?", you need to reconstruct the decision. That requires logging more than the output:
+
+```json title="decision record (one per consequential action)"
+{
+  "decision_id": "dec_7f3a91",
+  "timestamp": "2026-03-03T14:22:05Z",
+  "tenant_id": "t_acme",
+  "subject_ref": "subj_5521",
+  "route": "claims_triage",
+  "model": "claude-opus-5-5",
+  "request_id": "req_011CXq...",
+  "prompt_version": "claims-triage@2026-02-18#a1c9e2",
+  "tool_schema_version": "claims-tools@v14",
+  "retrieved_doc_ids": ["policy_4.2", "claim_88123/doc_3"],
+  "tool_calls": [{"name": "get_claim", "args_hash": "9b1e...", "policy": "allow"}],
+  "guardrail_results": {"input_screen": "ok", "output_screen": "ok"},
+  "decision": {"outcome": "refer_to_adjuster", "reasons": ["missing_police_report"]},
+  "human_review": {"reviewer_id": "u_219", "action": "approved", "at": "2026-03-03T15:01:44Z"},
+  "inference_geo": "us"
+}
+```
+
+Design notes:
+
+- **Version everything that shapes behavior**: the model ID (pin it, never "latest"), the prompt template, the tool schemas, the retrieval index version and the guardrail policy version. Without them you can't reproduce or explain a decision, and you can't tell whether a change caused a regression.
+- **Store references, not raw content, by default.** Document IDs and hashes let you reconstruct context from source systems without copying regulated data into the log store. Where you must keep content, protect it like the source data and give it a retention period.
+- **Make the log append-only** and access-controlled, with its own retention policy matched to the regulation (some require years).
+- **Record the human.** Who approved, when, and what they saw.
+
+Even with perfect logs, LLM outputs aren't bit-for-bit reproducible. Re-running the same request may give a different answer. Reproducibility for audit means you can show **what the system saw and decided**, not that you can regenerate identical text. That's another reason to have the model produce structured decisions with reasons as part of the output, which you log, rather than relying on re-generation later.
+
+## Choosing a platform for compliance
+
+Pulling it together:
+
+| Customer situation | Likely route and controls |
+|---|---|
+| US healthcare provider, PHI in prompts | Claude API with a BAA and HIPAA-enabled organization (or Foundry with the HIPAA configuration, or the customer's existing BAA with AWS or Google), eligible features only, minimum-necessary retrieval, no PHI in logs or schemas |
+| Financial firm with a ZDR requirement | Claude API or Claude Platform on AWS with ZDR, a client wrapper that blocks ineligible features, non-covered models, synchronous calls instead of Batches |
+| EU company requiring EU-only processing | A cloud route with EU regional endpoints (after checking model and feature availability), a DPA, DPIA, pseudonymization |
+| US federal agency, FedRAMP High | Bedrock in GovCloud or Vertex AI with Assured Workloads, models on the authorized list, Claude for Government for end-user chat |
+| ITAR or DoD IL4/IL5 data | Bedrock in AWS GovCloud |
+| Enterprise standardized on AWS IAM and billing, needing first-party features | Claude Platform on AWS (remember: no HIPAA readiness there) |
+
+<KeyTakeaways>
+- Build a control matrix: obligation → control → owner → evidence. Evidence is what makes a control real.
+- The route decides the processor: Anthropic on the Claude API, Claude Platform on AWS, the Anthropic-managed Google Cloud route and Foundry; AWS or Google on Bedrock and Vertex AI.
+- Commercial data isn't used for training by default. ZDR covers only eligible features, and under ZDR the API does not block ineligible ones (Batches, Files, code execution, MCP connector, Skills, threads, Managed Agents), so enforce it in your client.
+- Covered Models (Fable 5.x, Mythos 5.x) need 30-day retention: a ZDR org gets a 400 unless a non-default workspace enables retention.
+- HIPAA: BAA plus a permanent, org-level HIPAA readiness setting; the API rejects ineligible features; never put PHI in JSON schemas; every component touching PHI needs a BAA.
+- `inference_geo` offers `us` or `global` (US at 1.1x), enforced per workspace. There's no EU inference geo on first-party routes, so EU-only processing points to cloud regional endpoints.
+- FedRAMP attaches to the hosting platform: Bedrock GovCloud (High, IL4/5, ITAR) and Vertex AI with Assured Workloads (High). The first-party Claude API isn't FedRAMP authorized today.
+- Design for erasure with subject-ID lineage across every derived store, especially vector indexes, and log versioned decision records rather than raw content.
+</KeyTakeaways>
+
+<QuizSet>
+
+<Quiz
+  scenario="A US hospital network wants Claude to draft discharge instructions from clinical notes. The prototype runs on a standard Claude API organization and logs full prompts to a third-party observability SaaS for debugging."
+  question="What's the most important change before any real patient data flows?"
+  options={[
+    { text: "Add a system-prompt instruction telling Claude never to repeat patient identifiers in its output.", why: "This doesn't address the legal requirement. PHI would still flow to vendors without BAAs, and output wording isn't the issue." },
+    { text: "Enable zero data retention so Anthropic deletes prompts and outputs as soon as they're processed.", why: "ZDR isn't the HIPAA arrangement, and it does nothing about the observability vendor, which receives full prompts." },
+    { text: "Move to a HIPAA-enabled org with a signed BAA, and stop sending PHI to any logger without a BAA.", correct: true, why: "No BAA, no PHI: the model provider and every other component that touches PHI must be covered. Using only eligible features, minimum-necessary retrieval and PHI-free logs complete the controls." },
+    { text: "Move to the most capable model, since errors in discharge instructions carry clinical risk.", why: "Model choice doesn't create a compliant data path." },
+  ]}
+/>
+
+<Quiz
+  scenario="A fintech customer has a zero data retention arrangement with Anthropic. Their data team wants to score 200,000 transactions nightly using the Message Batches API for the 50% discount."
+  question="What's the best response?"
+  options={[
+    { text: "Go ahead: if Batches weren't allowed under ZDR, the API would reject the request outright.", why: "Under ZDR the API does not block ineligible features. Using Batches silently steps outside the arrangement, and batch data is retained for 29 days." },
+    { text: "Use Batches, but delete the results from your own storage immediately after processing.", why: "Deleting your copy doesn't change Anthropic's 29-day retention of batch data, which is what the ZDR arrangement is about." },
+    { text: "Run it on Claude Fable 5.2 instead, for higher per-transaction accuracy under the same arrangement.", why: "Fable 5.2 is a Covered Model requiring 30-day retention, so it isn't available under ZDR either." },
+    { text: "Batches isn't ZDR-eligible: use synchronous Messages calls, or get an owner-approved exception.", correct: true, why: "This keeps the workload inside the arrangement using eligible features (prompt caching can help with cost), and makes any exception an explicit, documented, owned decision." },
+  ]}
+/>
+
+<Quiz
+  scenario="A user of a RAG-based HR assistant submits a GDPR erasure request. The team deletes their records from the HR system and their chat transcripts."
+  question="Which store is most likely to still contain the person's data?"
+  options={[
+    { text: "The vector index, which holds embeddings and chunk text from documents about the person.", correct: true, why: "Derived stores are the classic miss. Embeddings and chunks persist until deleted by subject or document metadata, which is why lineage tagging matters." },
+    { text: "Anthropic's prompt cache, which keeps every prompt prefix it has seen for later reuse.", why: "The prompt cache holds KV representations in memory only for its TTL (minutes to an hour), then expires." },
+    { text: "The model's weights, which were updated by learning from the HR conversations over time.", why: "Commercial API data isn't used for training by default. The model didn't learn from these conversations." },
+    { text: "The system prompt, which the team may have filled with employee records for fast lookups.", why: "A well-designed system keeps per-user records out of the static system prompt, and nothing suggests this one doesn't. This isn't the most likely place." },
+  ]}
+/>
+
+<Quiz
+  question="A healthcare customer with HIPAA readiness enabled defines a structured output schema containing an enum of the specific patient's medication names. What's wrong with this design?"
+  options={[
+    { text: "Nothing: structured outputs are HIPAA-eligible, so everything in the request is protected.", why: "Structured outputs are eligible, but schemas are compiled into grammars and cached separately from message content, without the same PHI protections." },
+    { text: "Schemas are cached separately without PHI protections; patient data must stay in messages.", correct: true, why: "Anthropic's PHI handling guidelines say explicitly: no PHI in JSON schema definitions, including property names, enums and patterns." },
+    { text: "Enums aren't supported in structured outputs, so the schema is rejected at request time.", why: "Enums are supported. The problem is what's in this one." },
+    { text: "Structured outputs are blocked for HIPAA-enabled organizations, so the request will fail.", why: "They're HIPAA-eligible. The request would succeed, which is exactly why the design error is dangerous." },
+  ]}
+/>
+
+<Quiz
+  scenario="A US federal civilian agency needs Claude for document analysis on data categorized FedRAMP High. The team's prototype uses the first-party Claude API."
+  question="What should the architect recommend?"
+  options={[
+    { text: "Keep the first-party API and set inference_geo to 'us' to satisfy the federal requirement.", why: "US-only inference is a residency control, not a FedRAMP authorization. The first-party API isn't FedRAMP authorized today." },
+    { text: "Use Claude Platform on AWS, since it runs on AWS infrastructure that already holds FedRAMP High.", why: "Claude Platform on AWS is operated by Anthropic and, per Anthropic's guidance, isn't FedRAMP authorized either." },
+    { text: "An authorized route such as Bedrock in GovCloud, confirming the model is on its authorized list.", correct: true, why: "FedRAMP authorization attaches to the hosting cloud service. Government workloads reach Claude through authorized environments (Bedrock in AWS GovCloud, Vertex AI with Assured Workloads); per-model authorization and feature availability must be verified." },
+    { text: "Have Anthropic sign a BAA, which extends to cover federal data-handling requirements.", why: "A BAA is a HIPAA instrument. It has nothing to do with FedRAMP authorization." },
+  ]}
+/>
+
+<Quiz
+  scenario="An EU insurer's contract requires that all AI processing of customer data happen inside the EU. The design team proposes the first-party Claude API with inference_geo set appropriately."
+  question="What's the flaw in this plan?"
+  options={[
+    { text: "inference_geo applies only to Haiku models, so the larger tiers can't be pinned to a region.", why: "It's supported on Claude 4.6 and later models across tiers. The problem is the available values." },
+    { text: "GDPR forbids any processing outside the EU, so no US-headquartered provider can be used.", why: "GDPR permits transfers with a lawful mechanism such as SCCs. Here the EU-only rule comes from the contract, which is a stricter requirement." },
+    { text: "inference_geo is a per-workspace setting, so it can't be applied to individual requests.", why: "It can be set per request and constrained per workspace. That isn't the issue." },
+    { text: "First-party geos are only 'us' and 'global'; EU-only needs a cloud route's EU regions.", correct: true, why: "There's no EU inference geo on the first-party API today, so the contractual requirement points to a cloud provider's EU regional endpoints, checked for model and feature availability." },
+  ]}
+/>
+
+</QuizSet>

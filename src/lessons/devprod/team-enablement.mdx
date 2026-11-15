@@ -1,0 +1,413 @@
+A well-configured Claude Code setup for one engineer is a personal productivity win. The same tool across 300 engineers and 400 repositories is a platform. It needs policy that holds on every laptop, shared knowledge that stays current, distribution of skills and tooling, cost controls, unattended runs in CI, review practices that keep AI-written code trustworthy, and a credible answer when a VP asks whether any of it is working.
+
+Domain 7 is small on the exam (7%), but the questions are recognizable: a CI job hangs, an org-wide rule is being enforced per repo, large-PR reviews are inconsistent, a team wants to share skills. The previous lesson, *Claude Code, configured properly*, covered the configuration model. This one is about operating it for an organization.
+
+<Callout type="mental">
+**Policy flows down, knowledge lives with the code, and unattended runs must be explicit.** What must hold everywhere goes in managed settings, which nobody can override. How a codebase works goes in the repository, versioned and reviewed like code. A headless run has nobody to answer a prompt or notice a mistake, so everything it may do, how long it may run and what counts as done has to be stated up front.
+</Callout>
+
+## Rolling out to a team
+
+Anthropic's admin guide frames deployment as an ordered set of decisions. Following that order avoids the classic mistake of handing out seats first and discovering policy gaps later.
+
+<Steps>
+  <Step title="Choose the provider">Claude for Teams/Enterprise (per-seat, Claude Code plus claude.ai, the default recommendation), Claude Console (API, pay as you go), or Amazon Bedrock, Google Cloud Vertex AI or Microsoft Foundry to inherit an existing cloud's compliance and billing. Some features, such as cloud sessions, Code Review and Remote Control, need a claude.ai organization.</Step>
+  <Step title="Decide how settings reach devices">Server-managed settings from the admin console, MDM/OS policy, or a managed settings file. Covered below.</Step>
+  <Step title="Decide what to enforce">Permission deny rules, sandboxing, MCP and plugin restrictions, hook restrictions, model and effort limits, version floors.</Step>
+  <Step title="Set up usage visibility">The analytics dashboard, OpenTelemetry export, spend reports.</Step>
+  <Step title="Review data handling">Training policy (none on Team, Enterprise, API and cloud plans), ZDR, HIPAA configuration, gateways for audit logs.</Step>
+  <Step title="Pilot, then expand">A small group establishes the cost and usage baseline and seeds the repo kit before wider rollout.</Step>
+</Steps>
+
+SSO, SCIM and seat assignment live at the Claude account level, not in Claude Code settings. A developer who sees "You haven't been added to your organization yet" has a seat without Claude Code access, and the fix is in the admin console.
+
+The human side matters as much. Adoption spreads through **champions**, engineers who already use the tool well and share concrete, reusable techniques in the channels the team already reads: a prompt, a hook config, a skill. Anthropic publishes a champion kit and a communications kit for this. The goal is **self-sufficiency**: a team that maintains its own CLAUDE.md, skills and hooks, rather than a central team fielding every question.
+
+## Shared configuration: the repo kit
+
+Everything that describes *how this codebase works* belongs in the repository, where it's versioned, reviewed and picked up by everyone who clones it.
+
+| Committed | Purpose |
+|---|---|
+| `CLAUDE.md` (or `AGENTS.md`) | Commands, conventions, gotchas |
+| `.claude/rules/*.md` | Path-scoped conventions |
+| `.claude/settings.json` | Team permissions, hooks, env, enabled plugins |
+| `.claude/skills/` | Team workflows: release, migrations, incident triage |
+| `.claude/agents/` | Team subagents: reviewer, test writer |
+| `.mcp.json` | Shared MCP servers, secrets via `${VAR}` |
+| `.worktreeinclude` | Gitignored files (like `.env`) to copy into new worktrees |
+
+Personal files stay out of git: `CLAUDE.local.md` and `.claude/settings.local.json`.
+
+Treat this kit as code. Put `.claude/` and `CLAUDE.md` under CODEOWNERS, review changes to hooks and `allowed-tools` the way you'd review a CI script (they execute on teammates' machines), and fix a recurring review comment by editing CLAUDE.md rather than repeating it in chat. Remember the trust gate: committed `allow` rules and most `env` values apply only after each developer trusts the folder, while `deny` and `ask` apply at once.
+
+## Managed settings: organization policy
+
+A repo's `.claude/settings.json` is the wrong place for org policy. Developers can override its scalar values locally, it has to be copied into every repository, and nothing stops a repo from omitting it. **Managed settings** sit at the top of the precedence stack: nothing in user, project or local files, and no `--settings` flag, overrides a managed key. List keys still merge, so developers can add to a managed deny list but not remove from it.
+
+| Delivery | How | When it's read | Use when |
+|---|---|---|---|
+| Server-managed | claude.ai admin console (Teams/Enterprise), or a self-hosted Claude apps gateway | At startup, then polled hourly | No MDM; unmanaged devices; cloud sessions |
+| MDM / OS policy | macOS profile in the `com.anthropic.claudecode` domain; Windows `HKLM\SOFTWARE\Policies\ClaudeCode` | At startup, checked every 30 minutes | You already manage devices with Jamf, Intune, Group Policy |
+| File | `managed-settings.json` (plus optional `managed-settings.d/*.json`) in `/Library/Application Support/ClaudeCode/`, `/etc/claude-code/`, or `C:\Program Files\ClaudeCode\` | At startup and on file change | Linux hosts, images you build, no MDM |
+| Windows HKCU | `HKCU\SOFTWARE\Policies\ClaudeCode` | Only if no admin source is present | Convenience default, not enforcement (user-writable) |
+
+When several managed sources reach one machine, the default (`managedSourcesBehavior: "first-wins"`) uses the highest-ranked one, in the order server, then MDM, then file, and ignores the rest. Set `"merge"` to compose them. Endpoint-managed sources resist tampering because writing them requires admin rights. Server-managed settings are easier to change, and they're the **only** kind that reaches Anthropic-hosted cloud sessions. On a machine, `/status` shows the winning source, for example `Enterprise managed settings (file)`.
+
+```json title="/etc/claude-code/managed-settings.json"
+{
+  "permissions": {
+    "deny": ["Read(./.env)", "Read(./.env.*)", "Read(./secrets/**)", "Bash(terraform apply *)"],
+    "disableBypassPermissionsMode": "disable"
+  },
+  "sandbox": { "enabled": true },
+  "availableModels": ["opus", "sonnet", "haiku"],
+  "allowedMcpServers": [
+    { "serverUrl": "https://mcp.internal.example.com/*" },
+    { "serverUrl": "https://mcp.sentry.dev/*" }
+  ],
+  "extraKnownMarketplaces": {
+    "acme-tools": { "source": { "source": "github", "repo": "acme/claude-plugins" } }
+  },
+  "enabledPlugins": { "acme-guardrails@acme-tools": true },
+  "strictKnownMarketplaces": [
+    { "source": "github", "repo": "acme/claude-plugins" }
+  ],
+  "env": {
+    "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
+    "OTEL_METRICS_EXPORTER": "otlp",
+    "OTEL_LOGS_EXPORTER": "otlp",
+    "OTEL_EXPORTER_OTLP_ENDPOINT": "https://otel.internal.example.com:4317"
+  }
+}
+```
+
+A set of **managed-only keys** turn ordinary settings into locks. They have no effect outside a managed source:
+
+| Key | Effect |
+|---|---|
+| `allowManagedPermissionRulesOnly` | Only managed permission rules count. Project and user allow rules, and skills' `allowed-tools`, are ignored |
+| `allowManagedHooksOnly` | User, project and plugin hooks don't run (plugins force-enabled by managed settings are exempt) |
+| `allowManagedMcpServersOnly` | Only the managed `allowedMcpServers` list counts |
+| `strictKnownMarketplaces` / `blockedMarketplaces` | Allowlist or blocklist plugin marketplace sources |
+| `strictPluginOnlyCustomization` | Skills, agents, hooks and MCP servers only from plugins, not user or project files |
+| `disableSideloadFlags` | Rejects `--plugin-dir`, `--agents`, `--mcp-config` |
+| `forceRemoteSettingsRefresh` | Startup blocks until server settings are fetched; fails closed |
+
+A managed `CLAUDE.md` (or the `claudeMd` key) carries organization-wide *guidance*: coding standards and compliance reminders. The docs draw the line explicitly: settings are for technical enforcement, the managed CLAUDE.md is for behavioral guidance, and only the former is enforced.
+
+<ExamTip>
+"Enforce a rule across every repository / every developer" → **managed settings** (server-managed, MDM or file), not a CLAUDE.md line copied into each repo and not a committed `.claude/settings.json` per repo. Watch for the precision distractors: a managed `model` is only a starting default (the lock is `availableModels`), the HKCU registry isn't an enforcement channel, and MDM or file policy doesn't reach cloud sessions, which only server-managed settings do. If the question says "telemetry must go to our collector", that's a managed `env` block too: repositories can't set the OpenTelemetry exporter variables.
+</ExamTip>
+
+## Distributing skills and tooling: plugin marketplaces
+
+A project skill is perfect for one repository. When the same skills, agents, hooks and MCP servers are needed in thirty repositories, copying them drifts. A **plugin** packages them as one versioned unit, and a **marketplace** is the catalog that lists plugins and where to fetch each one.
+
+```json title="acme/claude-plugins/.claude-plugin/marketplace.json"
+{
+  "name": "acme-tools",
+  "owner": { "name": "Acme Developer Platform" },
+  "plugins": [
+    { "name": "acme-guardrails", "source": "./plugins/acme-guardrails",
+      "description": "Protected-path hooks, secret scanning, approved MCP servers" },
+    { "name": "payments-skills", "source": "./plugins/payments-skills",
+      "description": "Release, migration and incident-triage skills for payments services" }
+  ]
+}
+```
+
+Each plugin directory has `.claude-plugin/plugin.json` plus `skills/`, `agents/`, `hooks/hooks.json`, `.mcp.json` as needed. Its skills run namespaced, as `/payments-skills:release`. `claude plugin validate` checks both files.
+
+There are three ways to get plugins onto machines:
+
+- **Individually**: `claude plugin marketplace add acme/claude-plugins`, then `claude plugin install payments-skills@acme-tools` (or the `/plugin` menu).
+- **Per repository**: declare `extraKnownMarketplaces` and `enabledPlugins` in the repo's `.claude/settings.json`. They apply after the folder is trusted, and each contributor installs with `--scope project`.
+- **Fleet-wide**: the same two keys in **managed settings**. Claude Code registers the marketplace and installs the plugins at the next session. Users can't disable a managed-enabled plugin, and setting a plugin to `false` blocks it everywhere.
+
+Lock down where plugins may come from with `strictKnownMarketplaces` (an allowlist of sources), `blockedMarketplaces`, and `disableSideloadFlags`. For CI images that can't clone at runtime, pre-populate a plugin directory and point `CLAUDE_CODE_PLUGIN_SEED_DIR` at it.
+
+One distribution caveat from *Prompt caching, modular prompts & Skills*: skills don't sync across surfaces automatically. Filesystem skills in Claude Code, skills uploaded to the API, and skills on claude.ai are separate, so a skill library that must work everywhere needs a deliberate publishing step for each surface.
+
+## Spend and access controls
+
+Typical cost is useful for sizing. Anthropic reports an enterprise average of about **$13 per developer per active day** and $150–250 per developer per month, with 90% of users under $30 per active day. Pilot first to get *your* baseline.
+
+The controls depend on how you buy:
+
+| Plan | See spend | Cap spend | Other levers |
+|---|---|---|---|
+| Teams / Enterprise | Spend report in org analytics (per user, per model); Enterprise Analytics API | Seat allowance is the default ceiling; usage credits with spend limits at org, group or member level | Enterprise: org default model, model restrictions and effort limits, enforced server-side |
+| Claude Console (API) | Console cost page; Claude Code Analytics API | Spend limits on the auto-created "Claude Code" workspace | A workspace **rate limit** so Claude Code can't starve production workloads |
+| Bedrock / Vertex AI / Foundry | Cloud cost tools | Cloud budgets, or a Claude apps gateway with per-user spend limits | Managed `availableModels`, `model`, `maxEffortLevel` |
+
+Model and effort policy also belongs in managed settings on every provider: `availableModels` restricts what can be selected (main session, subagents and skills), and `maxEffortLevel` caps effort. For automation, the hard caps are per run: `--max-turns` and `--max-budget-usd` in `claude -p`, `max_turns` and `max_budget_usd` in the Agent SDK.
+
+On the access side, `forceLoginMethod` and `forceLoginOrgUUID` keep developers from signing in with a personal account on a work machine, and `requiredMinimumVersion` keeps outdated binaries from starting.
+
+## Headless and CI
+
+### `claude -p`: Claude Code with nobody watching
+
+The canonical exam scenario: "We added Claude Code to a CI step and the job hangs until timeout." Interactive Claude Code waits for a human. **`-p` (`--print`) runs one prompt non-interactively and exits** with status 0 on success and non-zero on failure. It reads stdin, so `cat build.log | claude -p "explain the root cause"` works.
+
+Unattended runs need everything explicit:
+
+| Concern | Flags |
+|---|---|
+| What it may do | `--allowedTools "Read,Edit,Bash(pnpm test *)"`; `--permission-mode dontAsk` (deny anything not pre-approved) or `auto` (classifier review); `--disallowedTools` to remove tools |
+| What counts as unanswerable | `-p` starts in Manual mode, and calls needing approval are **denied**. `--permission-prompts none` also tells Claude not to retry them |
+| When it stops | `--max-turns 20`, `--max-budget-usd 3` |
+| What comes back | `--output-format text \| json \| stream-json`; `--json-schema` for validated `structured_output` |
+| Reproducibility | `--bare`: skip auto-discovery of hooks, skills, plugins, MCP servers, auto memory and CLAUDE.md, and pass what's needed via `--settings`, `--mcp-config`, `--append-system-prompt` |
+| Continuity | `--resume <session_id>` (the ID is in the JSON output) or `--continue` |
+
+`--output-format json` returns one object with `result`, `session_id`, `total_cost_usd` and, with `--json-schema`, a `structured_output` field. Check that the field is present: a run that ends without valid output omits it. `stream-json` (with `--verbose`) emits newline-delimited events, starting with a `system/init` event whose `plugin_errors` and `mcp_server_errors` arrays let CI fail fast when a plugin or server didn't load.
+
+**`--bare` is the recommended mode for scripts and will become the default for `-p`.** Without it, `claude -p` loads whatever is on the runner: a teammate's `~/.claude` hooks on a shared box, or the project's `.mcp.json`. It also never shows the workspace trust dialog, so a repository's hooks and MCP servers run in an untrusted checkout. For CI on code you didn't write, such as fork PRs or third-party repos, use `--bare` (it authenticates from `ANTHROPIC_API_KEY` or an `apiKeyHelper` in `--settings`, never from a subscription login) or `--setting-sources user` to keep project settings out.
+
+Here is a per-file review step built from those parts:
+
+```bash title="ci/review-file.sh"
+#!/usr/bin/env bash
+# Review one file's diff; emit validated JSON findings. Called once per changed file.
+set -euo pipefail
+file="$1"
+schema='{"type":"object","required":["findings"],"properties":{"findings":{"type":"array","items":{
+  "type":"object","required":["line","severity","issue"],"properties":{
+  "line":{"type":"integer"},"severity":{"enum":["high","medium","low"]},"issue":{"type":"string"}}}}}}'
+
+git diff origin/main...HEAD -- "$file" | claude --bare -p \
+  --append-system-prompt "Review this diff for correctness bugs against docs/SPEC.md. Skip style." \
+  --allowedTools "Read,Grep" --permission-mode dontAsk \
+  --max-turns 10 --max-budget-usd 1 \
+  --output-format json --json-schema "$schema" \
+  | jq -e '.structured_output' > "reviews/$(echo "$file" | tr / _).json"
+```
+
+`jq -e` fails the step if `structured_output` is missing, so a refused or truncated run can't pass silently.
+
+### The GitHub Action
+
+`anthropics/claude-code-action@v1` runs Claude Code inside GitHub workflows, and it's built on the Agent SDK. Quick setup is `/install-github-app` from a Claude Code session (github.com only). It installs the Claude GitHub App, stores the credential as a repo secret (`ANTHROPIC_API_KEY`, or `CLAUDE_CODE_OAUTH_TOKEN` generated with `claude setup-token` for subscription billing) and opens a PR with workflow files.
+
+- **Interactive mode** (no `prompt` input): Claude responds to `@claude` mentions in issues and PRs.
+- **Automation mode** (with a `prompt`): it runs on any event, including `schedule`. The prompt can be plain text or a skill invocation (`/skill-name`, or `/plugin:skill` with the `plugin_marketplaces` and `plugins` inputs).
+- **CLI flags** go in `claude_args` (`--max-turns`, `--model`, `--allowedTools`, `--mcp-config`). Settings JSON goes in `settings`.
+- **Who can trigger**: the actor needs write access, and bots are rejected unless listed in `allowed_bots`, which prevents trigger loops.
+
+```yaml title=".github/workflows/claude-review.yml"
+name: Code Review
+on:
+  pull_request:
+    types: [opened, synchronize, ready_for_review, reopened]
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+      - uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          plugin_marketplaces: "https://github.com/anthropics/claude-plugins-official.git"
+          plugins: "code-review@claude-plugins-official"
+          prompt: "/code-review:code-review --comment ${{ github.repository }}/pull/${{ github.event.pull_request.number }}"
+          claude_args: '--max-turns 15 --allowedTools "mcp__github_inline_comment__create_inline_comment"'
+```
+
+For an organization, install the GitHub App once at org level and use an org-level Actions secret with a Console API key rather than someone's personal OAuth token. Better still, use **workload identity federation**: the action exchanges the workflow's GitHub OIDC token for API access through a Console service account, so no long-lived secret is stored. `use_bedrock`, `use_vertex` and `use_foundry` route through your cloud with OIDC as well. A GitLab CI/CD integration exists on the same pattern.
+
+If all you want is automatic PR review on GitHub, Anthropic's managed **Code Review** product (Team and Enterprise plans, not available with ZDR) runs several agents per PR, verifies findings before posting, and comments inline. It never approves or blocks a PR, so the merge decision stays with humans.
+
+### The Agent SDK in pipelines
+
+When a pipeline step outgrows shell flags, for example when you need typed results, in-process hooks, custom tools or retry logic, use the Agent SDK (*Agent harnesses: loop to managed* covers it in depth). It's the same harness with the same options:
+
+```python title="ci/triage_failure.py"
+import asyncio, json, sys
+from claude_agent_sdk import query, ClaudeAgentOptions, ResultMessage
+
+SCHEMA = {"type": "object", "required": ["cause", "confidence", "suggested_fix"],
+          "properties": {"cause": {"type": "string"},
+                         "confidence": {"enum": ["high", "medium", "low"]},
+                         "suggested_fix": {"type": "string"}}}
+
+async def triage(log_path: str) -> dict | None:
+    options = ClaudeAgentOptions(
+        model="claude-sonnet-5-5",                 # cheaper tier is plenty for log triage
+        allowed_tools=["Read", "Grep", "Glob"],
+        disallowed_tools=["Edit", "Write", "Bash"],
+        permission_mode="dontAsk",
+        max_turns=15,
+        max_budget_usd=1.0,
+        output_format={"type": "json_schema", "schema": SCHEMA},
+    )
+    prompt = f"CI failed. Read {log_path} and the code it points to. Identify the root cause."
+    try:
+        async for msg in query(prompt=prompt, options=options):
+            if isinstance(msg, ResultMessage) and not msg.is_error and msg.structured_output:
+                return msg.structured_output
+    except Exception:
+        pass                                       # error results raise after being yielded
+    return None                                    # caller posts "triage unavailable", never guesses
+
+print(json.dumps(asyncio.run(triage(sys.argv[1]))))
+```
+
+| Need | Pick |
+|---|---|
+| One-shot task in a script or CI step | `claude -p` (with `--bare`) |
+| Respond to `@claude`, run skills on PR or issue events | GitHub Action |
+| Automatic review on every PR, no workflow to maintain | Code Review (managed) |
+| Typed results, custom tools, callbacks, your own orchestration | Agent SDK |
+
+## Keeping AI-generated work trustworthy
+
+The volume of AI-written code rises faster than review capacity. The practices that keep quality up all make verification cheap and independent.
+
+**Explore, plan, code, commit.** For non-trivial work, have Claude read the relevant code first, plan (in plan mode, or into a `SPEC.md`), implement against the plan, then commit in reviewable units. The plan doubles as the spec a reviewer checks against.
+
+**Give Claude a check, and ask for evidence.** Tests, a typecheck or a build exit code let Claude close its own loop. A `Stop` hook makes the check mandatory, and CI makes it mandatory again. "All tests pass" means nothing without the command and its output.
+
+**Small PRs.** Reviewers catch problems in a 200-line diff and wave through a 3,000-line one. Split mechanical bulk changes (`/batch` fans them out into units with their own worktrees and PRs) from logic changes.
+
+**Independent review.** The session that wrote the code reviews it badly, because it shares the reasoning that produced the bug. Use a reviewer with fresh context: `/code-review` (which runs in a fresh subagent), a read-only reviewer subagent, a second session, or the managed Code Review. Review against the spec and tell the reviewer to skip style. A reviewer asked to find problems will always find *something*, and fixing every nit adds pointless abstraction.
+
+**Per-file passes plus an integration pass.** One prompt over a 40-file PR spreads attention thin: early files get scrutiny, later ones get skimmed, and results vary run to run. Review each file in its own focused pass (as in the script above), then run a separate cross-file pass over the summaries and the interfaces between files for contract mismatches, missing call-site updates and inconsistent error handling.
+
+**Humans own irreversible steps.** Branch protection that automation can't bypass, required human approval on merges, and stricter routing for high-risk paths (auth, payments, migrations) via CODEOWNERS. This is the human-in-the-loop principle from *Failure modes & human-in-the-loop*: route review by risk and reversibility.
+
+**Parallel work without collisions.** Each parallel session gets its own worktree (`claude -w <name>`), with `.worktreeinclude` copying the gitignored files a fresh checkout needs.
+
+<ExamTip>
+"Reviews of large PRs are inconsistent; issues in later files are missed" → **per-file review passes plus a cross-file integration pass**, not a bigger model, a longer prompt, or "review more carefully" in the instructions. "Claude reviews its own PR and approves it" → use an **independent reviewer with fresh context**, and keep merge approval with a human. "Claude says the feature is done but CI fails" → give it a **check to run** (a `Stop` hook, tests in the loop), rather than asking it to be more careful.
+</ExamTip>
+
+## Supporting debugging and operations
+
+Claude Code is a strong incident-investigation tool because it reads, correlates and runs things: logs, traces, recent diffs, runbooks. Set it up so the investigation is fast and safe:
+
+- **Bring the evidence in.** Pipe logs (`kubectl logs … | claude -p "…"`), connect observability systems through MCP (Sentry, your tracing backend), and let it read recent commits and deploy history.
+- **Keep investigation read-only by default.** Start in plan mode or with a read-only subagent. Remediation goes through `ask` rules and humans, and production-mutating commands are denied in managed settings.
+- **Runbooks as skills.** An incident runbook in `.claude/skills/` loads when relevant and stays current through code review. Remediation skills get `disable-model-invocation: true` so a human decides when they run.
+- **Map symptoms to causes.** The method from *Diagnosing LLM system failures* applies: reproduce, isolate the layer, and check the cheap explanations first.
+
+Debugging Claude Code itself is part of the job when you own the rollout. The common symptoms:
+
+| Symptom | Likely cause | First check |
+|---|---|---|
+| CI step hangs until timeout | Interactive mode waiting for input | Use `-p` |
+| Headless run "can't do anything" | Calls needing approval are denied in `-p` | `--allowedTools` / `dontAsk`; `permission_denials` in the result message |
+| Same job behaves differently per runner | Machine-local `~/.claude` hooks, skills or MCP servers | `--bare`, explicit `--settings` / `--mcp-config` |
+| Teammates don't get the committed allow rules or plugins | Folder not trusted yet, or key not honored from project scope | Trust dialog; `/status`; the key's scope in the settings reference |
+| Org policy not applying on one machine | A higher managed source shadows it, or the session predates the change | `/status` (source shown), `claude doctor`, restart |
+| MCP server missing in CI | Not loaded under `--bare` / `--strict-mcp-config`, or failed validation | `mcp_server_errors` in `system/init` |
+| Instruction ignored | File didn't load, conflicting files, or vague wording | `/context`, `/memory`; then rewrite or enforce |
+
+## Measuring impact
+
+Leadership will ask whether the rollout works. The easy numbers are the misleading ones.
+
+**What the tools give you.** The analytics dashboard (Teams/Enterprise at claude.ai/analytics/claude-code, Console at platform.claude.com/claude-code) shows adoption (daily active users, sessions), lines of code accepted and suggestion accept rate. With the GitHub integration it also shows contribution metrics: merged PRs containing Claude Code-assisted lines, the share of all PRs, and PRs per user. These are deliberately conservative and unavailable under ZDR. OpenTelemetry export (enabled via a managed `env` block) adds per-user detail: `claude_code.session.count`, `token.usage`, `cost.usage`, `lines_of_code.count`, `commit.count`, `pull_request.count`, `active_time.total`, tool decision events and more. Prompts are redacted unless `OTEL_LOG_USER_PROMPTS=1`. *Observability & monitoring at scale* covers the pipeline.
+
+**Activity is not outcome.** Lines accepted, sessions and accept rate show that people use the tool. They don't show that the organization ships better software faster. Lines of code is the classic vanity metric: an agent that writes verbose code scores higher. Leaderboards invite gaming.
+
+**Measure the delivery system instead**, with a baseline taken before rollout:
+
+| Question | Metric |
+|---|---|
+| Are we faster? | PR cycle time (open → merge), lead time for changes, review turnaround |
+| Is quality holding? | Change failure rate, revert rate, escaped defects, incident count and time to restore |
+| Is it worth the money? | Cost per merged PR or per engineer-week, against the time saved |
+| Do engineers find it useful? | Periodic developer survey, retention of active users |
+
+Compare cohorts (a pilot group against a matched control, or before and after per team), control for confounders such as reorgs and release cycles, and report ranges instead of a single heroic number. The A/B discipline from *A/B tests & iterative improvement* applies: a hypothesis, a primary metric chosen in advance, enough sample, and no overclaiming.
+
+<KeyTakeaways>
+- Roll out in order: provider, settings delivery, enforcement, visibility, data handling, then a pilot that sets your cost baseline (about $13 per developer per active day on average). Champions spread technique, and the goal is team self-sufficiency.
+- Repo knowledge (CLAUDE.md, rules, settings, skills, agents, `.mcp.json`) is committed and reviewed like code. Org policy goes in managed settings, which nothing overrides. Only server-managed settings reach cloud sessions.
+- Managed-only locks (`allowManagedPermissionRulesOnly`, `allowManagedHooksOnly`, `strictKnownMarketplaces`, `strictPluginOnlyCustomization`…) turn ordinary settings into enforced policy.
+- Distribute shared skills, agents, hooks and MCP servers as plugins from a marketplace. Force-enable them with `extraKnownMarketplaces` and `enabledPlugins` in managed settings.
+- Spend controls depend on the plan: seat allowance plus usage-credit spend limits on Teams/Enterprise, workspace spend and rate limits on Console, cloud budgets or a gateway on Bedrock, Vertex AI and Foundry. Per run, use `--max-turns` and `--max-budget-usd`.
+- Headless runs: `claude -p` with explicit tools, permission mode, caps and output format. Prefer `--bare` for reproducibility, and remember `-p` skips the trust dialog. The GitHub Action wraps this, and the Agent SDK covers custom pipelines.
+- Trustworthy AI work comes from checks Claude must pass, small PRs, independent fresh-context review, per-file plus integration passes, and humans approving irreversible steps.
+- Measure delivery outcomes (cycle time, change failure rate, cost per merged PR) against a baseline, not lines of code or accept rates.
+</KeyTakeaways>
+
+<QuizSet>
+
+<Quiz
+  scenario="A team added a step to their CI pipeline that runs 'claude' with a prompt to fix lint errors. The job hangs until the 60-minute timeout on every run."
+  question="What's the most appropriate fix?"
+  options={[
+    { text: "Increase the job timeout to 120 minutes, since large repositories take longer to lint-fix.", why: "The job isn't slow, it's waiting for input that never comes. More time just burns more runner minutes." },
+    { text: "Run claude -p with the prompt, pre-approve tools with --allowedTools, and cap --max-turns.", correct: true, why: "Interactive mode waits for a human. -p runs non-interactively and exits, the allow list covers the calls it needs (others are denied rather than prompting), and the cap bounds a run that goes wrong." },
+    { text: "Start it with --dangerously-skip-permissions, so no permission prompt can block the run.", why: "Without -p it's still an interactive session waiting for input. And bypassing all permission checks on a CI runner is the wrong trade when an explicit allow list works." },
+    { text: "Add an instruction to CLAUDE.md telling Claude never to ask questions when it runs in CI.", why: "The hang is the interactive interface, not Claude's choice to ask. Instructions can't change how the process runs." },
+  ]}
+/>
+
+<Quiz
+  scenario="A bank's security team requires that Claude Code never runs terraform apply and never reads files under secrets/ on any developer machine. There are 400 repositories. A staff engineer proposes adding these rules to every repository's CLAUDE.md and .claude/settings.json through an automated PR."
+  question="What should the architect recommend?"
+  options={[
+    { text: "Proceed with the automated PRs, plus a CI check that fails if a repository removes the rules.", why: "Repo files can still be overridden locally for scalar keys, new repositories start without them, and the CLAUDE.md half is advisory anyway. It's a lot of machinery for a weaker guarantee." },
+    { text: "Put the rules in each developer's ~/.claude/settings.json through an onboarding script.", why: "User settings are the lowest precedence and are writable by the developer. That's personal preference, not policy." },
+    { text: "Rely on auto mode's classifier, which blocks risky infrastructure commands by default.", why: "The classifier is a model's judgment, and the org can't treat it as a guarantee. The docs say 'never' rules belong in deny rules or hooks." },
+    { text: "Deny terraform apply and reads of secrets/ in managed settings, deployed to every machine.", correct: true, why: "Deny rules for Bash(terraform apply *) and Read(./secrets/**), delivered via MDM, a managed settings file or server-managed settings, sit above every other scope, apply in every repository and hold in every permission mode." },
+  ]}
+/>
+
+<Quiz
+  scenario="A team uses Claude to review pull requests. On large PRs (30+ files) the reviews are inconsistent: the same PR gets different findings on reruns, and bugs in files late in the diff are often missed."
+  question="What change most directly addresses this?"
+  options={[
+    { text: "Review each file in its own focused pass, then run a separate cross-file pass for integration.", correct: true, why: "One giant prompt dilutes attention across the diff. Per-file passes give every file full scrutiny, and the integration pass over summaries and interfaces catches contract mismatches and missed call sites." },
+    { text: "Use the largest model at maximum effort, and review the whole PR in a single call.", why: "A bigger model helps at the margin, but the structural problem (attention spread over a huge diff) remains, at much higher cost." },
+    { text: "Add 'review every file with equal care, including the last ones' to the review prompt.", why: "Exhorting the model doesn't change how attention distributes over a long context. Restructure the task instead." },
+    { text: "Require authors to paste the Claude review into the PR description, so every finding is seen.", why: "That moves the output around without improving it." },
+  ]}
+/>
+
+<Quiz
+  scenario="A developer-platform team maintains 12 skills, 3 subagents, a set of guardrail hooks and two internal MCP server configs. Thirty repositories need them, and today each repo has a slightly different, outdated copy in its .claude/ directory."
+  question="What's the best distribution approach?"
+  options={[
+    { text: "A git submodule in each repository mounted at .claude/, so every repo pins one shared version.", why: "It works mechanically, but submodule updates are manual per repo, it conflicts with each repo's own .claude/ content, and it gives the org no install-time control." },
+    { text: "One large root CLAUDE.md template holding all the content, synced into each repository.", why: "Hooks, MCP configs and subagents can't be expressed as CLAUDE.md text, and a giant always-loaded file hurts adherence and cost." },
+    { text: "Plugins in an internal marketplace, enabled fleet-wide through managed settings.", correct: true, why: "Plugins bundle skills, agents, hooks and MCP servers as one versioned unit with namespaced commands. The marketplace delivers updates centrally, and extraKnownMarketplaces plus enabledPlugins in managed settings make them present everywhere." },
+    { text: "Have each engineer copy the files into ~/.claude/ from a shared drive whenever they change.", why: "Personal copies drift immediately, and nobody can tell which version anyone has." },
+  ]}
+/>
+
+<Quiz
+  scenario="A company runs a nightly 'claude -p' job that triages issues in an open-source repository that accepts external contributions. A security engineer worries that a malicious contributor could add a hook to .claude/settings.json or a server to .mcp.json that would execute on the CI runner."
+  question="What's the right mitigation?"
+  options={[
+    { text: "None needed: Claude Code shows a workspace trust dialog before it runs any repository hooks.", why: "-p and SDK runs never show the trust dialog, and repository hooks and .mcp.json servers do run there. That's exactly the risk." },
+    { text: "Add a line to CLAUDE.md telling Claude to ignore any hooks or MCP servers it finds.", why: "Hooks and MCP servers are started by the harness, not chosen by the model. Text can't stop them." },
+    { text: "Use auto mode, so the classifier reviews what each hook does before it's allowed to run.", why: "The classifier reviews Claude's tool calls, not hook processes the harness spawns." },
+    { text: "Run with --bare (or --setting-sources user) and pass settings and MCP config via flags.", correct: true, why: "--bare skips auto-discovery of the project's hooks, skills, plugins, MCP servers and CLAUDE.md, so only what the job passes explicitly (including the system prompt) runs. It also makes the run reproducible across runners." },
+  ]}
+/>
+
+<Quiz
+  scenario="Six months after rolling Claude Code out to 200 engineers, the CTO asks for evidence of impact. The analytics dashboard shows 1.2 million lines of code accepted and an 81% suggestion accept rate."
+  question="What's the most credible way to answer?"
+  options={[
+    { text: "Compare delivery outcomes against the pre-rollout baseline and a slower-adopting cohort.", correct: true, why: "Outcome metrics (PR cycle time, change failure rate, revert rate, cost per merged PR) against a baseline and a comparison group, reported as ranges with caveats, speak to what leadership cares about. The dashboard numbers support adoption, not impact." },
+    { text: "Report the 1.2 million accepted lines and the 81% accept rate as the productivity gain.", why: "Those are activity metrics. More lines can mean more verbose code, and accept rate says nothing about whether the shipped software got better or arrived sooner." },
+    { text: "Publish the usage leaderboard, to show which teams are getting the most value from it.", why: "Usage isn't value, and leaderboards invite gaming." },
+    { text: "Run a short survey asking engineers whether they feel more productive since the rollout.", why: "Perception data is a useful input, but alone it's weak evidence and prone to novelty bias. Pair it with outcome metrics." },
+  ]}
+/>
+
+</QuizSet>

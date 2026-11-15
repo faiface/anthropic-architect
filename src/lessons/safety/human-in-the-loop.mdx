@@ -1,0 +1,296 @@
+Every LLM system makes mistakes. The architecture question is not whether, but which mistakes, how often, how expensive each one is, and who catches it before it matters. A wrong answer in a brainstorming tool costs a few seconds of the user's attention. A wrong refund costs money. A wrong denial of an insurance claim harms a person and can break the law. The same model can produce all three. What differs is the design around it.
+
+This lesson covers two linked objectives. Blueprint 5.2 asks you to identify the risks, limitations and failure modes of LLM systems. Blueprint 5.3 asks you to apply human-in-the-loop validation. They belong together because human review is the main control for failure modes that no automated check can catch, and because human review has failure modes of its own.
+
+<Callout type="mental">
+**Human involvement is a routing decision made per action, by code, from explicit risk signals.** Confidence, reversibility, cost of error and regulatory requirements decide whether an output ships automatically, ships with sampling, or waits for a person. And a human reviewer is a control with limited capacity and a measurable error rate. Design the review so it actually catches things.
+</Callout>
+
+## How LLM systems fail
+
+Start with a catalogue. When the exam describes a symptom, you should be able to name the failure mode and the matching mitigation. It helps to sort failures by where they originate.
+
+### Failures of the model
+
+| Failure mode | What it looks like | Primary mitigations |
+|---|---|---|
+| **Hallucination** | Fluent, specific, wrong: invented citations, policy clauses, API fields, numbers | Grounding in retrieved sources, citations, groundedness checks, "say you don't know" instructions, evals on unanswerable questions |
+| **Overconfidence / miscalibration** | Wrong answers stated with the same certainty as right ones; a self-reported "95% confident" that means little | Don't gate on self-reported confidence; use validators and evidence signals (below) |
+| **Sycophancy** | Agreeing with the user's wrong premise, caving when pushed back on, praising weak work | Prompt for independent assessment, neutral framing of questions, evals with deliberately wrong premises |
+| **Instruction drift** | Following the system prompt early in a long session, less so later; losing a constraint after many tool calls | Shorter contexts, compaction, restating key constraints (mid-conversation system messages), deterministic enforcement for anything critical |
+| **Non-determinism** | The same input gives different outputs across runs | Structured outputs, clear rubrics, evals that measure consistency (pass^k), no reliance on "it worked once" |
+| **Arithmetic and exact computation** | Off-by-one totals, wrong date math, rounding errors | Give it tools: code execution, a calculator, the database. Never let it do money math in its head |
+| **No live knowledge** | Stale facts about prices, policies, people and versions past the training cutoff | Retrieval or live tools for anything time-sensitive; state the date in context |
+| **Long-horizon state loss** | An agent forgets what it already did, repeats work, or loses track of a plan over hours | External state (progress files, memory, task lists), checkpoints, smaller sub-tasks |
+
+### Failures of the system
+
+| Failure mode | What it looks like | Primary mitigations |
+|---|---|---|
+| **Prompt injection** | Third-party content steers the agent into unintended actions | Guardrails, least privilege, approval on outbound actions (*Guardrails & prompt injection*) |
+| **Data leakage** | PII, secrets or another tenant's data appear in output or logs | Retrieval ACLs, redaction, output screens, tenant isolation |
+| **Tool misuse** | Wrong tool, wrong arguments, a destructive call that "seemed reasonable" | Clear tool design, deterministic authorization, idempotency, approval gates |
+| **Runaway agents** | Loops, endless retries, a single task spending hundreds of dollars | Iteration caps, budgets, timeouts, loop detection, a kill switch |
+| **Cascading errors** | One subagent's wrong output becomes everyone's premise in a multi-agent run | Validation between stages, structured handoffs, error propagation instead of silent success |
+| **Model updates** | Behavior shifts after a model version change or deprecation migration | Pinned model IDs, evals as the gate for every swap, canary rollouts |
+| **Dependency outages** | The API, a tool backend or a guardrail service is down | Retries, fallbacks, circuit breakers, graceful degradation (*Production reliability patterns*) |
+| **Bias** | Systematically worse outcomes for some groups | Counterfactual and stratified evals (*Bias, fairness & transparency*) |
+
+### Failures of the humans around it
+
+These are the ones teams forget, and the exam likes them because they make the "just add a human" answer insufficient.
+
+| Failure mode | What it looks like | Primary mitigations |
+|---|---|---|
+| **Automation bias** | Reviewers approve whatever the model proposed, because it's usually right | Review UX that shows evidence and uncertainty, gold-standard test cases, measuring override rates |
+| **Rubber-stamping under load** | Approval queues grow, so reviewers click faster and read less | Route fewer, better cases to humans; staffing tied to queue metrics; review time tracking |
+| **Alert fatigue** | So many flags that real ones are ignored | Tune thresholds, deduplicate, measure precision of flags |
+| **Over-reliance by end users** | Users stop checking the output they were supposed to verify | Clear disclosure, visible citations, friction at high-stakes moments |
+| **Unclear ownership** | Nobody is responsible when the AI is wrong | Named owners for each decision type and escalation paths |
+
+<ExamTip>
+Symptom-to-cause questions are common. "Agent confidently cites a policy section that doesn't exist" → hallucination, so ground it in retrieval with citations and verify the citation exists. "Agent agrees a defective product is fine after the customer insists" → sycophancy. "Agent follows the formatting rule for the first 20 turns then stops" → instruction drift in a long context. "Reviewers approve 99.8% of agent-drafted decisions in under 10 seconds each" → rubber-stamping or automation bias, not proof the agent is excellent.
+</ExamTip>
+
+## Where humans fit: a spectrum
+
+"Human-in-the-loop" is used loosely. There are really several patterns, with very different costs:
+
+<Terms>
+  <Term name="Approval gate (human-in-the-loop)">The action **waits** until a person approves it. The strongest control, and the most expensive: it costs latency and reviewer time on every gated action. For irreversible, high-value or regulated decisions.</Term>
+  <Term name="Review queue">Outputs are drafted automatically and land in a queue for a person to edit and send. The human is the author of record. Common for customer replies, legal drafts, clinical notes.</Term>
+  <Term name="Escalation path">The system handles routine cases and hands off to a human when explicit criteria fire: the customer asks for a person, a policy exception is needed, a validator fails, the topic is sensitive.</Term>
+  <Term name="Sampling audit">Outputs ship automatically, and a random or risk-weighted sample is reviewed afterward. It measures quality and catches drift, but doesn't prevent individual errors.</Term>
+  <Term name="Human-on-the-loop">A person monitors a running system (dashboards, live agent sessions) and can intervene: pause, interrupt, roll back, kill. For autonomous agents and high-volume pipelines.</Term>
+</Terms>
+
+Most production systems combine them. A claims assistant might auto-approve small, clearly valid claims with a 2% sampling audit, escalate anything with missing documents, put denials in a review queue, and have an operations lead on the loop watching approval rates.
+
+## Routing by risk
+
+The core design artifact is a **routing policy**: for each kind of action, which signals send it to which path. Four dimensions matter.
+
+1. **Confidence.** How likely is this output to be correct? This must come from *calibrated* signals, not the model's opinion of itself (next section).
+2. **Reversibility.** Can a mistake be undone cheaply? Drafting a reply is reversible. Sending it isn't, entirely. Deleting data, moving money and notifying a regulator aren't.
+3. **Cost of error.** Money at stake, harm to a person, legal exposure, reputational damage. Often a simple threshold on amount.
+4. **Regulatory or policy requirement.** Some decisions require a qualified human regardless of how good the model is.
+
+Combine them into a matrix. This one is for a support agent's actions:
+
+| | Reversible, low cost | Reversible, high cost | Irreversible or regulated |
+|---|---|---|---|
+| **Strong evidence** (validators pass, sources found, matches known patterns) | Auto-execute, sample 1–5% | Auto-execute with notification; larger sample | **Human approval** |
+| **Weak or mixed evidence** | Auto-execute, flag for review | **Human approval** | **Human approval** |
+| **Validator failed or out of scope** | Escalate | Escalate | Escalate |
+
+The pattern the exam rewards: **irreversible or high-cost actions go to a human whatever the confidence; routine reversible actions run automatically with sampling; anything that fails explicit validation escalates.** Note that the routing is code, not a prompt asking the model to decide when to escalate.
+
+```python title="routing.py"
+from dataclasses import dataclass
+from enum import Enum
+
+class Route(Enum):
+    AUTO = "auto"
+    AUTO_SAMPLED = "auto_sampled"
+    HUMAN_APPROVAL = "human_approval"
+    ESCALATE = "escalate"
+
+@dataclass
+class ActionRisk:
+    action: str
+    amount_cents: int
+    reversible: bool
+    regulated: bool                 # e.g. a credit or claim denial
+    validators_passed: bool         # schema, business rules, cross-checks
+    evidence_strength: float        # from calibrated signals, 0..1 (see below)
+
+AUTO_LIMIT_CENTS = 10_000           # tuned from eval data and the business's risk appetite
+EVIDENCE_THRESHOLD = 0.8            # chosen where precision on the held-out set is high enough
+
+def route(r: ActionRisk) -> Route:
+    if not r.validators_passed:
+        return Route.ESCALATE
+    if r.regulated or not r.reversible:
+        return Route.HUMAN_APPROVAL
+    if r.amount_cents > AUTO_LIMIT_CENTS:
+        return Route.HUMAN_APPROVAL
+    if r.evidence_strength < EVIDENCE_THRESHOLD:
+        return Route.HUMAN_APPROVAL
+    return Route.AUTO_SAMPLED if r.amount_cents > 1_000 else Route.AUTO
+```
+
+The thresholds are business decisions informed by data. Pick them from a labeled evaluation set: at each candidate threshold, what fraction of auto-approved cases would have been wrong, and how many cases would reach humans? Then the business chooses the trade-off it can staff and stomach. Document the choice, the data behind it, and who signed off.
+
+### Confidence signals that are worth trusting
+
+The tempting design is to ask the model "how confident are you, from 0 to 100?" and gate on that. Don't make it the gate. Verbalized confidence from LLMs is poorly calibrated: the model may give a high score to wrong answers, scores cluster at a few round values, and the number can shift with phrasing. The Messages API also doesn't expose token log-probabilities as a confidence signal. Use signals you can verify:
+
+| Signal | How it works | Strength |
+|---|---|---|
+| **Deterministic validators** | Schema valid, totals add up, referenced order exists, date is in range, amount matches the invoice | Strong, cheap. Failures are definitive |
+| **Evidence present** | Retrieval found relevant sources; every claim has a citation; the citation actually contains the quoted text | Strong for grounded tasks |
+| **Explicit escalation criteria** | The prompt lists concrete conditions ("escalate if the customer mentions legal action, a medical issue, or a prior unresolved complaint") with few-shot examples, and the model reports which ones fired as structured fields | Good. It turns a vague judgment into checkable categories |
+| **Agreement** | Two independent generations, or two different prompts or models, reach the same answer | Moderate; costs extra calls. Disagreement is a useful flag |
+| **Learned risk model** | A simple classifier trained on past human decisions predicts the probability the reviewer would override | Strong once you have data, and it improves over time |
+| **Novelty** | The input is unlike anything in your eval set or recent traffic (new product, new language, unusual length) | A useful flag for "we don't know how we perform here" |
+| Self-reported confidence | "I'm 90% sure" | Weak alone. At most one input among several |
+
+<ExamTip>
+If a scenario's design gates automation on "the model's self-reported confidence score", the expected critique is that **self-reported confidence is poorly calibrated**. The better answer uses explicit criteria, deterministic validators or evidence checks, and calibrates thresholds against labeled data. A related distractor is "ask the model to double-check its answer before approving", which is the same model grading itself.
+</ExamTip>
+
+## Implementing approval gates
+
+An approval gate means the action **really waits**, enforced by the harness rather than by the model's willingness to ask. Each harness has a mechanism for that:
+
+- **Managed Agents:** set the `always_ask` permission policy on the tool. The session goes idle with `stop_reason.type: requires_action`, and your client sends a `user.tool_confirmation` event with `result: "allow"` or `"deny"`. A deny can carry a `deny_message` that the agent receives as the tool result, so it can adjust.
+- **Claude Agent SDK and Claude Code:** a `PreToolUse` hook that returns `ask` (prompt now) or `defer` (end the turn so the call can be resumed after an asynchronous approval), or permission rules that require confirmation for specific tools.
+- **Your own loop or the Tool Runner:** the tool records a pending request and returns immediately. Approval arrives later, from a different process, and executes the action.
+
+The asynchronous pattern is the one most enterprise systems need, because reviewers aren't sitting next to the agent:
+
+```python title="approvals.py"
+import uuid
+
+def request_refund(args: dict, ctx) -> dict:
+    """Tool function: never executes a gated refund directly."""
+    route_ = route(assess_refund_risk(args, ctx))
+    if route_ in (Route.AUTO, Route.AUTO_SAMPLED):
+        return execute_refund(args, ctx, idempotency_key=f"refund:{ctx.case_id}:{args['order_id']}")
+
+    approval_id = str(uuid.uuid4())
+    approvals_db.insert(
+        id=approval_id, case_id=ctx.case_id, action="refund", args=args,
+        evidence=collect_evidence(args, ctx),   # order, policy clause, conversation excerpt
+        risk_reasons=explain_route(route_),      # 'amount above auto limit', ...
+        requested_by=ctx.user_id, status="pending",
+    )
+    notify_review_queue(approval_id)
+    return {"status": "pending_approval", "approval_id": approval_id,
+            "message": "A supervisor will review this refund. Tell the customer the expected timeline."}
+
+def on_reviewer_decision(approval_id: str, reviewer_id: str, approved: bool, note: str):
+    req = approvals_db.get(approval_id)
+    approvals_db.update(approval_id, status="approved" if approved else "rejected",
+                        reviewer_id=reviewer_id, note=note)
+    if approved:
+        execute_refund(req.args, load_ctx(req.case_id),
+                       idempotency_key=f"refund:{req.case_id}:{req.args['order_id']}")
+    notify_customer(req.case_id, approved, note)
+    eval_store.add_labeled_case(req, approved, note)    # every decision becomes training and eval data
+```
+
+Three details matter. The **idempotency key** prevents double execution if the decision handler retries. The **evidence bundle** is captured at request time, so the reviewer sees what the agent saw. And the **reviewer's decision is stored as labeled data**, which feeds the last section of this lesson.
+
+## Review that isn't rubber-stamping
+
+Adding a human doesn't add safety if the human approves everything. Reviewers facing a stream of mostly correct proposals drift into approving without reading: that's automation bias, and it's predictable rather than a character flaw. Design against it:
+
+- **Show evidence, not just the conclusion.** Display the source passages, the policy clause, the relevant records, and the exact action with its parameters ("refund €1,240 to card ending 4417"), not a one-line summary.
+- **Highlight uncertainty and the reason it's here.** "Routed because: amount above limit, and no matching order found." Reviewers focus where you point them.
+- **Show the diff.** For edits to a document, contract or record, show what changes rather than the whole result.
+- **Ask for a reason on overrides and on approvals of flagged items.** A required field slows the click-through reflex and gives you data.
+- **Insert gold-standard cases.** Mix known-bad proposals into the queue at a low rate and measure whether reviewers catch them. It's the only direct measurement of reviewer vigilance.
+- **Sometimes review blind.** For a sample, have reviewers decide before seeing the model's proposal, then compare. This measures how much the proposal anchors them.
+- **Measure agreement.** Send a sample of items to two reviewers. Low inter-reviewer agreement means your criteria are unclear, and no model can be calibrated against an unclear standard.
+- **Watch the metrics.** Approval rate, override rate, time per review, queue age. A 99.9% approval rate with 4-second reviews is a red flag, not a success metric.
+- **Keep queues small.** The most effective anti-rubber-stamping measure is routing fewer, genuinely uncertain cases to humans. If everything is gated, nothing is really reviewed.
+
+<Callout type="warn" title="A human signature is not a control by itself">
+Regulations and policies sometimes require "human review" for consequential decisions. Anthropic's Usage Policy, for example, requires that a qualified person **meaningfully** review high-risk AI recommendations (legal, medical, credit, insurance, employment, housing and similar decisions about individuals), and that the affected person be told AI was involved. "Meaningfully" is the operative word. A reviewer who can't see the evidence, has no time, or can't change the outcome doesn't satisfy it.
+</Callout>
+
+## Human-on-the-loop for agents
+
+Long-running agents need a different kind of oversight. Nobody approves each of their 200 tool calls, but somebody needs to be able to see what they're doing and stop them:
+
+- **Hard limits the model can't override**: iteration caps, token or dollar budgets, wall-clock timeouts (*Agent harnesses: loop to managed* covers stops versus signals). Managed Agents session budgets pause a session at the cap rather than terminating it, so a person can decide whether to continue.
+- **Live visibility**: streaming events or traces, so an operator can watch a session (the Console's session viewer for Managed Agents, your tracing backend for your own harness).
+- **Interrupts and kill switches**: the ability to interrupt a running session, revoke its credentials, or disable a tool globally via a feature flag in seconds.
+- **Anomaly alerts**: on loops (the same tool called with the same arguments repeatedly), on spend rate, on unusual tool sequences, and on a burst of policy denials (which often means the agent is fighting a guardrail, possibly because it's been injected).
+- **Checkpoints at milestones**: for multi-hour tasks, require a human checkpoint at natural boundaries (plan approved before execution, results reviewed before publishing) rather than at every step.
+
+## Closing the loop
+
+Human decisions are the most valuable data your system produces. Each approval, override and edit is a labeled example of what "correct" means in your domain. Use it:
+
+1. **Into evals.** Every override becomes a regression case. Every escalation that turned out to be routine is a case for loosening a criterion. Your eval set grows from real traffic in exactly the places the system is weak (*Evals: success criteria to test suite*).
+2. **Into prompts and tools.** Cluster override reasons. If 30% of overrides say "agent didn't check the warranty date", the fix is a tool or a prompt step, not more reviewers.
+3. **Into thresholds.** As the learned risk model or validators improve, measured precision rises and you can auto-approve more. As drift appears, you tighten. Re-tune on a schedule, not ad hoc.
+4. **Into staffing and policy.** Queue metrics tell the business what the current automation level costs in reviewer time, which is part of the business case.
+
+Be careful with one trap. If reviewers only see cases the model flagged, your labeled data only covers flagged cases. Keep a random sample of auto-approved cases flowing to review too, or you'll never learn about confident mistakes.
+
+<Deep title="Why 'add a human' can make outcomes worse">
+Research on automation in aviation, medicine and process control has a consistent finding: when a reliable automated system proposes an answer, human operators tend to accept it, and their ability to detect its rare errors falls, sometimes below what they'd achieve deciding unaided. Two mechanisms drive this. **Anchoring**: the proposal frames the reviewer's thinking. **Vigilance decrement**: catching rare errors in a stream of correct items is a task people are bad at for long periods.
+
+This matters for architecture. If the system is 98% accurate and the reviewer catches only a third of the remaining 2%, the combined system is about 98.7% accurate, at the cost of a full-time reviewer. Routing only the 10% of uncertain cases to a reviewer who now has time to look properly might catch most of the errors in that slice. Measure the human-plus-model system as a whole, with gold cases, rather than assuming the human adds accuracy.
+</Deep>
+
+<KeyTakeaways>
+- Know the failure catalogue: model failures (hallucination, miscalibration, sycophancy, drift, arithmetic, stale knowledge), system failures (injection, leakage, tool misuse, runaway agents, model updates, outages) and human failures (automation bias, rubber-stamping, alert fatigue).
+- Human involvement is a spectrum: approval gates, review queues, escalation paths, sampling audits and human-on-the-loop monitoring. Combine them.
+- Route by risk in code: irreversible, high-cost or regulated actions go to a human whatever the confidence; routine reversible ones run automatically with sampling; validation failures escalate.
+- Self-reported confidence is poorly calibrated. Use validators, evidence, explicit criteria, agreement and learned risk models, with thresholds set from labeled data.
+- Approval gates must be enforced by the harness (`always_ask`, `PreToolUse` hooks, pending-approval records), with idempotent execution after approval.
+- Design review UX against rubber-stamping: evidence, reasons for routing, gold cases, override and agreement metrics, small queues.
+- Every human decision is labeled data. Feed it into evals, prompts, thresholds and staffing.
+</KeyTakeaways>
+
+<QuizSet>
+
+<Quiz
+  scenario="An e-commerce support agent can issue refunds. Leadership wants to automate as much as possible without large losses from mistakes or abuse."
+  question="Which routing policy best fits?"
+  options={[
+    { text: "Auto-approve small eligible refunds that pass validators, send the rest to a human, audit a sample.", correct: true, why: "This routes by cost of error and verifiable evidence (the order exists, is eligible, validators pass), keeps humans for the expensive cases, and the sample measures quality where nobody looked." },
+    { text: "Have the agent rate its confidence in each refund and auto-approve anything rated above 90%.", why: "Self-reported confidence is poorly calibrated, and a manipulative customer can easily raise it. It isn't a sound gate for money." },
+    { text: "Send every refund to a human for approval, since any refund error costs the company money.", why: "This throws away the automation value, and reviewers facing thousands of routine approvals drift into rubber-stamping, which weakens the control on the cases that matter." },
+    { text: "Auto-approve all refunds, and review a weekly 1% random sample to catch and claw back mistakes.", why: "Sampling after the fact can't prevent large individual losses, and money already refunded is hard to recover." },
+  ]}
+/>
+
+<Quiz
+  scenario="A contract-review tool flags risky clauses for a legal team. After six months, lawyers approve 99.6% of the tool's suggested edits, averaging 6 seconds per item. Management proposes removing the review step."
+  question="What should the architect recommend first?"
+  options={[
+    { text: "Remove the review step: a 99.6% approval rate over six months shows the model is accurate.", why: "A high approval rate at 6 seconds per item is a classic sign of rubber-stamping. It doesn't show that the model is right." },
+    { text: "Switch to a more capable model so the high approval rate is justified on the merits.", why: "This assumes a problem with the model before measuring anything. The issue is that the review's effectiveness is unknown." },
+    { text: "Seed known-bad gold cases into the queue, measure catch rates, then redesign review and routing.", correct: true, why: "Gold cases directly measure reviewer vigilance. Only then can you tell whether the human step adds accuracy, and whether to narrow it to uncertain cases or fix the UX." },
+    { text: "Require two lawyers to approve each item, so a single inattentive reviewer can't wave errors through.", why: "Doubling a possibly ineffective review doubles the cost without first establishing whether reviews catch errors at all." },
+  ]}
+/>
+
+<Quiz
+  question="A claims-processing agent drafts decisions. Which action should require human approval regardless of how strong the model's evidence is?"
+  options={[
+    { text: "Requesting a missing document from the claimant", why: "Low cost and easily corrected. Automating it with sampling is reasonable." },
+    { text: "Denying the claim based on the policy terms", correct: true, why: "A denial is a consequential decision about an individual, often regulated and hard to reverse in its effects. Anthropic's Usage Policy also requires meaningful qualified human review for high-risk decisions such as insurance claims." },
+    { text: "Categorizing the claim by type for internal reports", why: "Internal, reversible and low-stakes. A sampling audit is enough." },
+    { text: "Summarizing the claim file for the adjuster", why: "The summary supports a human's work rather than deciding anything, so a quality sample suffices." },
+  ]}
+/>
+
+<Quiz
+  scenario="An overnight agent reconciles invoices across systems. One night it called the same lookup tool 4,000 times with identical arguments and spent far more than budgeted. Nobody noticed until morning."
+  question="Which combination of controls addresses this failure most directly?"
+  options={[
+    { text: "Add 'avoid repeating tool calls' to the system prompt, and switch to a stronger model.", why: "Instructions and model size reduce the chance of loops, but neither stops one that's already running." },
+    { text: "Require human approval for every tool call the agent makes during the overnight run.", why: "That defeats the purpose of an unattended job, and nobody is awake to approve anyway." },
+    { text: "A morning review of every transcript, with a flag on any run that went over budget.", why: "Morning review is what happened here. It detects the problem after the money is spent." },
+    { text: "Harness-enforced iteration and spend caps, plus an alert on repeated identical calls.", correct: true, why: "Runaway agents need enforced stops the model can't override, plus human-on-the-loop alerting that pages someone or pauses the run so they can intervene early." },
+  ]}
+/>
+
+<Quiz
+  scenario="A customer-service assistant was improved last quarter. Escalations to human agents fell, but complaints about wrong answers rose. Reviewers only ever see escalated conversations."
+  question="What's the most likely blind spot in the team's feedback loop?"
+  options={[
+    { text: "The escalation criteria are too strict, so hard cases are being kept from human agents.", why: "If anything, fewer escalations plus more wrong answers suggests the criteria let more errors through, but that's a consequence, not the blind spot." },
+    { text: "Reviewers see only escalated cases, so confident wrong answers that never escalate go unlabeled.", correct: true, why: "Reviewing only flagged cases teaches you nothing about confident mistakes. A random sample of the auto-handled traffic restores visibility, and those labels become eval cases." },
+    { text: "The reviewers are too lenient on escalated cases, so the errors they do see aren't corrected.", why: "Possible, but it doesn't explain why wrong answers in non-escalated conversations go unnoticed." },
+    { text: "The model needs retraining on the company's own support data to fix last quarter's regressions.", why: "Claude isn't retrained per customer. The fix is in the system: sampling, evals, prompts and routing." },
+  ]}
+/>
+
+</QuizSet>

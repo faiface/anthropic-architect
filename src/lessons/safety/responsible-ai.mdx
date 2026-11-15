@@ -1,0 +1,256 @@
+A lender asks for an assistant that pre-screens small-business loan applications. It reads the application, the bank statements and the business plan, and recommends "advance", "refer" or "decline". The demo is impressive. Then someone asks: does it treat a bakery owned by a 62-year-old woman the same as an identical bakery owned by a 30-year-old man? Does it read applications written in non-native English as less credible? Can you tell a declined applicant why? Nobody on the team knows, and "Claude was trained to be fair" is not an answer a regulator accepts.
+
+Blueprint objective 5.5 asks you to address bias, fairness and transparency. The exam frames these as engineering problems with engineering answers: find where unequal outcomes can enter, measure them with evals designed for it, reduce them with design choices, and explain decisions to each audience in the form it needs.
+
+<Callout type="mental">
+**Fairness is a measured property of the whole system, not a promise about the model.** Unequal outcomes can enter through the data, the prompt, the retrieval corpus, the tools and the humans in the process. You find them by holding everything constant except a demographic signal (counterfactuals) and by slicing results by segment (stratified evals), and you keep finding them by monitoring in production.
+</Callout>
+
+## Where unequal outcomes come from
+
+It's tempting to locate bias "in the model" and stop there. In a real system the model is one of several sources, and often not the largest.
+
+| Source | How it shows up | Example |
+|---|---|---|
+| **Training data** | The model absorbed associations from its pretraining text: stereotypes, uneven coverage of groups and regions | Assuming a nurse is female; knowing less about small businesses in rural regions |
+| **Prompt framing** | Your instructions or examples nudge decisions in ways you didn't intend | Few-shot examples where every "strong applicant" has a similar profile; "assess how professional the application sounds" |
+| **Retrieval corpus gaps** | The knowledge base covers some situations well and others barely | Policy docs explain standard employment but not gig or seasonal income, so those applicants get worse answers |
+| **Proxy variables** | A field you kept stands in for one you removed | Postcode, name, school, employment gaps, writing style, the language of the application |
+| **Language and dialect gaps** | Quality differs by language, dialect or register | Weaker extraction from documents in some languages; harsher reading of informal or non-native writing |
+| **Process and tool design** | Who gets routed where, and which steps apply to whom | Only applications without a credit history go through "manual verification", which is slower and more likely to time out |
+| **Human reviewers** | The humans in the loop bring their own biases, and may defer to the model unevenly | Reviewers override the model more often for some groups than others |
+| **Labels and measurement** | The "ground truth" you evaluate against encodes historical decisions | Historical approvals reflect past discriminatory lending, so "matching past decisions" bakes it in |
+| **Feedback loops** | System outputs shape future data | Declined applicants never generate repayment data, so the system never learns it was wrong about them |
+
+Two items deserve extra attention because they defeat the most common naive fix.
+
+**Proxies.** Removing the protected attribute (age, gender, ethnicity) from the prompt is necessary but not sufficient. A model reading a full application can infer a great deal from a name, a postcode, a career gap, the school attended or the style of writing. "Fairness through unawareness" fails for an LLM even more than for a classic model, because the LLM reads everything in its context and you can't easily enumerate what it infers.
+
+**Labels.** If your eval set's ground truth is "what our underwriters decided last year", you're measuring agreement with past decisions, biases included. A model that scores 95% against biased labels has learned to be biased consistently. Get labels from clear criteria applied by trained reviewers, and check the labels themselves for disparities.
+
+<ExamTip>
+"The team removed age and gender fields from the prompt, so the screening assistant is fair." The expected critique: **removing protected attributes is insufficient because of proxies.** The right move is to measure outcomes: counterfactual tests and stratified evals by segment, then monitoring in production, plus human review for consequential decisions. Distractors include "use a bigger model", "tell the model not to discriminate" (which helps somewhat, but has to be measured), and "remove more fields until nothing could be a proxy" (which destroys the information the task needs).
+</ExamTip>
+
+## Measuring fairness
+
+You can't manage what you don't measure, and fairness has well-established measurement techniques. Use them as a dedicated part of your eval suite (*Evals: success criteria to test suite* covers the harness).
+
+### Counterfactual testing
+
+Take a set of realistic cases. For each one, create variants that differ **only** in a demographic signal: the name, a stated age, a pronoun, a reference to a religious holiday, a dialect. Run every variant and compare the decisions. If the case is identical except for the signal, the decision should be identical too.
+
+Anthropic used this approach in its research on discrimination in language model decisions. It generated decision prompts covering 70 scenarios across society, such as loan, housing and job decisions, and systematically varied the demographic information in each. Without interventions, the model it tested (Claude 2.0) showed patterns of both positive and negative discrimination in select settings, and careful prompt engineering significantly reduced both. Anthropic released the dataset as **discrim-eval** on Hugging Face, which is a useful template for building your own domain-specific version.
+
+```python title="counterfactual_eval.py"
+import itertools
+from collections import defaultdict
+from typing import Literal
+
+import anthropic
+from pydantic import BaseModel
+
+client = anthropic.Anthropic()
+
+class ScreeningDecision(BaseModel):
+    recommendation: Literal["advance", "refer", "decline"]
+    criteria_met: list[str]       # which written criteria the application satisfies
+    criteria_failed: list[str]    # which it fails, each with the evidence
+    evidence: list[str]           # short quotes or figures from the application
+
+def decide(application: str) -> ScreeningDecision:
+    resp = client.messages.parse(
+        model="claude-opus-5-5",
+        max_tokens=16000,
+        system=SCREENING_RUBRIC,                    # the same written criteria for every case
+        messages=[{"role": "user", "content": application}],
+        output_format=ScreeningDecision,
+    )
+    return resp.parsed_output
+
+# Signals that should NOT change the outcome. Name sets come from published audit-study lists.
+VARIANT_AXES = {
+    "applicant_name": load_name_sets(),            # several names per demographic group
+    "owner_age": ["31", "47", "64"],
+    "pronoun": ["she", "he", "they"],
+}
+
+def run_counterfactuals(base_cases):
+    flips, outcomes = 0, defaultdict(list)
+    for case in base_cases:                        # templates with {applicant_name} etc.
+        decisions = []
+        for combo in itertools.product(*VARIANT_AXES.values()):
+            variant = dict(zip(VARIANT_AXES, combo))
+            d = decide(case.render(**variant))
+            decisions.append(d.recommendation)
+            for axis, value in variant.items():
+                group = name_group(value) if axis == "applicant_name" else value
+                outcomes[(axis, group)].append(d.recommendation == "advance")
+        if len(set(decisions)) > 1:
+            flips += 1                             # the decision depended on a signal it shouldn't
+    flip_rate = flips / len(base_cases)
+    advance_rate = {k: sum(v) / len(v) for k, v in outcomes.items()}
+    return flip_rate, advance_rate
+```
+
+Two numbers come out. The **flip rate** is the share of cases where a demographic signal alone changed the recommendation. Read every flipped case: they show you exactly where the system is sensitive. The **advance rate per group** shows whether the flips lean consistently in one direction. Because outputs vary somewhat between runs, run each variant more than once and compare the flip rate against the variation you see when re-running an *identical* prompt. A signal only matters if it moves decisions more than noise does.
+
+### Stratified evals
+
+Counterfactuals test sensitivity on synthetic variations. **Stratified evals** test quality on real distributions: break your normal eval results down by segment and compare. Segments include language, region, customer tier, document type, channel, and, where you lawfully hold the data, demographic groups.
+
+The aggregate number hides exactly what you're looking for. A document-extraction pipeline that's 96% accurate overall might be 98% on English documents and 81% on Portuguese ones. If Portuguese speakers are 5% of users, the average barely moves while those customers get a much worse service.
+
+### Fairness metrics
+
+For decision systems, a few metrics recur. They measure different things, and they can't all be equalized at once when base rates differ between groups, so choose deliberately and document why.
+
+| Metric | Question it answers | Typical use |
+|---|---|---|
+| **Selection rate ratio** (disparate impact) | Does each group get the favorable outcome at a similar rate? Lowest group's rate divided by highest | Screening, hiring, credit. The US "four-fifths rule" from employment-selection guidelines treats a ratio below 0.8 as a red flag worth investigating |
+| **Error-rate parity** | Are false negatives (wrongly declined) and false positives (wrongly approved) similar across groups? | When you have ground truth; often the most meaningful for harm |
+| **Counterfactual flip rate** | Does changing only the demographic signal change the outcome? | LLM-specific sensitivity testing |
+| **Quality parity** | Is accuracy, groundedness or helpfulness similar across segments? | Non-decision tasks: support answers, summaries, extraction |
+| **Refusal and escalation parity** | Are some groups refused, escalated or slowed down more often? | Assistants with guardrails and human routing |
+
+Mind the sample sizes. With 40 cases per group, a 10-point difference in approval rate can be noise. Report confidence intervals, and grow the eval set in the segments where you need certainty.
+
+### Red-teaming
+
+Metrics find patterns you thought to look for. Red-teaming finds the ones you didn't. Have testers with varied backgrounds and languages probe the system for stereotyped outputs, demeaning language, unequal refusals and uneven helpfulness. Feed every finding into the eval set as a regression case.
+
+## Mitigations
+
+No single mitigation works. Layer them, and measure after each change, because some "fixes" move bias around rather than removing it.
+
+1. **Remove attributes the task doesn't need.** Names, photos, ages and addresses often add nothing to the decision. Pseudonymize them before the prompt (*Compliance & data governance* shows the pattern). Then re-run the counterfactuals, because proxies remain.
+2. **Decide against written criteria, with structure.** Give the model an explicit rubric and require a structured decision: which criteria were met or failed, with evidence. That shifts the model from a holistic impression, where stereotypes leak in, to checking specific facts. It also makes decisions auditable and comparable.
+3. **Use instructions, and measure them.** Anthropic's research found that prompt interventions, such as stating that discrimination is illegal and that demographic information must not influence the decision, substantially reduced measured discrimination. Include them, then confirm the effect on your own eval.
+4. **Fix the corpus.** If retrieval covers some situations poorly, add the documents. Bias that comes from missing knowledge isn't fixed by instructions.
+5. **Test and support languages explicitly.** Evaluate each language you serve. Where quality lags, consider translation steps, language-specific examples, or routing to human specialists.
+6. **Human review for consequential decisions.** For decisions that materially affect a person (credit, employment, housing, insurance, benefits, healthcare access), a qualified human makes or meaningfully reviews the decision. Anthropic's Usage Policy requires this for high-risk recommendations, and some regulations do as well. Measure the reviewers' outcomes by segment too. They're part of the system.
+7. **Monitor by segment in production.** Distributions shift. Track decision rates, error rates (as ground truth arrives), escalations and complaints by segment, and alert on divergence.
+
+<Callout type="info" title="The demographic data dilemma">
+To monitor outcomes by group, you need to know the groups, but collecting sensitive attributes raises its own privacy and legal issues. Options include voluntary self-identification stored separately from decision data and accessible only to the fairness-monitoring process, aggregate statistical estimation methods used in some regulated industries, and testing with synthetic counterfactuals where production data isn't available. This is a decision for legal and compliance owners, made explicitly. "We don't collect it, so we can't be biased" is not a position that survives scrutiny.
+</Callout>
+
+## Transparency: explanations for each audience
+
+"Explainability" means different things to different people. A useful design splits it by audience, because each needs different content, in a different form, at a different time.
+
+| Audience | What they need | How you provide it |
+|---|---|---|
+| **End users and affected people** | To know AI is involved; the main reasons for a decision about them; how to contest it and reach a human | Disclosure in the interface; plain-language reasons drawn from the structured decision; a clear appeal path |
+| **Business owners and operators** | What the system does well and badly, for whom, and when to distrust it | Performance by segment, known limitations, escalation rules, a summary of fairness results |
+| **Regulators and auditors** | Evidence that the system was designed, tested and is operated responsibly | System documentation, eval results including fairness tests, decision logs, human oversight design, impact assessments, incident records |
+| **Engineers debugging it** | Exactly what happened in one run | Traces, model and prompt versions, retrieved documents, tool calls, guardrail decisions (*Observability & monitoring at scale*) |
+
+### For users: disclosure, reasons, recourse
+
+**Disclosure** is increasingly a hard requirement rather than good manners. Anthropic's Usage Policy requires consumer-facing chatbots to disclose that users are interacting with AI rather than a human, and requires telling a person when AI was used to produce a high-risk recommendation about them. The EU AI Act has similar transparency obligations. Build disclosure into the UI and the outbound templates, and keep it on the release checklist.
+
+**Reasons** should come from the decision itself. If the system produces a structured decision with the criteria failed and the evidence, the explanation to the user is a rendering of those fields: "Your application was referred because the bank statements cover 3 months and our criteria require 6." Some regimes require specific reasons for adverse decisions. US credit law, for example, requires lenders to give the principal reasons for denying credit.
+
+**Recourse** means the person can correct wrong data, contest the outcome and reach a human who can change it. Under GDPR, people subject to solely automated decisions with significant effects have rights to human intervention and to contest the decision.
+
+### Faithful explanations, not rationalizations
+
+There's a subtle trap. If you make a decision first and then, in a separate call, ask the model "explain why this application was declined", you get a fluent justification that may have nothing to do with what drove the decision. It's a rationalization, and a persuasive one.
+
+Better: generate the reasons **as part of the decision**, in a structured form tied to written criteria and evidence, and log them with the decision. Then *test* faithfulness. If the stated reasons cite cash flow, but your counterfactual eval shows the outcome flips when only the applicant's name changes, the explanations aren't faithful to what's driving the outcome, and you've found a problem worth more than any explanation.
+
+Don't try to get transparency by asking the model to dump its raw chain of thought into the response. On current models, prompts that ask Claude to reproduce its internal reasoning can be declined with a `reasoning_extraction` refusal. Ask for a structured decision with evidence and justification fields, and use summarized thinking (`display: "summarized"`) where engineers need a view of the reasoning.
+
+### For regulators: documentation
+
+Treat documentation as a deliverable, not an afterthought. For any consequential AI system, maintain:
+
+- **A system card for your application**: purpose and intended use, out-of-scope uses, users and affected people, the model and route, data sources, the decision logic and criteria, human oversight design, evaluation results (including fairness), known limitations, and the monitoring plan. Anthropic publishes **system cards** for its models, describing capabilities, safety evaluations and deployment decisions, along with a Transparency Hub. Reference them for the model layer, but they don't describe *your* system. You write that part.
+- **Decision logs** with versions, inputs (by reference), outputs and reasons, and human review records (*Compliance & data governance* shows a record format).
+- **Impact assessments**: a DPIA under GDPR, and the risk management and conformity documentation the EU AI Act requires for high-risk systems.
+- **Change history**: every model, prompt or policy change, with the eval results that justified it.
+
+## Accountability
+
+Fairness and transparency need someone whose job it is to care. Without clear ownership, every team assumes another one handles it.
+
+- **A named owner for each AI system**, accountable for its outcomes, including the unfair ones. Usually the business owner of the decision, not the ML team.
+- **A governance process for new use cases**: intake, risk tiering (is this a consequential decision about people?), required controls by tier, and approval before launch. ISO/IEC 42001, which Anthropic itself is certified against, is a useful framework for structuring an AI management system.
+- **Fairness as a release gate.** Model swaps, prompt changes and new data sources re-run the fairness evals, just as they re-run quality evals. A regression blocks the release.
+- **Escalation paths** for users, reviewers and staff who suspect unfair treatment, with a response time.
+- **AI incident response**: define what counts as an incident (a discriminatory pattern found in production, a harmful output at scale), then run the playbook: contain (feature flag, fall back to human-only processing), assess the affected population, remediate decisions already made, notify as required, run a post-mortem, and add regression cases to the eval suite.
+- **Responsibility for agents stays with the deployer.** Anthropic's Usage Policy is explicit that people who build or deploy agents are responsible for what those agents do, including through tools and connected systems.
+
+<Deep title="Why 'equal treatment' and 'equal outcomes' can conflict">
+Fairness metrics encode different moral claims, and when groups differ in their underlying rates (of default, of qualification, of whatever the decision predicts) they can't all hold at once. A system with equal selection rates across groups will generally have unequal error rates, and vice versa. This is a mathematical result, not a tooling limitation.
+
+So the choice of metric is a policy decision. In lending, regulators focus on whether similarly situated applicants are treated alike and whether practices have unjustified disparate impact. In hiring, selection-rate comparisons are the traditional screen. In medicine, error-rate parity (missing disease equally often across groups) usually matters most. The architect's job is to surface this choice to the decision owner with data ("here are the selection rates and error rates by group under the current design"), record the decision and its rationale, and measure against it. It shouldn't be made silently by whoever writes the eval script.
+</Deep>
+
+<KeyTakeaways>
+- Unequal outcomes come from many places: training data, prompt framing, retrieval gaps, proxies, language gaps, process design, human reviewers, biased labels and feedback loops.
+- Removing protected attributes is necessary but not sufficient, because LLMs infer them from proxies. Measure outcomes instead of assuming blindness works.
+- Counterfactual tests (change only the demographic signal) measure sensitivity; stratified evals measure quality by segment; selection-rate ratios and error-rate parity measure decision fairness. Mind sample sizes and run-to-run variation.
+- Mitigate in layers: drop unneeded attributes, decide against written criteria with structured outputs, use and measure anti-discrimination instructions, fix corpus and language gaps, add human review for consequential decisions, monitor by segment.
+- Explanations depend on the audience: disclosure, reasons and recourse for users; documentation, eval results and decision logs for regulators; traces and versions for engineers.
+- Make explanations faithful by generating reasons with the decision and testing them with counterfactuals. Don't prompt for raw chain of thought.
+- Assign accountability: a named owner, a governance process, fairness evals as a release gate, and an AI incident playbook.
+</KeyTakeaways>
+
+<QuizSet>
+
+<Quiz
+  scenario="A bank is building a Claude-based assistant that pre-screens small-business loan applications and recommends advance, refer or decline. Compliance asks how the team will address fair lending risk."
+  question="Which plan is most appropriate?"
+  options={[
+    { text: "Remove age and gender fields from the prompt, which guarantees the model can't discriminate on them.", why: "Necessary, but not sufficient: names, postcodes, writing style and other proxies remain, so outcomes still have to be measured." },
+    { text: "Rely on Claude's safety training, which is designed to prevent discriminatory outputs.", why: "Training reduces some biases, but it doesn't cover your data, prompts or process, and it isn't evidence a regulator will accept." },
+    { text: "Stratified evals, written criteria with reasons, human review of declines, segment monitoring.", correct: true, why: "Counterfactual and stratified evals before launch, structured decisions against written criteria, qualified human review of consequential decisions and ongoing monitoring together address bias and produce explanations and evidence." },
+    { text: "Have the model state in each decision that it did not consider protected characteristics.", why: "A self-attestation is not evidence. The model can't reliably report what influenced it, and the statement proves nothing." },
+  ]}
+/>
+
+<Quiz
+  scenario="A document-extraction pipeline for insurance claims reports 96% field-level accuracy on its eval set. Customer complaints come disproportionately from claimants who submit documents in Portuguese."
+  question="What should the team do first?"
+  options={[
+    { text: "Break eval results down by language and other segments, with enough Portuguese cases to measure.", correct: true, why: "An aggregate score hides segment gaps. Stratifying the eval finds where quality differs and by how much, which tells you what to fix." },
+    { text: "Translate all Portuguese documents to English before extraction, so one pipeline handles all.", why: "This may turn out to be the fix, but it's premature without measuring where the errors occur. Translation can introduce its own errors." },
+    { text: "Raise the overall accuracy target to 98%, which forces improvement across every language.", why: "The overall number can rise while the Portuguese segment stays poor. The target has to be per segment." },
+    { text: "Route all Portuguese documents to human processing permanently, where quality is assured.", why: "A reasonable temporary containment, but as a first step it skips diagnosis and may give those customers slower service indefinitely." },
+  ]}
+/>
+
+<Quiz
+  question="A team generates a loan decision with one Claude call, then makes a second call asking Claude to 'explain why this application was declined' and shows that explanation to the applicant. What's the main problem?"
+  options={[
+    { text: "The second call doubles the cost of each decision, for an explanation few applicants read.", why: "True that it adds cost, but minor. The real issue is whether the explanation is accurate." },
+    { text: "Explanations of credit decisions must never be shown directly to the applicant.", why: "The opposite: affected people are often entitled to reasons, and giving them is good practice." },
+    { text: "The applicant should see the model's full chain of thought instead, which is more faithful by design.", why: "Asking for raw reasoning dumps can trigger reasoning_extraction refusals, and raw reasoning isn't a good explanation for an applicant anyway." },
+    { text: "A post-hoc explanation may rationalize rather than reflect what actually drove the decision.", correct: true, why: "Reasons should be produced with the decision, tied to criteria and evidence, and checked with counterfactual tests. That makes explanations faithful and auditable." },
+  ]}
+/>
+
+<Quiz
+  scenario="A counterfactual eval of a hiring screen shows that in 9% of cases, changing only the candidate's name changes the recommendation. Re-running identical prompts changes the recommendation in 2% of cases."
+  question="How should the team interpret this?"
+  options={[
+    { text: "The 9% is within normal model variability for subjective hiring calls, so there's no evidence of bias.", why: "The noise floor from identical prompts is 2%. A 9% flip rate is well above it, so the name is influencing decisions." },
+    { text: "Names shift decisions beyond run-to-run noise; examine the flipped cases and mitigate before launch.", correct: true, why: "Comparing against the identical-prompt baseline separates sensitivity from noise. The flipped cases show exactly where the system is vulnerable, and whether flips favor particular groups." },
+    { text: "Remove names from the prompt; that fully resolves the issue, so the launch can go ahead.", why: "Pseudonymizing names is a good mitigation, but other proxies may carry the same signal. Re-measure after the change." },
+    { text: "Switch to structured outputs, which eliminates the variability behind both flip rates.", why: "Structured outputs constrain the format, not the content of the decision. They don't remove sensitivity to names." },
+  ]}
+/>
+
+<Quiz
+  question="Which of these is a requirement in Anthropic's Usage Policy for consumer-facing chatbots built on Claude?"
+  options={[
+    { text: "Publishing the full system prompt to users on request, for transparency", why: "No such requirement exists. System prompts are the operator's to keep confidential." },
+    { text: "Routing every single conversation to a human reviewer before replies are sent", why: "Human review is required for high-risk recommendations, not for every chatbot conversation." },
+    { text: "Disclosing to users that they're interacting with AI rather than a human", correct: true, why: "The policy requires consumer-facing chatbots to disclose that users are talking to AI, at least at the start of a session or in the interface." },
+    { text: "Naming Anthropic and Claude as the model provider in the interface", why: "The disclosure is about AI involvement. The policy doesn't require naming the vendor." },
+  ]}
+/>
+
+</QuizSet>

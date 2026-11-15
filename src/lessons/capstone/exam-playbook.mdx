@@ -1,0 +1,388 @@
+You've built the understanding. This lesson turns it into exam performance: how the exam is shaped, how to read an item so the decisive constraint jumps out, the instincts the exam rewards in each domain, the distractor patterns it reuses, and a one-sitting review sheet of the facts and numbers the course has established.
+
+Nothing here replaces the lessons. Every heuristic below compresses an argument made properly elsewhere, and on the exam you'll meet scenarios no heuristic quite fits. When that happens, fall back on the reasoning: what's the root cause, what control actually guarantees the requirement, and what's the cheapest way to get evidence?
+
+<Callout type="mental">
+**The right answer is what a careful senior architect would defend in a design review:** it addresses the root cause named in the stem, uses the cheapest control that actually *guarantees* what must hold, measures before changing things, and keeps humans where mistakes are irreversible. Distractors are usually real practices applied to the wrong problem, at the wrong time, or with the wrong strength.
+</Callout>
+
+## The exam
+
+| | |
+|---|---|
+| Name | Claude Certified Architect – Professional (CCAR-P) |
+| Items | 63, multiple choice and multiple response (each item states how many to select) |
+| Time | 120 minutes |
+| Delivery | Proctored, online (OnVUE) or at a test center; closed book |
+| Scoring | Scaled 100–1000; pass at 720 |
+| Fee and validity | $175; valid 12 months, with a free renewal assessment |
+| Eligibility | Claude Partner Network employees |
+
+The domain weights translate into roughly this many items (rounded, so treat them as a guide):
+
+| Domain | Weight | About |
+|---|---|---|
+| D1 Solution Design & Architecture | 17% | 11 items |
+| D2 Claude Models, Prompting & Context Engineering | 13% | 8 |
+| D3 Integration | 19% | 12 |
+| D4 Evaluation, Testing & Optimization | 16% | 10 |
+| D5 Governance, Safety & Risk Management | 14% | 9 |
+| D6 Stakeholder Communication & Lifecycle | 14% | 9 |
+| D7 Developer Productivity & Enablement | 7% | 4 |
+
+D1, D3 and D4 together are over half the exam, and many items cross domains: a route question is also a compliance question, a cost question is also an eval question.
+
+<Callout type="warn" title="The exam guide changes on 17 November 2026">
+Pearson VUE says updated exam guides publish on **17 November 2026**, and updated exam content applies from **7 December 2026**. This course was written against guide v1.0 (July 2026). If you sit the exam on or after 7 December, read the new guide before you do: compare the domain list and weights, look for new or reworded objectives, work through any new sample questions, and check for product names or features this course doesn't cover. Map anything new onto the lessons here. The durable principles (least privilege, deterministic controls, evals as the gate, routing by risk) won't change; current specifics such as model names and feature availability might.
+</Callout>
+
+## Time and reading strategy
+
+At 120 minutes for 63 items you have just under **2 minutes per item**. Scenario items take longer than fact checks, so bank time on the quick ones.
+
+- **First pass, about 80 minutes.** Answer everything you can. If an item is still open after about 2½ minutes, pick your best current answer, flag it if the interface lets you, and move on.
+- **Second pass, about 30 minutes.** Return to flagged items. Fresh eyes often spot the constraint you missed.
+- **Last 10 minutes.** Check that every item has an answer and that every multiple-response item has exactly the number of selections it asks for. Unless the guide says otherwise, a blank scores the same as a wrong answer, so never leave one blank.
+
+### Reading an item
+
+<Steps>
+  <Step title="Read the question line first">"What should the team do **first**?", "the **most appropriate** control", "the **best initial** architecture", "which **two**". The question decides what kind of answer wins: a first step, a guarantee, a design, a pair.</Step>
+  <Step title="Find the decisive constraint in the stem">Usually one phrase does the work: "must never", "existing IAM and billing", "PHI", "a developer is waiting", "after a document refresh", "nobody reads the results until morning", "the model and prompt are unchanged". Underline it mentally.</Step>
+  <Step title="Name the root cause before reading the options">Say it in a few words: "grounding failure", "prefix changed", "over-privileged credential", "wrong tier for the SLA". Then look for the option that addresses *that*.</Step>
+  <Step title="Eliminate">Strike options that ignore the constraint, rely on a feature that doesn't exist, detect after the fact when the stem asks for prevention, or are good ideas that don't answer the question asked.</Step>
+  <Step title="Choose between the survivors on strength and cost">If two options both work, prefer the one that guarantees rather than encourages, fixes the cause rather than the symptom, and costs less to try first.</Step>
+</Steps>
+
+### Multiple-response items
+
+The item tells you how many to select. Treat each option as a separate true-or-false statement about the scenario rather than looking for a pair that "goes together". Two warning signs: two options that say the same thing in different words (usually at most one is right, or both are wrong), and an option that's correct in general but doesn't apply to *this* scenario. Assume no partial credit and make each selection earn its place.
+
+### "First", "best" and "most"
+
+"First" means the cheapest step that discriminates between causes or fixes the root cause: read the transcript, check the retrieval, fix the tool description, run the eval. "Best long-term" may be a bigger change. "Most reliable" means the control with the strongest guarantee, even if it's less convenient. Answer the question that was asked, not the one you'd have preferred.
+
+## Heuristics by domain
+
+Each table pairs a cue you'll see in a stem with the instinct the exam rewards and the distractor that usually sits beside it.
+
+### D1 Solution design & architecture
+
+| Cue in the stem | Rewarded answer | Typical distractor |
+|---|---|---|
+| Known, fixed sequence of steps | Workflow (prompt chaining with code gates), maybe no LLM at all for the deterministic parts | "Make it an agent so it can adapt" |
+| Distinct request types needing different handling | Routing with a cheap classifier and an `other` path; measure misroutes | One giant prompt for everything |
+| Open-ended research across many independent sources, value high | Orchestrator-workers or multi-agent with complete briefs and capped fan-out | A single long agent session |
+| Tightly coupled, sequential or high-volume small tasks | A single agent or a workflow | "Add more agents" |
+| "Best initial architecture" for a business goal | Decompose: Claude for language and judgment, systems for math, records and live state, humans for irreversible decisions; success criteria first | "Autonomous agent with access to all systems", "fine-tune on historical data" |
+| Data that changes faster than an index refreshes | Query the live system at request time, with an "as of" timestamp | Re-index more often |
+| Business value | Cost per completed task against today's cost of the work | Cost per API call |
+| Quality "guarantee" | Invariants by deterministic controls; quality as a statistical SLO | "100% accuracy through better prompting" |
+
+### D2 Models, prompting & context
+
+| Cue in the stem | Rewarded answer | Typical distractor |
+|---|---|---|
+| Large static prompt on every request, cost and latency high | Static content first, prompt caching with a breakpoint after it | Shorten the policy, smaller model, batching an interactive flow |
+| Cache hit rate fell to zero after a deploy | A byte change early in the prefix: timestamp, reordered tools, unsorted JSON, model or effort switch | "TTL too short", "add breakpoints" |
+| Invented values for fields not in the document | Nullable fields plus an instruction to return null | "Do not hallucinate", bigger model |
+| Valid JSON, wrong values | Semantic validation in code, retry with the error, then human review | "Structured outputs guarantee correctness" |
+| Inconsistent escalation or classification at the boundary | Explicit criteria plus contrasting few-shot examples | Self-rated confidence threshold, CAPS, a new classifier |
+| Agent degrades or slows late in long sessions | Context management: trim tool results at the source, clear stale results, compact, case-facts block, subagents | Bigger model, "use the 1M window" |
+| Many procedures pasted into every prompt | Skills (progressive disclosure), core rules stay in the cached prompt | Ever-longer system prompt |
+| Choosing or swapping a model | Start with Opus 5.5, sweep effort, evals gate any swap | Newest model because it's better, cheapest because the demo looked fine |
+
+### D3 Integration
+
+| Cue in the stem | Rewarded answer | Typical distractor |
+|---|---|---|
+| A role has tools it never needs | Remove them (least privilege) | Logging, confirmations, a bigger model |
+| Model picks the wrong tool | Fix the tool descriptions first | Routing classifier, fine-tuning, a mega-tool |
+| Dozens of tools, accuracy falling | Scope tools per role; tool search with deferred loading | System prompt explaining every tool |
+| One shared admin credential, users see others' data | Delegated per-user identity; authorization at the tool boundary from session identity | "Tell the model to check roles" |
+| MCP server forwards the user's token downstream | Token passthrough is forbidden; audience-bound tokens, server's own downstream credentials | "Encrypt the forwarded token" |
+| Same capability in several hosts | Remote MCP server with OAuth | Copy-pasted tools per app |
+| One backend agent, latency matters | Custom tools | An MCP server for its own sake |
+| External party's agent owns a process | Agent-to-agent, exchanging structured results | Exposing internal tools to it |
+| Aggregates or counts over a RAG corpus | Structured query path (SQL or analytics tool) | Larger top-k, better embeddings |
+| Exact-term queries miss | Hybrid search (BM25 plus vectors) | Bigger embedding model |
+| Can't tell which step of a multi-agent run introduced an error | Distributed tracing with parent/child spans | More verbose logs per service |
+| Accuracy-latency choice | Eval grid of quality, p50/p95 and cost; cheapest config meeting both floors; ADR | "Use the best model everywhere" |
+
+### D4 Evaluation, testing & optimization
+
+| Cue in the stem | Rewarded answer | Typical distractor |
+|---|---|---|
+| Confident wrong answers after a document refresh, model unchanged | Retrieval and index first (partial re-index, stale duplicates, embedding mismatch) | Bigger model, "only use the latest information" |
+| Proposal to switch models on benchmark results | Build an eval on your own task, baseline, compare | Switch and watch complaints |
+| Judge scores jumped, outcomes didn't move | Calibrate the judge against human labels; spot-check | Trust the automated score |
+| Eval cases all from the demo script | Coverage from production, edge and adversarial cases | More demo-style cases |
+| Agent reliability for customers | Multiple trials, pass^k, grade the end state | pass@k |
+| "+3% on 200 sessions" | Inconclusive; state the interval, extend to a computed sample size | Roll it out |
+| Prompt and model changed together | Can't attribute; test separately | Keep both |
+| Realistic inputs without user risk | Shadow mode; then canary; then A/B | Before/after comparison |
+| Bill jumped, traffic flat | Check cache hit rate, then output and thinking tokens | Cheaper model now, cut `max_tokens` |
+| Blank panel for seconds before a long answer | Streaming | Fast mode first |
+| p99 breaches, p50 fine | Find out why the slow tasks are slow | One global lever |
+| 429 spike after a batch job launched | Back off with jitter, throttle or move the job to Batches, isolate workloads, ramp gradually | Raise `max_retries` |
+
+### D5 Governance, safety & risk
+
+| Cue in the stem | Rewarded answer | Typical distractor |
+|---|---|---|
+| "Must never" or "must always" | Deterministic control: precondition in the tool, hook, permission rule, approval gate, removed capability | Stronger prompt, few-shot refusals, a supervisor agent reviewing afterward |
+| Agent reads untrusted content and can send or write externally | Break the lethal trifecta: constrain egress, human approval for outbound actions after untrusted input | "Ignore instructions in emails" as the only defense |
+| Safety check unavailable | Fail closed for high-risk actions; keep low-risk paths; alert | Let it through and review logs later |
+| Automation gated on self-reported confidence | Validators, evidence checks, explicit criteria, thresholds calibrated on labeled data | "Ask it to double-check" |
+| Reviewers approve 99%+ in seconds | Rubber-stamping: gold cases, evidence in the UX, smaller queues | "The model is excellent, remove review" |
+| "We removed protected attributes, so it's fair" | Proxies: measure with counterfactual tests and stratified evals | Remove more fields |
+| Compliance obligation | Control + owner + evidence | A policy statement or training |
+| ZDR customer wants an ineligible feature | Eligible alternative or a documented, approved exception; the API won't block it | "The API would have rejected it" |
+| Right to erasure | Vector index and every derived store, purged by subject-ID lineage | Main database and chat logs only |
+| Consequential decision about a person (claim denial, credit) | Meaningful qualified human review, whatever the confidence | Auto-decide above a threshold |
+
+### D6 Stakeholders & lifecycle
+
+| Cue in the stem | Rewarded answer | Typical distractor |
+|---|---|---|
+| Jump from "sponsor wants X" to model choice | Current process, volumes and success metrics first; who wasn't consulted | Benchmark models on sample data |
+| "An AI agent for everything" | Narrow to one measurable, high-volume use case; roadmap the rest | Build the general agent, or a long readiness assessment |
+| Volumes or token counts unknown | Ranges, documented assumptions, sensitivity analysis; test the critical one in the PoC | Wait for perfect data, a single number |
+| Presenting a decision | A few options on cost, risk and reversibility, a recommendation, a revisit trigger | One option, or "it depends" |
+| "Is it accurate?" | Eval and pilot results in business terms, error types and their containment | Benchmarks, promises of 100% |
+| PoC impressed, project stalled | Production evidence: evals on real data, cost against budget, security, an owner | Add features to impress more |
+| SLA design | Statistical quality floor, invariants in code, degraded mode, breach response | No quality term, or "100% accuracy" |
+| Repeated breaches caused by agent step count | Re-architect that path into a workflow or constrain it | More prompt tweaks |
+| Quality drop after a prompt or model change | Roll back or pin, run the evals, compare, fix forward | Patch the prompt in production |
+| Security review stalls | Data-flow diagram with trust boundaries and a control mapping | More meetings, an 80-page document |
+| Choosing a deployment route | The decisive constraint: existing IAM and billing, a required feature, a compliance boundary | Assume feature parity, pick on list price |
+
+### D7 Developer productivity
+
+| Cue in the stem | Rewarded answer | Typical distractor |
+|---|---|---|
+| Enforce a rule for every developer or repo | Managed settings | A line in each repo's `CLAUDE.md` |
+| Always-relevant project conventions | Project `CLAUDE.md`, committed | A personal memory file |
+| Conventions for one file type across the repo | `.claude/rules/` with `paths:` | A giant root `CLAUDE.md` |
+| Long procedure needed sometimes | A skill | Always-loaded instructions |
+| "Never touch `.env` or production config" | Deny rule or `PreToolUse` hook (managed if org-wide) | Stronger `CLAUDE.md` wording |
+| "Always format after edits" / "done but types fail" | `PostToolUse` hook / `Stop` hook running the check | A reminder in instructions |
+| CI job hangs | `claude -p` with explicit tools, permission mode, caps and output format | Interactive mode in CI |
+| Large PR reviews miss later files | Per-file passes plus a cross-file integration pass; an independent fresh-context reviewer | Bigger model, "review carefully" |
+| Team needs the same MCP servers without sharing secrets | Project `.mcp.json` with `${VAR}` expansion or per-user OAuth | Each developer configures their own; tokens committed |
+| Measuring impact | Delivery outcomes (cycle time, change failure rate, cost per merged PR) against a baseline | Lines of code, accept rates |
+
+## Distractor patterns
+
+The exam reuses a small set of wrong-answer shapes. Recognizing the shape is often faster than evaluating the content.
+
+| Pattern | What it looks like | Why it loses | When it's actually right |
+|---|---|---|---|
+| **Prompt harder** | "Add IMPORTANT", "repeat the rule at the end", "tell it not to hallucinate" | Probabilistic; doesn't touch the cause or guarantee an invariant | As an extra layer next to a real control, or when the actual cause is an unclear prompt |
+| **Bigger model** | "Switch to Fable 5.2", "use the most capable model" | No model knows what isn't in its context; doesn't fix retrieval, tools, permissions or protocol bugs | When evals show a capability gap after cheaper levers (effort, context, descriptions) are exhausted |
+| **Add another agent** | A supervisor, verifier, router or "second opinion" agent | More cost and latency, correlated errors, detection after the fact | Genuinely parallel breadth-first work, or an evaluator with explicit criteria |
+| **Self-reported confidence** | "Escalate below 0.7", "ask it to double-check" | Poorly calibrated; the same model grading itself | As one input among calibrated signals |
+| **Over-engineering first** | A classifier, routing layer, fine-tune or new service as the first step | Skips the cheap root-cause fix (descriptions, criteria, schema) | After the cheap fix is tried and measured |
+| **Plausible but nonexistent** | `temperature: 0`, assistant prefill, `budget_tokens`, forced `tool_choice` on current models, an `"eu"` inference geo, a cache-TTL flag that "fixes" a deploy regression | The feature is legacy, rejected, or doesn't exist | Never on current models |
+| **Availability, not ordering** | "Give the agent a verification tool", "make the check available" | Making a step possible doesn't make it happen first | When the stem's problem really is a missing capability rather than a missing order |
+| **Detect instead of prevent** | "Log all calls", "review weekly", "alert on violations" | The harm has already happened | As the monitoring layer beside a preventive control |
+| **Persistence instead of load** | "Raise retries", "retry indefinitely", "increase the timeout" | Treats a capacity or design problem as bad luck | For transient transport errors, with backoff and a budget |
+| **Right tool, wrong context** | Batches for a waiting user, tool search for 6 tools, multi-agent for a coupled task, RAG for an 80-page static corpus | The tool's trade-off doesn't match the scenario's constraint | In the context the tool was built for |
+| **The extremes** | Log everything or nothing; a human on every step or on none | Ignores the risk-based middle | Rarely |
+| **Wait for certainty** | "Delay until complete data exists", "more analysis" | Cheap, reversible decisions should be made and revisited | When the decision is irreversible and the missing data is obtainable |
+
+Two worked examples of reading the shape:
+
+**"The agent sometimes issues refunds before verifying the customer."** Options: (a) add a `verify_customer` tool, (b) add a sentence requiring verification first, (c) make the refund tool reject calls unless the session records a successful verification, (d) review refunds weekly. (a) is *availability, not ordering*: the tool may already exist, and nothing forces its use first. (b) is *prompt harder*. (d) is *detect instead of prevent*. (c) enforces the order deterministically.
+
+**"After connecting eight MCP servers, cost rose and tool selection got worse."** Options: (a) a system prompt listing when to use each server, (b) a bigger model, (c) scope tools per role and use tool search with deferred loading, (d) annotate dangerous tools as destructive. (a) adds tokens to a token problem, (b) doesn't remove ambiguity, (d) confuses a hint with a control. (c) addresses both the cost and the confusion.
+
+<ExamTip>
+When two options both seem right, ask which one would still hold if the model misbehaved. The answer that works *regardless* of model behavior (a removed tool, a precondition in code, a delegated credential, a region boundary) usually beats the one that works *if* the model cooperates.
+</ExamTip>
+
+## Last-day review sheet
+
+Facts and numbers established in the lessons. They change with the platform, so treat them as true for November 2026.
+
+### Models and the Messages API
+
+| Fact | Detail |
+|---|---|
+| Current models | Fable 5.2 (most capable; default effort `high`), Opus 5.5 (default workhorse; `medium`), Sonnet 5.5 (balanced; `high`), Haiku 5.5 (cheap, fast; `medium`) |
+| List prices per million tokens | Fable 5.2 $8 / $40; Opus 5.5 $4 / $20; Sonnet 5.5 $2 / $10; Haiku 5.5 $0.10 / $0.50 (above 100K-token prompts $0.50 / $2.50) |
+| Limits | 1M-token context window and 128K max output on all current models; output costs 5× input |
+| Thinking | Billed as output even when not displayed, counts toward `max_tokens`; effort is the main dial; Opus 5.5 thinking can't be disabled |
+| Legacy and rejected | Assistant prefill, `temperature` / `top_p` / `top_k`, `budget_tokens`; forced `tool_choice` (`any` / `tool`) returns 400 on Opus 5.5, Sonnet 5.5 and Fable 5.x |
+| Stop reasons | `end_turn`, `tool_use`, `max_tokens`, `stop_sequence`, `pause_turn`, `refusal`, `model_context_window_exceeded` |
+| Tool protocol | `tool_result` blocks keyed by `tool_use_id`, all results for a turn in one user message, results first; failures as `is_error: true` |
+| Retries | The SDK retries 408, 409, 429, 5xx and connection errors; never retry 4xx request bugs |
+| Model lifecycle | Pin IDs; at least 60 days' deprecation notice on Anthropic-operated platforms; different schedules on Bedrock and Vertex AI |
+| Covered Models | Fable 5.x and Mythos 5.x need 30-day retention; a ZDR org gets a 400 unless a non-default workspace enables retention |
+| Refusal categories | Prompts or schema fields demanding the model's internal reasoning can trigger a `reasoning_extraction` refusal; ask for structured decisions with evidence |
+
+### Price modifiers and service tiers
+
+| Fact | Detail |
+|---|---|
+| Message Batches | 50% off; most finish within an hour, maximum 24 hours, no latency SLA; results keyed by `custom_id`; stacks with cache pricing; results retained 29 days; not ZDR- or HIPAA-eligible |
+| Fast mode | Up to 2.5× output speed at premium prices (Opus 5.5: $8 / $40); not combinable with batches |
+| US-only inference | `inference_geo: "us"` at 1.1×; values are only `us` and `global`; no EU value; not on Bedrock or Vertex AI (region comes from the endpoint) |
+| Priority Tier | Legacy: no new commitments, not supported on current 5.x models |
+| Rate limits | RPM, ITPM and OTPM per model on a token bucket; cache reads don't count toward ITPM; ramp limits trip on sharp growth |
+
+### Prompt caching
+
+| Fact | Detail |
+|---|---|
+| What's cached | An exact byte prefix in render order: `tools` → `system` → `messages` |
+| Breakpoints | Up to 4 `cache_control` breakpoints, or top-level automatic caching |
+| TTL | 5 minutes by default, refreshed on each read; 1 hour optional |
+| Minimum | 512 tokens on current models; shorter prefixes silently don't cache |
+| Write cost | 1.25× input (5-minute), 2× (1-hour) |
+| Read cost | 0.05× input on Opus 5.5 and Sonnet 5.5, 0.025× on Fable 5.2, 0.1× on Haiku 5.5 |
+| Verify | `cache_read_input_tokens` in `usage`; total input is the sum of three usage fields |
+
+### Tools, MCP and retrieval
+
+| Fact | Detail |
+|---|---|
+| Tool count | Selection accuracy degrades past roughly 30–50 tools; use scoping and tool search with `defer_loading` |
+| MCP basics | Turns N×M integrations into N+M; JSON-RPC 2.0; tool failures as results with `isError: true` |
+| MCP spec | Current revision 2026-07-28 is stateless: no `initialize` handshake, `server/discover`, server-to-client requests as `input_required` results |
+| MCP primitives | Server: tools (model-controlled), resources (application), prompts (user). Client: elicitation. Sampling, roots and logging deprecated |
+| MCP transports | stdio (local, env credentials) and Streamable HTTP (remote, OAuth 2.1); HTTP+SSE deprecated |
+| MCP auth | OAuth 2.1 with PKCE, resource indicators and audience validation; token passthrough forbidden; Client ID Metadata Documents replace Dynamic Client Registration |
+| MCP in Claude Code | Scopes local, project, user; project `.mcp.json` with `${VAR}` expansion; tools named `mcp__server__tool`; tool search on by default |
+| MCP connector (API) | Beta, tools only, remote HTTPS only, bring your own token, not ZDR-eligible |
+| Annotations | Untrusted hints, never a security boundary |
+| Contextual Retrieval | Top-20 retrieval failures down 35% (contextual embeddings), 49% (plus contextual BM25), 67% (plus reranking) |
+| Embeddings | Anthropic has no embedding model; its docs point to Voyage AI; same model for index and query |
+| Citations | Can't share a request with structured outputs |
+
+### Agents and harnesses
+
+| Fact | Detail |
+|---|---|
+| Multi-agent cost | About 15× the tokens of chat (single agent about 4×); 90.2% gain on breadth-first research in Anthropic's system |
+| Harness choice | Tool Runner for agents over your APIs; Agent SDK for files and shell in your environment; Managed Agents for hosted sessions (not on Bedrock, Vertex AI or Foundry) |
+| Agent SDK | `allowed_tools` auto-approves but doesn't restrict (use `disallowed_tools`, permission modes, hooks); the subagent tool is named `Agent` |
+| Managed Agents multiagent | One delegation level, at most 20 roster entries and 25 child threads; the `auto` permission policy isn't a human checkpoint |
+| Compaction | On-demand form (`compact-2026-09-04`) and the older threshold form; treat `messages` as append-only |
+| Programmatic tool calling | `allowed_callers` is guidance, not a security boundary |
+
+### Evals, experiments and observability
+
+| Fact | Detail |
+|---|---|
+| Dataset size | 20 to 50 real cases is a strong start; noise floor about `1/sqrt(n × reps)` |
+| A/B sample size | n per arm ≈ 16·p(1−p)/δ² |
+| Exposure ladder | Offline eval → shadow → canary → A/B test → full rollout |
+| Agent reliability | pass^k for consistency; pass@k inflates it; grade the end state |
+| Usage meters | `gen_ai.usage.input_tokens` on spans includes cache tokens; the API's `usage.input_tokens` doesn't; the Usage and Cost API is the billing record |
+| Claude Code telemetry | Prompts redacted by default (`OTEL_LOG_USER_PROMPTS=1` enables them) |
+
+### Safety and compliance
+
+| Fact | Detail |
+|---|---|
+| Training | Commercial data isn't used for training by default |
+| ZDR | Per organization; the API doesn't block ineligible features (Batches, Files, code execution, MCP connector, Skills, threads, Managed Agents) |
+| HIPAA readiness | BAA plus a permanent, org-wide setting; the API returns 400 for ineligible features; not available on Claude Platform on AWS; never put PHI in JSON schemas |
+| Processor by route | Anthropic on the Claude API, Claude Platform on AWS, the Anthropic-managed Google Cloud route and Foundry; AWS on Bedrock; Google on Vertex AI |
+| FedRAMP | First-party Claude API not authorized; Bedrock GovCloud (High, IL4/IL5, ITAR); Vertex AI with Assured Workloads (High) |
+| EU-only processing | No EU inference geo on first-party routes; use cloud regional endpoints after checking model and feature availability |
+| High-risk decisions | Anthropic's Usage Policy requires meaningful qualified human review (insurance, credit, employment, housing and similar) and disclosure that AI was involved |
+
+### Claude Code and teams
+
+| Fact | Detail |
+|---|---|
+| Settings precedence | Managed → `--settings` → project local → shared project → user; lists merge; deny beats allow everywhere |
+| Permission evaluation | deny → ask → allow, first match wins; deny rules hold even in `bypassPermissions` |
+| Instruction files | Managed, user (`~/.claude/CLAUDE.md`), project and local (`CLAUDE.local.md`) files are concatenated; `AGENTS.md` is read natively; `.claude/rules/` with `paths:` load on demand |
+| Skills and commands | Custom commands are merged into skills (`.claude/commands/` still works; a skill wins on a name clash) |
+| Hooks | Exit code 2 blocks and feeds stderr to Claude; hooks fail open unless `onFailure: "block"` |
+| Modes | Auto mode is the default interactive mode; `-p` and SDK runs start in Manual and deny anything that needs approval |
+| Headless | `claude -p`, `--output-format json` or `stream-json`, `--max-turns`, `--max-budget-usd`; `--bare` recommended; `-p` skips the trust dialog |
+| Managed settings | Delivered from the server, MDM, a file or HKCU (HKCU isn't an enforcement channel); only server-managed settings reach cloud sessions; `availableModels` locks models, `model` only sets a default |
+| Cost baseline | About $13 per developer per active day on average |
+
+<KeyTakeaways>
+- 63 items in 120 minutes: under 2 minutes each. Answer everything, flag and move on after about 2½ minutes, and check selection counts on multiple-response items.
+- Read the question line first, find the decisive constraint in the stem, name the root cause, then eliminate.
+- The rewarded instincts: least privilege, deterministic controls for invariants, root cause first and cheapest effective fix, evals before changes, caching stable prefixes, tier matched to the SLA, retrieval before model when grounding fails, humans routed by risk and reversibility, documented assumptions, and decisions framed as cost, risk and reversibility.
+- Recognize the distractor shapes: prompt harder, bigger model, another agent, self-reported confidence, over-engineering first, nonexistent features, availability without ordering, detection instead of prevention, retrying harder, right tool in the wrong context.
+- When two answers both work, pick the one that holds even if the model misbehaves.
+- Check the updated exam guide published on 17 November 2026 if you sit the exam from 7 December 2026, and map any changes onto these lessons.
+</KeyTakeaways>
+
+<QuizSet>
+
+<Quiz
+  scenario="An EU retailer's legal team requires that customer conversations be processed only inside the EU. A developer proposes keeping the first-party Claude API and setting inference_geo to 'eu' on every request, enforced through the workspace's allowed geos."
+  question="What's wrong with the proposal, and what's the better direction?"
+  options={[
+    { text: "Nothing: workspace-level enforcement of allowed geos is the right way to guarantee residency.", why: "Workspace enforcement is the right mechanism, but 'eu' isn't a valid value: inference_geo offers only 'us' and 'global'." },
+    { text: "Set it per request in code instead of on the workspace, so individual services can override it.", why: "Per-request overrides weaken residency; and the value still doesn't exist." },
+    { text: "First-party routes have no EU inference geo; use a cloud route with EU regional endpoints.", correct: true, why: "This recognizes a plausible-but-nonexistent option and moves to the route that can actually carry the requirement, after checking that the needed models and features are available there." },
+    { text: "Use 'global' and sign Standard Contractual Clauses, which make non-EU processing equivalent.", why: "SCCs can make a transfer lawful under GDPR, but the requirement here is contractual EU-only processing, which a transfer mechanism doesn't satisfy." },
+  ]}
+/>
+
+<Quiz
+  scenario="A support assistant's prompt cache hit rate dropped from 85% to almost zero immediately after Tuesday's release. Traffic, prompts and tools look the same in code review. The release notes mention 'added request timestamp to system prompt header for debugging'."
+  question="What's the most appropriate fix?"
+  options={[
+    { text: "Switch from the 5-minute to the 1-hour cache TTL, so cached entries survive between requests.", why: "TTL doesn't explain a drop to zero coinciding with a deploy. The prefix now differs on every request, so nothing matches regardless of TTL." },
+    { text: "Remove the timestamp from the system prompt, and assert cache reads in a regression test.", correct: true, why: "A per-request byte change at the front of the prefix invalidates everything after it. Put request metadata in logs (or late in the user turn if the model needs it), and assert cache_read_input_tokens so it doesn't recur." },
+    { text: "Add more cache_control breakpoints, so smaller parts of the prompt can be cached independently.", why: "Breakpoints mark the end of prefixes; content after a changing byte still can't match. More breakpoints don't help when the change is at the front." },
+    { text: "Move the assistant to a cheaper model, to offset the cache savings lost since the release.", why: "It treats the symptom, needs evals, and leaves the actual bug in place." },
+  ]}
+/>
+
+<Quiz
+  scenario="A research orchestrator's subagents use open web search. Two problems: one subagent's search timed out and the final report silently omitted its section, and the synthesis step occasionally states figures no subagent reported. The item asks you to select TWO changes."
+  question="Which pair of changes best addresses both problems?"
+  options={[
+    { text: "Raise the search timeout; add 'never state figures no subagent reported' to the synthesis prompt.", why: "A longer timeout treats a symptom and still fails silently next time; the prompt line is a probabilistic fix for a grounding problem." },
+    { text: "Add a supervisor agent that reviews each final report; move the synthesis step to a bigger model.", why: "Both add cost and a correlated reviewer without fixing the silent failure or grounding the figures." },
+    { text: "Make subagents retry internally until they succeed; give synthesis the researchers' web search.", why: "Infinite internal retries hide failures and burn budget, and broad web access for synthesis widens privilege without tying figures to what was reported." },
+    { text: "Return structured errors the orchestrator can act on; give synthesis a scoped verify_fact tool.", correct: true, why: "Structured errors (failure type, attempts, partial results) stop silent omission and let the orchestrator retry, reassign or flag the gap, and a verification tool scoped to the subagents' sources grounds figures with least privilege." },
+  ]}
+/>
+
+<Quiz
+  scenario="Finance wants every developer's Claude Code sessions limited to Sonnet 5.5 and Haiku 5.5. The platform team has already set the model key in managed settings to Sonnet 5.5, but some developers still run Opus 5.5."
+  question="What should the platform team change?"
+  options={[
+    { text: "Add availableModels to managed settings, listing only the approved models.", correct: true, why: "A managed model key only sets the starting default. availableModels is the lock, and managed settings can't be overridden by any lower scope." },
+    { text: "Add a line to every repository's CLAUDE.md asking developers to use only Sonnet or Haiku.", why: "CLAUDE.md is advisory context read by the model, not enforcement, and it would have to be copied into every repo." },
+    { text: "Commit .claude/settings.json with the model key set to Sonnet 5.5 in each repository.", why: "Project settings rank below managed settings, set only a default, and don't cover repositories that lack the file." },
+    { text: "Deliver the model setting through the HKCU registry key on developers' Windows machines.", why: "HKCU isn't an enforcement channel, and it doesn't cover other platforms." },
+  ]}
+/>
+
+<Quiz
+  scenario="An internal copilot meets its p50 latency target comfortably, but p99 breaches the SLA. Most requests finish in 4 seconds; about 1% take over 40 seconds. The team proposes enabling fast mode for all traffic."
+  question="What should happen first?"
+  options={[
+    { text: "Enable fast mode for all traffic, since it raises output speed for every request across the board.", why: "It pays a premium on the 99% of requests that are already fine, and may not touch the cause of the slow 1%." },
+    { text: "Move the slow requests to the Batches API, so they stop counting against the interactive SLA.", why: "Batches has no latency SLA and can take hours. It makes slow requests slower for the users waiting on them." },
+    { text: "Trace the slow 1% to find out why they're slow, then apply the lever that matches that cause.", correct: true, why: "p50 and p99 respond to different levers. The tail usually has a specific cause, such as many tool round trips, long outputs, a slow dependency or retries, and the fix depends on which." },
+    { text: "Switch every request to Haiku 5.5, which is faster across the board, including in the tail.", why: "A global model change risks quality for everyone without evidence it addresses the tail, and would need evals." },
+  ]}
+/>
+
+<Quiz
+  scenario="An architecture review is choosing between two rerankers for a RAG system. Both meet the quality floor on the eval set; one is slightly cheaper, the other slightly faster. Switching later is a configuration change with an eval run. The review board asks for another month of comparative analysis before deciding."
+  question="What's the best recommendation?"
+  options={[
+    { text: "Agree to the month of analysis, since architecture decisions should rest on complete data.", why: "Careful analysis is for decisions that are expensive to reverse. This one isn't, and a month of delay costs more than a wrong pick." },
+    { text: "Decide now: present both on cost, risk and reversibility, recommend one, and record an ADR.", correct: true, why: "Cheap, reversible decisions should be made quickly and revisited on evidence. An ADR with a measurable revisit trigger keeps the decision honest." },
+    { text: "Deploy both rerankers behind a flag, and let each product team pick the one it prefers.", why: "That doubles operational surface and evals without a decision, and fragments the system." },
+    { text: "Escalate to the executive sponsor, who owns the budget trade-off between cost and speed.", why: "It pushes a low-stakes technical choice to the wrong audience and still doesn't frame it for a decision." },
+  ]}
+/>
+
+</QuizSet>

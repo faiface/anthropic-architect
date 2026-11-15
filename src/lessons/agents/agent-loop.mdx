@@ -1,0 +1,440 @@
+Every agent you will design is the same small loop: call the model, look at `stop_reason`, run the tools it asked for, append the results, call again. You wrote that loop in *Tool use under the hood*. In production, almost none of the engineering is in those ten lines. It's in everything around them: who may run which tool, what happens when a tool hangs, how the run stops when the model doesn't, where the transcript lives when the process dies, and how you find out afterwards what happened.
+
+That surrounding machinery is the **harness**. Anthropic offers it at four levels of "done for you": your own loop, the SDK's Tool Runner, the Claude Agent SDK (the Claude Code harness as a library), and Managed Agents (Anthropic runs the loop and a sandbox per session). The exam asks you to pick between them for a scenario, and to know where policy belongs in each. This lesson covers both.
+
+<Callout type="mental">
+**The model proposes; the harness disposes.** Claude only ever emits text and tool *requests*. Everything that actually happens (execution, approval, refusal, logging, stopping) is decided by the harness, deterministically. Choosing a harness is choosing which of those decisions you write yourself and which you rent. Putting a policy in the harness makes it a guarantee. Putting it in the prompt makes it a suggestion.
+</Callout>
+
+## Anatomy of a harness
+
+Whatever product you use, the same seven responsibilities exist. The question is only who implements each one.
+
+| Responsibility | What it does | What goes wrong without it |
+|---|---|---|
+| **Loop** | Calls the model, branches on `stop_reason`, appends turns | Early exits, lost tool results, 400s on malformed history |
+| **Tool execution** | Validates input, runs the tool, returns `tool_result` (with `is_error` on failure) | Silent failures, crashes that kill the run |
+| **Context management** | Sizes tool results, compacts or clears old context, persists notes | Context rot, window overflow on long runs |
+| **Permissions** | Decides which calls run automatically, which need approval, which are refused | Destructive actions with nobody asked |
+| **Hooks** | Deterministic code at fixed points (before/after a tool, on stop) | Policy lives only in the prompt |
+| **Stop conditions and budgets** | Turn caps, spend caps, timeouts, "done" checks | Runaway loops and surprise bills |
+| **State and observability** | Persists transcripts, resumes runs, records cost and traces | No recovery after a crash, no debugging |
+
+Here is where those pieces sit around one turn of the loop:
+
+<Diagram
+  caption="One iteration of a harness. Everything outside the model box is deterministic code."
+  chart={`
+flowchart TD
+  A["Request: system + tools + history"] --> M["Model generates turn"]
+  M --> S{"stop_reason"}
+  S -->|"end_turn"| D{"Done check passes?"}
+  D -->|yes| OUT[Final result]
+  D -->|no| A
+  S -->|"tool_use"| P["Permission check"]
+  P -->|deny| R["tool_result with is_error"]
+  P -->|"ask"| H[Human or policy decides]
+  H --> P
+  P -->|allow| PRE["PreToolUse hook"]
+  PRE --> X["Execute tool"]
+  X --> POST["PostToolUse hook: audit, trim"]
+  POST --> R2["tool_result"]
+  R --> B{"Budget, turn cap, timeout ok?"}
+  R2 --> B
+  B -->|yes| A
+  B -->|no| STOP["Stop: partial result, resumable"]
+`}
+/>
+
+## Four ways to get a harness
+
+### 1. The manual loop
+
+You own all seven responsibilities. The canonical version, with correct handling of `tool_use`, `end_turn`, `max_tokens`, `pause_turn` and `refusal` plus an iteration cap, is in *Tool use under the hood*. It's the right choice when you need something no SDK exposes: a custom transport, unusual request shapes, or control flow that interleaves unrelated work mid-loop. Otherwise it's a lot of code to own for no gain.
+
+### 2. The Tool Runner
+
+The SDK helper (`client.beta.messages.tool_runner`, with `@beta_tool` functions) runs the loop and tool execution for you: schemas generated from typed functions, exceptions turned into `is_error` results, `pause_turn` resumed, and `max_iterations` as a cap. It is **not** a black box. Iterating the runner yields each assistant message before its tools run, so you can inspect, gate or rewrite pending calls, and you can intercept results before they go back. Approval gates and logging are not reasons to drop back to the manual loop.
+
+What the Tool Runner does *not* give you: built-in file or shell tools, a sandbox, session persistence, a permission system, or hosting. It is a loop around **your** tools, in **your** process. That makes it the default for product features whose capabilities are your own APIs: a support agent over your order system, an internal copilot over your CRM.
+
+### 3. The Claude Agent SDK
+
+The Agent SDK (`pip install claude-agent-sdk`, or `@anthropic-ai/claude-agent-sdk`) embeds **the same loop that powers Claude Code** in your application. Both SDKs bundle a native Claude Code binary that runs as a subprocess, and your code talks to it through `query()`. You get Claude Code's harness as a library:
+
+- **Built-in tools**: `Read`, `Write`, `Edit`, `Glob`, `Grep`, `Bash`, `WebSearch`, `WebFetch`, plus `Agent` (subagents), `Skill`, `AskUserQuestion` and `ToolSearch`.
+- **A permission system** with modes and allow/deny rules.
+- **Hooks** as in-process callbacks.
+- **Sessions** written to disk, with resume and fork.
+- **MCP**: stdio, HTTP and in-process servers. Custom tools are in-process MCP servers.
+- **Context management**: automatic compaction, prompt caching, MCP tool search on by default.
+
+The trade: you host it. The agent needs a filesystem and a shell on *your* infrastructure (a container, a CI runner, a VM), and sandboxing it is your job.
+
+Here is a realistic shape: an incident-triage agent for a payments platform that reads runbooks and logs, queries a CRM through an in-process tool and an observability system through a remote MCP server, and may run shell commands, but never destructive ones against production.
+
+```python title="triage_agent.py"
+import asyncio, json, os
+from claude_agent_sdk import (
+    query, ClaudeAgentOptions, HookMatcher, ResultMessage,
+    tool, create_sdk_mcp_server,
+)
+
+# A custom tool is an in-process MCP server. Its tools are named mcp__<server>__<tool>.
+@tool("lookup_customer", "Look up a merchant account by ID (format M-######). Read-only.",
+      {"merchant_id": str})
+async def lookup_customer(args):
+    record = await crm.get_merchant(args["merchant_id"])          # your existing client
+    return {"content": [{"type": "text", "text": json.dumps(record, sort_keys=True)}]}
+
+crm = create_sdk_mcp_server(name="crm", version="1.0.0", tools=[lookup_customer])
+
+# A hook is deterministic policy. It runs before permission rules can approve the call.
+DESTRUCTIVE = ("DROP ", "DELETE FROM", "rm -rf", "kubectl delete", "terraform destroy")
+
+async def no_destructive_prod(input_data, tool_use_id, context):
+    cmd = input_data["tool_input"].get("command", "")
+    if "prod" in cmd and any(p in cmd for p in DESTRUCTIVE):
+        return {"hookSpecificOutput": {
+            "hookEventName": input_data["hook_event_name"],
+            "permissionDecision": "deny",
+            "permissionDecisionReason": "Destructive commands against production are not allowed. "
+                                        "Describe the change in your report for a human to run.",
+        }}
+    return {}                                                     # no opinion: normal permission flow
+
+options = ClaudeAgentOptions(
+    model="claude-opus-5-5",
+    system_prompt="You triage payment-platform incidents. Find the likely cause, cite log lines "
+                  "and runbook sections, and propose remediation. You never change production yourself.",
+    cwd="/srv/triage/workspace",
+    mcp_servers={
+        "crm": crm,
+        "obs": {"type": "http", "url": "https://mcp.internal.example.com/obs",
+                "headers": {"Authorization": f"Bearer {os.environ['OBS_TOKEN']}"}},
+    },
+    allowed_tools=["Read", "Grep", "Glob", "Bash", "mcp__crm__lookup_customer", "mcp__obs__*"],
+    disallowed_tools=["Write", "Edit", "WebSearch", "WebFetch"],  # removed from the agent entirely
+    permission_mode="dontAsk",            # headless: anything not pre-approved is denied, never prompted
+    hooks={"PreToolUse": [HookMatcher(matcher="Bash", hooks=[no_destructive_prod],
+                                      on_failure="block")]},     # a crashing guard blocks (fail closed)
+    max_turns=40,
+    max_budget_usd=5.0,
+    effort="medium",
+    setting_sources=["project"],          # load the workspace's CLAUDE.md, skills and settings hooks
+)
+
+async def triage(alert: str) -> str | None:
+    result = None
+    try:
+        async for message in query(prompt=f"<alert>\n{alert}\n</alert>\nTriage this alert.",
+                                   options=options):
+            if isinstance(message, ResultMessage):
+                result = message
+    except Exception:
+        pass                              # single-shot query() raises after yielding an error result
+    if result is None:
+        raise RuntimeError("agent process failed before producing a result")
+    record_run(result.session_id, result.subtype, result.num_turns, result.total_cost_usd)
+    if result.subtype == "success" and result.stop_reason != "refusal":
+        return result.result
+    return None                           # error_max_turns, error_max_budget_usd, error_during_execution
+```
+
+Four details in that code are exactly where teams get the Agent SDK wrong.
+
+**`allowed_tools` approves; it doesn't restrict.** Listing a tool there auto-approves calls to it. Tools you *don't* list still exist, and calls to them fall through to the permission mode. To remove a tool from the agent, use `disallowed_tools`. That's why the example disallows `Write` and `Edit` explicitly and pairs the allow list with `dontAsk`, which turns every would-be prompt into a denial.
+
+**Permission evaluation has a fixed order.** For each tool call the SDK checks: (1) hooks, (2) deny rules, (3) ask rules, (4) the permission mode, (5) allow rules, (6) your `can_use_tool` callback. A hook can deny anything, and a deny rule holds even in `bypassPermissions` mode. But a hook returning `allow` does **not** skip the deny and ask rules. And anything auto-approved by an allow rule or a permissive mode never reaches `can_use_tool`, so checks you put only in that callback are silently skipped for those tools. Checks that must see every call belong in a `PreToolUse` hook.
+
+**The permission modes are a spectrum of autonomy.** `default` sends anything not pre-approved to your callback (or denies it if you have none). `acceptEdits` auto-approves file edits and filesystem commands inside the working directories. `plan` explores and plans, with edits routed for review. `dontAsk` never prompts and denies instead, which suits headless agents. `auto` has a model classifier review risky actions. `bypassPermissions` approves almost everything, ignores `allowed_tools`, and is propagated to subagents. Reserve it for disposable, isolated containers.
+
+**The result tells you how the run ended.** `ResultMessage.subtype` is `success`, `error_max_turns`, `error_max_budget_usd`, `error_during_execution` or `error_max_structured_output_retries`, and every subtype carries `session_id`, `num_turns` and `total_cost_usd`, so you can log and resume even after a failure.
+
+<ExamTip>
+"We need an agent that works on files and runs shell commands, inside **our own** VPC or CI runners" → **Agent SDK**. "We only need Claude to call five of our internal APIs from our web backend" → **Tool Runner** (or a manual loop). The Agent SDK's built-in file and shell tools are the reason to choose it, and they're also a liability if you don't need them. A common distractor offers the Agent SDK for a pure API-calling agent "because it's more powerful". That only adds capability you then have to lock down.
+</ExamTip>
+
+### 4. Managed Agents
+
+Managed Agents (beta, header `managed-agents-2026-04-01`, set automatically by the SDK) moves the whole harness to Anthropic. **The agent loop runs on Anthropic's orchestration layer, and each session gets its own container** where the built-in tools (bash, file operations, code) execute. Four resources make it up:
+
+<Terms>
+  <Term name="Agent">A persisted, **versioned** configuration: model, system prompt, tools, MCP servers, skills, and optionally a multiagent roster. Created once. Every change makes a new immutable version, and sessions can pin a version.</Term>
+  <Term name="Environment">A template for the session container: `cloud` (Anthropic-hosted) or `self_hosted` (tool execution in your own infrastructure), plus networking rules.</Term>
+  <Term name="Session">One run of an agent in an environment. It has a status (`idle`, `running`, `rescheduling`, `terminated`), persisted event history, mounted resources (files, repos, memory stores), attached vaults and an optional spend budget.</Term>
+  <Term name="Events">How you talk to a session: you send `user.message`, `user.tool_confirmation`, `user.custom_tool_result`, `user.interrupt`; you receive `agent.message`, `agent.tool_use`, `session.status_idle` and others over an SSE stream.</Term>
+</Terms>
+
+The most important rule is **agent once, session per run**. Calling `agents.create()` on every request accumulates orphaned agents and defeats versioning. The recommended split is the CLI for the control plane and the SDK for the data plane: keep the agent and environment as files in your repo, sync them with `ant apply` (which records IDs in a committed `claude-lock.json`), and have your application only create sessions.
+
+```markdown title="agents/ops-triage.md"
+---
+name: Ops triage
+model: claude-opus-5-5
+tools:
+  - type: agent_toolset_20260401
+    default_config: {permission_policy: {type: auto}}
+    configs:
+      - {name: bash, permission_policy: {type: always_ask}}
+      - {name: web_fetch, enabled: false}
+      - {name: web_search, enabled: false}
+  - type: mcp_toolset
+    mcp_server_name: pagerduty
+  - type: custom
+    name: open_change_request
+    description: File a change request for a human to approve and execute. Returns the CR number.
+    input_schema:
+      type: object
+      properties: {summary: {type: string}, steps: {type: string}}
+      required: [summary, steps]
+mcp_servers:
+  - {type: url, name: pagerduty, url: "https://mcp.example.com/pagerduty"}
+---
+
+You triage production incidents. Read the logs and runbooks in /workspace, find the likely
+cause, and file a change request with exact remediation steps. Never change production yourself.
+```
+
+```yaml title="environments/ops.yaml"
+name: ops-triage-env
+config: {type: cloud, networking: {type: limited, allow_package_managers: true, allow_mcp_servers: true}}
+```
+
+```bash
+ant apply --dry-run agents/ops-triage.md environments/ops.yaml   # review the plan
+ant apply agents/ops-triage.md environments/ops.yaml             # create or update; writes claude-lock.json
+```
+
+Two security properties are already visible. The MCP server declaration carries **no credentials**: those live in a **vault** attached to the session, and Anthropic injects them at egress, so code in the sandbox can't read them even under prompt injection. And the custom tool `open_change_request` runs in **your** application, with your credentials, so the agent can request a change without ever holding the keys to make one.
+
+The runtime side, in your service:
+
+```python title="run_triage.py"
+import json
+import anthropic
+
+client = anthropic.Anthropic()
+lock = json.load(open("claude-lock.json"))
+AGENT_ID = lock["resources"]["./agents/ops-triage.md"]["id"]
+ENV_ID = lock["resources"]["./environments/ops.yaml"]["id"]
+
+def run_triage(alert_id: str, alert_text: str) -> None:
+    session = client.beta.sessions.create(
+        agent=AGENT_ID,                       # string form = latest version; pin with {type, id, version}
+        environment_id=ENV_ID,
+        title=f"Triage {alert_id}",
+        vault_ids=[PAGERDUTY_VAULT_ID],       # MCP credentials, injected at egress
+        budget={"type": "limit", "max_list_cost": {"amount": "500", "currency": "USD"}},  # $5.00 hard cap
+    )
+
+    # Stream first, then send: the stream has no replay.
+    with client.beta.sessions.events.stream(session_id=session.id) as stream:
+        client.beta.sessions.events.send(session_id=session.id, events=[
+            {"type": "user.message", "content": [{"type": "text", "text": alert_text}]},
+        ])
+        for event in stream:
+            match event.type:
+                case "agent.message":
+                    publish_progress(alert_id, event.content)
+                case "agent.custom_tool_use":             # our tool: we execute it
+                    cr = change_requests.create(**event.input)
+                    client.beta.sessions.events.send(session_id=session.id, events=[{
+                        "type": "user.custom_tool_result",
+                        "custom_tool_use_id": event.id,
+                        "content": [{"type": "text", "text": f"Filed {cr.number}"}],
+                    }])
+                case "agent.tool_use" | "agent.mcp_tool_use" if event.evaluated_permission == "ask":
+                    client.beta.sessions.events.send(session_id=session.id, events=[{
+                        "type": "user.tool_confirmation",
+                        "tool_use_id": event.id,          # the event ID (sevt_...), not a toolu_ ID
+                        "result": "allow" if bash_policy_allows(event.input) else "deny",
+                    }])
+                case "session.status_idle":
+                    if event.stop_reason.type != "requires_action":   # end_turn, budget_reached, retries_exhausted
+                        break                                         # requires_action: it's waiting on us
+                case "session.status_terminated":
+                    break
+```
+
+The details matter here:
+
+- **Permission policies** are per tool: `always_allow` (the agent toolset's default), `always_ask` (the MCP toolset's default: the session pauses with `stop_reason: requires_action` until you send `user.tool_confirmation`), and `auto`, where the server evaluates each call and runs it, denies it, or pauses for you. `auto` is not a human checkpoint: a call it judges safe runs before anyone sees it. If a person must review a tool's calls, use `always_ask`.
+- **The idle gate.** A session goes idle transiently while it waits for you. Breaking on any `session.status_idle` ends your client while the agent is blocked on a confirmation. Break only on a non-`requires_action` stop reason or on termination.
+- **Dropped streams.** The SSE stream doesn't replay. If your connection drops while a confirmation is pending, the session waits forever. On every reconnect, open the stream, fetch the event history, and dedupe by event ID before acting.
+- **Messages queue.** You can send events while the session is running; they're processed in order. `user.interrupt` jumps the queue and stops the agent.
+
+Managed Agents also gives you things you'd otherwise build: **outcomes** (send `user.define_outcome` with a rubric, and a separate grader in its own context scores each iteration until it's `satisfied` or hits `max_iterations`), **scheduled deployments** (a cron schedule that creates a session per firing, for nightly triage or weekly compliance scans), **memory stores** that persist across sessions, a **Console session viewer** with per-thread transcripts and costs, and automatic rescheduling after retryable errors. It isn't available on Amazon Bedrock, Vertex AI or Microsoft Foundry, which matters for customers locked to those platforms.
+
+### The four side by side
+
+| | Manual loop | Tool Runner | Claude Agent SDK | Managed Agents |
+|---|---|---|---|---|
+| **Who runs the loop** | You | SDK helper, in your process | Claude Code runtime, in your process tree | Anthropic's orchestration layer |
+| **Where tools execute** | Your code | Your code | Your host (files, shell) plus your MCP servers | Per-session container (Anthropic or self-hosted), MCP via Anthropic proxy, custom tools in your app |
+| **Built-in tools** | None (you can add server tools) | None (you can add server tools) | Read, Write, Edit, Bash, Glob, Grep, web, Agent, Skill | bash, read, write, edit, glob, grep, web_search, web_fetch |
+| **Permissions** | Whatever you write | Gate in tool functions or per iteration | Modes, allow/deny/ask rules, `can_use_tool`, hooks | Per-tool `always_allow`, `always_ask`, `auto` |
+| **State** | Your transcript store | Your transcript store | Session files on disk, resume and fork, pluggable session store | Server-side sessions with event history and container |
+| **Spend control** | Your counters | `max_iterations` | `max_turns`, `max_budget_usd`, `task_budget` | Hard session budget in list-price dollars |
+| **Best fit** | Unusual control flow or transport | Product agents over your own APIs | File and shell agents on your own infrastructure | Long-running hosted agents with no infra to run |
+
+<ExamTip>
+The exam's harness questions usually hinge on one phrase. "**No infrastructure to manage**", "long-running", "runs on a schedule", "needs a sandbox we don't operate" → **Managed Agents**. "**Must run inside our network**", "uses our filesystem and CLIs", "embedded in our CI" → **Agent SDK** (or Managed Agents with a self-hosted environment, if the scenario stresses hosted orchestration). "**Calls our existing APIs**" with nothing about files or shells → **Tool Runner**. If a scenario says the customer can only use Bedrock or Vertex, Managed Agents is ruled out.
+</ExamTip>
+
+## Hooks: deterministic control points
+
+A system prompt that says "never delete customer data" makes deletion *unlikely*. A hook that denies every call matching a delete pattern makes it *impossible through that path*. That difference is the whole point of hooks, and the exam returns to it constantly: **invariants belong in code that runs on every call, not in instructions the model may weigh against other instructions.** Prompt injection makes this sharper. A malicious document can talk the model into anything the harness allows, but it can't talk a hook out of a `deny`.
+
+In the Agent SDK, hooks are callbacks keyed by event. Python supports `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `UserPromptSubmit`, `Stop`, `SubagentStart`, `SubagentStop`, `PreCompact`, `PermissionRequest` and `Notification`, and TypeScript has more. A `PreToolUse` hook returns a `permissionDecision` of `allow`, `deny`, `ask` or `defer` (end the turn so the call can be resumed later), and can return `updatedInput` to rewrite arguments. A `PostToolUse` hook can append `additionalContext` or replace the tool's output before Claude sees it.
+
+| Use | Hook | Example |
+|---|---|---|
+| **Block** | `PreToolUse` → `deny` with a reason | No writes outside the workspace. No `DROP` against prod. |
+| **Modify** | `PreToolUse` → `updatedInput` | Redirect writes into a sandbox path. Add a `LIMIT` to SQL. |
+| **Require approval** | `PreToolUse` → `ask` or `defer` | Refunds over a threshold go to a human queue. |
+| **Audit and sanitize** | `PostToolUse` | Log every tool call to an append-only store. Redact card numbers from results. |
+| **Verify completion** | `Stop` | Check that tests pass before accepting "done". |
+| **Preserve context** | `PreCompact` | Archive the full transcript before it's summarized. |
+
+The semantics have sharp edges worth knowing:
+
+- **Most restrictive wins.** Matching hooks run in parallel. A single `deny` blocks the call, and `deny` beats `defer`, which beats `ask`, which beats `allow`. Write each hook to stand alone.
+- **A crashing guard fails open by default.** If a callback throws, the action proceeds to the normal permission flow. For a security guard that's backwards, so set `on_failure="block"` on the matcher to fail closed. A `PreToolUse` hook that times out blocks the call.
+- **Matchers match tool names, not arguments.** A `Write|Edit` matcher protecting `.env` doesn't fire when Claude writes the file with `Bash`. Layer defenses: hooks for the tools you know, deny rules, and an OS-level sandbox for the shell.
+- **Hooks don't consume context.** They run in your process, outside the model's window.
+
+Other harnesses have the same control points under different names. In **Managed Agents**, permission policies are the declarative layer, and **custom tools** are the hook-like layer: the agent emits `agent.custom_tool_use`, and your code decides, executes or refuses. In the **Tool Runner** and a **manual loop**, the gate is the tool function or the executor: check the precondition in code and return an `is_error` result explaining the refusal.
+
+<ExamTip>
+"The agent must never issue a refund above $500 without a manager's approval. What's the most reliable control?" The right answer is always a **deterministic gate in the harness**: a `PreToolUse` hook or permission rule, an `always_ask` policy, or a check inside the refund tool itself. Distractors include stronger system-prompt wording, few-shot examples of refusing, an LLM "supervisor" agent reviewing transcripts after the fact, and a bigger model. Each of those reduces the *probability* of a violation. Only the harness gate removes the *possibility*.
+</ExamTip>
+
+## Stop conditions and budgets
+
+The model decides when it thinks it's done. The harness decides when it actually stops. Every production agent needs both kinds of limit:
+
+| What it counts | **Stop** (enforced, model can't see it) | **Signal** (model sees it and paces itself) |
+|---|---|---|
+| Tokens | `max_tokens` per response | A task budget across the loop |
+| Turns or calls | Iteration cap (`max_iterations`, `max_turns`) | A "this is your last call" message |
+| Money | `max_budget_usd`, Managed Agents session budget | None directly |
+| Time | A wall-clock timeout in your code | Elapsed time shown to the model |
+
+A stop alone ends the run with no answer. A signal alone doesn't hold when a call stalls. Use them together, and set stops above what healthy runs need, so they catch runaways rather than truncating normal work. Check that against recorded runs before you ship.
+
+The mechanisms by harness:
+
+- **Manual loop and Tool Runner**: an iteration cap and per-response `max_tokens`. Treat `max_tokens` as a backstop, never a tuning knob: a truncated `tool_use` can parse as a valid but partial input.
+- **Task budgets** (Messages API beta `task-budgets-2026-03-13`, `output_config.task_budget` with a `total` of at least 20,000 tokens): an **advisory** budget for the whole loop. The model sees a countdown and wraps up gracefully. It's not a hard cap, a too-tight budget makes the model scale the task down, and it suits unattended loops better than interactive sessions. The Agent SDK exposes it as the `task_budget` option.
+- **Agent SDK**: `max_turns` (count one extra turn for the final text-only answer, or the run ends with `error_max_turns` and no answer), and `max_budget_usd`, a client-side estimate that covers subagents too. The response that crosses the cap still completes, so leave headroom.
+- **Managed Agents**: a **session budget** priced at public list rates. Before each model request the platform checks the cap, and at the cap the session **pauses** (`stop_reason: budget_reached`) instead of terminating. History and sandbox are kept, and raising or removing the budget resumes it. Outcomes add `max_iterations` for the grade-and-revise loop.
+
+"Done" deserves the same rigor. `end_turn` means the model stopped talking, not that the task succeeded. Where completion is checkable (tests pass, the file exists and validates, the ticket has a CR number), verify it in code: a `Stop` hook in the Agent SDK, an outcome rubric in Managed Agents, or a post-loop check in your own code.
+
+<Deep title="Why turn caps alone are a weak control">
+A turn cap bounds the *number* of calls, not their cost. One turn that reads a 200-page PDF and thinks at `max` effort can cost more than thirty quick turns. A cap also can't distinguish a productive long task from a loop that retries the same failing call. Real harnesses therefore layer three things: a spend cap (dollars or tokens) as the hard ceiling, a turn cap set generously as a runaway backstop, and **loop detection** in a hook: if the same tool is called with the same arguments three times, or N consecutive tool results are errors, stop and escalate rather than burn the remaining budget. Managed Agents makes the dollar cap a platform guarantee. In the Agent SDK it's `max_budget_usd`. In your own loop, sum `usage` per step and compare against prices you maintain.
+</Deep>
+
+## Session state: resume, fork, persist
+
+A long agent run is a stateful process. It will be interrupted by deploys, crashes, rate limits and humans who want to change direction. Each harness answers "where does the state live?" differently.
+
+**Your own loop:** you persist the transcript (the `messages` list, append-only, exactly as returned) after every step, keyed by run ID. Resuming means reloading it and calling the model again. Don't hand-edit history on resume: on current models with preserved thinking, edited history invalidates thinking blocks and can be rejected.
+
+**Agent SDK:** sessions are written to disk automatically (`~/.claude/projects/<encoded-cwd>/<session-id>.jsonl`). Capture `session_id` from the `ResultMessage` and pass `resume=session_id` to continue with full context, or add `fork_session=True` to branch into a new session and leave the original untouched. `ClaudeSDKClient` keeps one session across several queries in one process. Two caveats matter in design reviews. Forking branches the **conversation, not the filesystem**: file edits made by a fork are real (file checkpointing exists for reverting them). And session files are **local to the machine**, so stateless or multi-host deployments need a session-store adapter that mirrors transcripts to your own backend, or should pass the needed results into a fresh session instead.
+
+**Managed Agents:** the session *is* the state. The event history, container and checkpoints persist server-side. An idle session accepts a new `user.message` minutes or days later, retryable errors put it into `rescheduling` rather than killing it, and a budget pause resumes when you raise the budget. Your application stores only IDs.
+
+## Observability, briefly
+
+Whatever the harness, record per run: the session or run ID, model and prompt version, turns, tokens (including cache reads), cost, tool calls with latency and errors, and how it stopped. The Agent SDK's `ResultMessage` carries cost, turns and per-model usage, and `PostToolUse` and `SubagentStop` hooks are natural places to emit trace spans. Managed Agents emits `span.model_request_end` events with token usage, exposes cumulative `usage` on the session, and offers the Console session viewer for transcripts, per-tool statistics and per-thread costs. Tracing standards and dashboards are covered in *Observability & monitoring at scale*.
+
+## Choosing a harness
+
+<Diagram
+  caption="A first-pass decision path. Constraints like 'Bedrock only' or 'must run in our VPC' override convenience."
+  chart={`
+flowchart TD
+  Q1{"Does the agent need files, a shell, or a sandbox?"}
+  Q1 -->|no| Q2{"Unusual transport or control flow?"}
+  Q2 -->|no| TR[Tool Runner]
+  Q2 -->|yes| ML[Manual loop]
+  Q1 -->|yes| Q3{"Who should operate the runtime?"}
+  Q3 -->|"we do, in our infra"| SDK[Claude Agent SDK]
+  Q3 -->|"Anthropic, hosted"| Q4{"Platform constraint excludes it?"}
+  Q4 -->|no| MA[Managed Agents]
+  Q4 -->|"yes, e.g. Bedrock only"| SDK
+`}
+/>
+
+Whatever you pick, the policy rules stay the same: least-privilege tool sets per agent, approvals on irreversible actions enforced by the harness, hard spend caps, verified completion, and transcripts you can replay.
+
+<KeyTakeaways>
+- An agent is a model plus a harness. The harness owns the loop, tool execution, context, permissions, hooks, stop conditions, state and observability.
+- Tool Runner: a loop around your own tools in your process, and the default for product agents over your APIs. It still supports approval gates and interception.
+- Claude Agent SDK: Claude Code's harness as a library, with built-in file, shell and web tools, permission modes, hooks, sessions, subagents and MCP. You host and sandbox it.
+- Managed Agents: Anthropic runs the loop and a container per session. Create a versioned agent once (ideally with `ant apply`), then a session per run; stream events, answer confirmations and custom tools, and break only on a non-`requires_action` idle.
+- In the Agent SDK, `allowed_tools` auto-approves but doesn't restrict. Use `disallowed_tools` to remove tools, `dontAsk` for headless lockdown, and `PreToolUse` hooks for checks that must see every call.
+- Hooks and permission policies are deterministic. Invariants go there, not in the prompt. Make security hooks fail closed.
+- Combine stops (turn caps, `max_tokens`, spend caps, timeouts) with signals (task budgets), and verify "done" in code.
+- State lives in your transcript store, the SDK's session files (local unless you add a session store), or Managed Agents' server-side sessions.
+</KeyTakeaways>
+
+<QuizSet>
+
+<Quiz
+  scenario="A bank wants an agent that reconciles nightly settlement files: it reads CSVs from an internal SFTP mount, runs Python scripts the team maintains, and writes a discrepancy report. Security requires that all processing and data stay inside the bank's own VPC, and the team already runs Kubernetes."
+  question="Which harness fits best?"
+  options={[
+    { text: "Managed Agents with a cloud environment, mounting the settlement CSVs as session files.", why: "A cloud environment runs tools on Anthropic's infrastructure, which violates the 'stays inside our VPC' requirement for the files and scripts." },
+    { text: "The Tool Runner with a single run_python tool that executes the team's existing scripts.", why: "Possible, but you'd be rebuilding file, shell and sandbox tooling the Agent SDK already provides, with your own permission system on top." },
+    { text: "The Agent SDK in a locked-down container in their cluster, with tools scoped to the workspace.", correct: true, why: "The agent needs files and a shell on the customer's own infrastructure. That's exactly what the Agent SDK provides, and the team can sandbox it with tools they already operate." },
+    { text: "A multi-agent system with one agent per CSV file, so the nightly run finishes sooner.", why: "Nothing in the scenario calls for parallel agents. It's a harness question, and fan-out would add cost and coordination for no stated benefit." },
+  ]}
+/>
+
+<Quiz
+  scenario="An Agent SDK service runs with allowed_tools=['Read', 'Grep'] and permission_mode='bypassPermissions' so it never blocks on prompts. A reviewer notices the agent edited a config file during a run."
+  question="What explains this, and what's the right fix?"
+  options={[
+    { text: "bypassPermissions approves unlisted tools too; drop it or disallow Write and Edit.", correct: true, why: "allowed_tools only auto-approves the listed tools; it doesn't constrain bypassPermissions. disallowed_tools removes tools, and dontAsk denies anything not pre-approved without prompting, which suits headless runs." },
+    { text: "The model ignored the allowed_tools instruction; add 'Only use Read and Grep' to the system prompt.", why: "allowed_tools isn't an instruction to the model; it's a permission rule. The behavior is the documented permission flow, and a prompt can't fix a permission configuration." },
+    { text: "A subagent inherited a broader tool set than the main agent; disable subagents for this service.", why: "Subagents may inherit bypassPermissions, but the root cause is the main session's configuration, which approves any tool." },
+    { text: "A hook approved the edit and overrode the allow list; remove all hooks from the service.", why: "Hooks can deny calls; removing them makes things less safe, and nothing suggests a hook approved the edit." },
+  ]}
+/>
+
+<Quiz
+  scenario="A Managed Agents client streams events and exits its loop on the first session.status_idle event. Users report that sessions sometimes stall forever when the agent needs to run a bash command, which is configured as always_ask."
+  question="What is the most likely cause?"
+  options={[
+    { text: "The session budget is too low, so the session pauses partway through longer bash tasks.", why: "A budget pause has stop_reason budget_reached and isn't specific to bash calls. The pattern points at confirmations." },
+    { text: "always_ask isn't supported for the bash tool, so the confirmation request is never emitted.", why: "It is. always_ask on bash is a common configuration that pauses the session for a user.tool_confirmation." },
+    { text: "The client exits on the requires_action idle, so no tool confirmation is ever sent.", correct: true, why: "The session goes idle with stop_reason requires_action while it waits for a user.tool_confirmation. The client must handle it and keep streaming, breaking only on other stop reasons or termination." },
+    { text: "The SSE stream replays old events after a reconnect, which confuses the client's loop.", why: "The stream has no replay at all. Dropped streams are a separate risk, handled by fetching history and deduplicating." },
+  ]}
+/>
+
+<Quiz
+  scenario="A procurement agent built on the Agent SDK can create purchase orders through an MCP tool. Policy: POs above $10,000 need a manager's approval. The current system prompt says 'Never create POs above $10,000 without approval', and an audit found two violations in a month."
+  question="What's the most appropriate change?"
+  options={[
+    { text: "Rewrite the rule in capitals and add few-shot examples of the agent asking for approval.", why: "This lowers the violation rate but can't guarantee it. Prompt-injected or confusing inputs can still lead to a violation." },
+    { text: "Add a fail-closed PreToolUse hook that asks or denies when a PO exceeds $10,000.", correct: true, why: "A deterministic gate on every call (returning 'ask', or 'deny' with a reason) enforces the invariant regardless of what the model decides, and on_failure='block' covers a crashing check." },
+    { text: "Add a second agent that reviews each night's POs and flags any violations to managers.", why: "Detection after the fact is useful as monitoring, but the PO already exists. The policy requires approval before creation." },
+    { text: "Switch to a more capable model that follows the approval instruction more reliably.", why: "A bigger model is still probabilistic. The problem is where the policy lives, not model capability." },
+  ]}
+/>
+
+<Quiz
+  question="Which statement about stop conditions is correct?"
+  options={[
+    { text: "A task budget is a hard cap: the API rejects further requests once the token total is reached.", why: "Task budgets are advisory. The model sees the countdown and paces itself; max_tokens and your own caps are the enforced stops." },
+    { text: "max_tokens is the right lever for making an agent's final answers shorter and tighter.", why: "max_tokens truncates; the model never sees it. Ask for the output shape you want and use effort for reasoning depth." },
+    { text: "A Managed Agents session that reaches its budget is terminated and its sandbox discarded.", why: "It pauses with stop_reason budget_reached. History and sandbox are kept, and raising or removing the budget resumes it." },
+    { text: "In the Agent SDK, max_turns must leave a turn for the final text-only answer.", correct: true, why: "Each tool-calling turn counts, plus one for the final response. Without that headroom the run ends with error_max_turns and no result." },
+  ]}
+/>
+
+</QuizSet>

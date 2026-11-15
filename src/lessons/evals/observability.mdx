@@ -1,0 +1,326 @@
+Traditional monitoring asks whether the service is up and fast. An LLM system can be up, fast, returning HTTP 200 on every request, and confidently wrong for a week: a re-index dropped half the policy documents, a prompt change made the assistant over-escalate, a tool started returning empty results. Nothing in the error rate moves. Meanwhile the bill can triple because a deploy put a timestamp in the cached prefix, and nobody notices until finance asks.
+
+Observability for LLM systems has to answer three questions at once, at production volume, without leaking the sensitive data that flows through every prompt: **what happened, what did it cost, and was it any good?**
+
+<Callout type="mental">
+Monitor three planes, tied together by traces:
+
+- **Operations**: is it up and fast? Latency percentiles, errors, rate limits, stop reasons.
+- **Economics**: what does it cost? Tokens by type, cache hit rate, cost per task, route and tenant.
+- **Quality**: is it any good? Online evals on sampled traffic, user feedback, drift.
+
+Every alert on any plane should lead, in one click, to traces you can read: the rendered context, the tool calls, the model's response. A metric without a path to a transcript tells you *that* something is wrong, never *why*.
+</Callout>
+
+## Why LLM systems are harder to observe
+
+| Challenge | Why it bites | Strategy |
+|---|---|---|
+| **Quality isn't in the status code** | A wrong answer is a 200 | Online evals and feedback signals as first-class metrics |
+| **Non-determinism** | The same input gives different outputs; one bad trace may be a rare sample | Rates over windows, not single events; replay to measure frequency |
+| **Long, branching traces** | A failure at step 7 of 12, inside a subagent, surfaces as a vague final answer | Distributed tracing with parent/child spans per model call and tool call |
+| **Cost is per request and variable** | A single runaway agent loop can cost more than a day of normal traffic | Cost per task, route and tenant as metrics, with budgets and alerts |
+| **Prompts contain sensitive data** | Logging full prompts copies PII, PHI and secrets into your log store | Metadata by default; redacted, sampled, access-controlled transcripts |
+| **Volume** | Full transcripts are large; storing all of them is expensive and risky | Sampling, with errors and anomalies always kept |
+| **Delayed or missing ground truth** | You rarely know the right answer for a production request | Reference-free rubrics, proxy signals, human review of samples |
+
+## What to log for every call
+
+The minimum record per model call, whatever your harness:
+
+| Field | Why |
+|---|---|
+| `request_id` | Correlate with Anthropic support and with API-side traces. In Python, `message._request_id` |
+| Task / conversation / trace ID | Roll calls up into tasks; link to the trace |
+| Route and **prompt version** | Attribute regressions to a deploy; compare versions |
+| **Model from the response** | What actually served the request, not what your config asked for |
+| `usage`: input, cache read, cache write, output | Cost and cache health; thinking is included in output |
+| Latency: TTFT, time to first visible output, total | TTFT from `message_start` when streaming; total per call and per task |
+| `stop_reason` (and `stop_details` on refusals) | Truncation, refusals and pauses are distinct outcomes |
+| Tool calls: name, duration, `is_error` | Tool failures and slow tools |
+| Attempts and retries | Retries inflate latency and cost invisibly |
+| Tenant / user, hashed | Per-tenant cost and quality without storing identities |
+| Effort, thinking setting, `speed` | Configuration drift explains cost and latency changes |
+
+Here's a thin wrapper that emits one structured event per call. It logs metadata only: no prompt or response text.
+
+```python title="llm_telemetry.py"
+import hmac, json, logging, os, time
+import anthropic
+
+log = logging.getLogger("llm")
+client = anthropic.Anthropic()
+HASH_KEY = os.environ["TELEMETRY_HASH_KEY"].encode()   # keyed hash: IDs can't be brute-forced back
+
+def pseudonym(value: str) -> str:
+    return hmac.new(HASH_KEY, value.encode(), "sha256").hexdigest()[:16]
+
+def tracked_create(*, route: str, prompt_version: str, task_id: str, tenant_id: str, **request):
+    start = time.monotonic()
+    base = {"route": route, "prompt_version": prompt_version, "task_id": task_id,
+            "tenant": pseudonym(tenant_id), "requested_model": request["model"]}
+    try:
+        msg = client.messages.create(**request)
+    except anthropic.APIStatusError as e:
+        log.error(json.dumps(base | {"event": "llm_error", "status": e.status_code,
+                                     "request_id": e.response.headers.get("request-id")}))
+        raise
+    u = msg.usage
+    log.info(json.dumps(base | {
+        "event": "llm_call",
+        "request_id": msg._request_id,
+        "model": msg.model,                               # what actually served it
+        "stop_reason": msg.stop_reason,
+        "latency_s": round(time.monotonic() - start, 3),
+        "input_tokens": u.input_tokens,                   # uncached remainder only
+        "cache_read_tokens": u.cache_read_input_tokens,
+        "cache_write_tokens": u.cache_creation_input_tokens,
+        "output_tokens": u.output_tokens,                 # includes thinking
+        "tool_calls": [b.name for b in msg.content if b.type == "tool_use"],
+    }))
+    return msg
+```
+
+From these events you can compute nearly every operational and economic metric: latency percentiles per route, cost per task (usage × price, as in *Cost & latency optimization*), cache hit rate (`cache_read / (input + cache_read + cache_write)`), refusal and truncation rates, and tool-call distributions. Never block a response on a log write; emit asynchronously.
+
+**Full transcripts are a separate, controlled stream.** You need them for debugging and for building evals from real traffic, but they carry everything the user typed and everything your tools returned. Store a sample, redact PII before it's written, restrict access to the people who debug, set a retention period, and make sure erasure requests reach this store too. Always keep the transcripts of errors, refusals, negative feedback and escalations: they're the ones you'll need.
+
+## Tracing agent runs
+
+A single user request to an agent can fan out into a dozen model calls, tool calls and subagent runs. Flat logs can't show you that step 7 called the wrong tool because step 3 retrieved the wrong account. **Distributed tracing** can: each unit of work is a span with a parent, so the whole run is a tree you can walk.
+
+### OpenTelemetry support on the Claude platform
+
+The Claude SDKs and the Claude API can emit **OpenTelemetry** spans following the **GenAI semantic conventions** (`gen_ai.*` attributes), so they land in whatever backend you already run: Datadog, Honeycomb, Grafana, Langfuse, LangSmith, Braintrust, Arize or any OTLP endpoint. OpenTelemetry export is **in beta**: span names and options can change, so pin your SDK version. There are two independent sources:
+
+| | SDK tracing | API tracing |
+|---|---|---|
+| Where spans come from | Your process, through your exporter | Anthropic's servers, delivered to an OTLP/HTTP destination |
+| Setup | Code: register a tracer provider | An org admin adds a destination in the Console or via the Admin API; no code |
+| Sees | Each request, client tools run by a tool runner, other SDK calls (files, batches) | Each model request inside an API request, server tools, MCP connector tools, compaction, Managed Agents turns |
+| Platforms | Every client, including Bedrock and Vertex | Claude API and Claude Platform on AWS |
+
+Use both when you can. With the W3C `traceparent` header (the SDK sends it from your active span), the API's spans nest under the SDK's span, which nests under yours, in one trace.
+
+```python title="tracing.py"
+import anthropic
+from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
+from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+
+provider = TracerProvider()
+provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))  # OTEL_EXPORTER_OTLP_ENDPOINT
+trace.set_tracer_provider(provider)       # register before the first Claude call
+
+client = anthropic.Anthropic()            # spans are metadata-only by default
+tracer = trace.get_tracer("support-agent")
+
+def answer_ticket(ticket_id: str, text: str):
+    with tracer.start_as_current_span("answer_ticket") as span:   # your root span
+        span.set_attribute("app.ticket_id", ticket_id)
+        span.set_attribute("app.prompt_version", PROMPT_VERSION)
+        runner = client.beta.messages.tool_runner(
+            model="claude-opus-5-5",
+            max_tokens=16000,
+            tools=[lookup_customer, get_orders],
+            messages=[{"role": "user", "content": text}],
+        )
+        return runner.until_done()
+```
+
+The resulting trace for a tool-using request looks like this (SDK spans are kind `CLIENT`, API spans `SERVER`; API spans carry `service.name` `claude-platform`):
+
+```text
+answer_ticket                              your span
+  anthropic.messages.tool_runner           SDK
+    anthropic.messages.create              SDK, CLIENT   (request 1)
+      anthropic.messages.create            API, SERVER
+        anthropic.model_request            API  -> asks for get_orders
+    anthropic.custom_tool_use get_orders   SDK  (the runner runs your tool)
+    anthropic.messages.create              SDK, CLIENT   (request 2, with the tool result)
+      anthropic.messages.create            API, SERVER
+        anthropic.model_request            API  -> final answer
+```
+
+Two settings deserve care:
+
+- **Content mode.** The default, `metadata_only`, exports identifiers, timing, status and token counts. `content` adds prompts and responses (`gen_ai.input.messages`, `gen_ai.output.messages`), which you need to read conversations in your backend, but the backend then stores that content under **its own** retention and access rules. For organizations with a HIPAA, FERPA or K-12 data-handling restriction, API destinations export metadata only regardless of the setting. The `conversation_id` option is exported in both modes, so never put personal data in it.
+- **Counting tokens from spans.** Usage attributes appear on several levels, and a request can have both an SDK span and an API span, so naive sums double count. Also note that `gen_ai.usage.input_tokens` **includes** cache reads and writes, unlike the Messages API's `usage.input_tokens`, which is the uncached remainder. Spans are delivered at least once and best effort, so they're not a billing record; use the usage reports for that.
+
+### Multi-agent and managed runs
+
+For a multi-agent system, propagate the trace context into every subagent call so each subagent's model and tool spans hang under the orchestrator's span. Then "the report is missing section 4" becomes a walk down the tree: which subagent was assigned section 4, what it searched, what it returned, and whether the orchestrator dropped it.
+
+For **Managed Agents**, API tracing emits an `anthropic.session.turn` span per agent turn, containing its model requests and tool spans. A session's spans can be spread over several traces, so group them by `anthropic.session.id` (whole session) or `gen_ai.conversation.id` (one thread). For no-setup debugging, the **Console session viewer** (Managed Agents → Sessions) shows each session's transcript grouped by model request, tool calls with inputs and results, per-tool call counts, failures and median durations, per-thread cost and context size, and a cumulative cost chart against the session budget.
+
+### Claude Code and the Agent SDK
+
+Claude Code exports its own OpenTelemetry metrics and events, separately from the API tracing above. It's off unless `CLAUDE_CODE_ENABLE_TELEMETRY=1` is set, with the standard `OTEL_METRICS_EXPORTER`, `OTEL_LOGS_EXPORTER` and `OTEL_EXPORTER_OTLP_ENDPOINT` variables choosing destinations. Metrics include session counts, token usage, cost and lines of code; events include API requests, errors, refusals and tool decisions. **User prompts are redacted by default**; logging them requires `OTEL_LOG_USER_PROMPTS=1`. For teams, these settings belong in managed settings, so every developer's telemetry flows to the same place. Agent SDK applications get per-run cost and usage from the result message and can emit their own spans from hooks; *Agent harnesses: loop to managed* covers those.
+
+<ExamTip>
+"A 12-step multi-agent research run sometimes produces a report with a wrong figure. Logs show each model call, but nobody can tell which step introduced the error." The answer is **distributed tracing**: spans per model call and tool call, parent/child links across subagents, and trace context propagated, so you can walk from the wrong figure back to the step that produced it. Distractors: log more verbosely in each service (still no causal chain), ask the orchestrator to self-report its reasoning, or add a verification agent (catches the symptom, doesn't locate the cause).
+</ExamTip>
+
+## Metrics and dashboards
+
+| Metric | Plane | Why it matters | Example alert |
+|---|---|---|---|
+| p50 / p95 / p99 latency per route (task-level for agents) | Ops | The SLO users feel | p95 above SLO for 15 minutes |
+| Error rate by type (429, 529, 5xx, timeouts) | Ops | Capacity and dependency health | 429 rate above 1% |
+| `stop_reason` mix: `max_tokens`, `refusal` | Ops / quality | Truncation and refusals are silent quality failures | Refusal rate doubles week over week |
+| Tool error rate and duration, per tool | Ops | Slow or failing dependencies | A tool's error rate above 5% |
+| Turns per task, tokens per task | Ops / econ | Runaway loops, context bloat | p99 turns above the iteration cap's 80% |
+| Cost per task, per route, per tenant | Econ | Unit economics, abusive tenants | Cost per task up 30% day over day |
+| **Cache hit rate** | Econ | The most common silent cost regression | Hit rate drops after a deploy |
+| Online eval score (sampled judge) | Quality | Quality without waiting for complaints | 7-day score below the quality floor |
+| Escalation rate, re-ask rate, thumbs-down rate | Quality | User-side quality signals | Escalations up 3 points |
+| Input mix: topic, language, length distribution | Quality | Drift that your eval set doesn't cover | New topic cluster above 5% of traffic |
+
+Break every metric down by **prompt version and model**. When something moves, the first question is always "what changed?", and the dashboard should answer it.
+
+## Monitoring quality at scale
+
+### Sampling
+
+You can't store and review everything, and you shouldn't. A sampling policy that works:
+
+- **Keep all anomalies**: errors, refusals, truncations, timeouts, tasks above a cost or latency threshold, negative feedback, escalations.
+- **Keep a random sample** of normal traffic (1–5% is typical) as the unbiased baseline for online evals and drift.
+- **Keep everything for new versions** for the first hours or days of a rollout, when the risk is highest.
+
+Head-based sampling (decide at the start) is simple but discards the anomalies you discover later. Tail-based sampling (decide after the trace completes) keeps the interesting traces, at the cost of buffering.
+
+### Online evals
+
+The same graders you use offline can run on sampled production traffic. Code checks (schema validity, citation resolution, forbidden content) can run on everything. **A sampled LLM judge** scores a few hundred conversations a day against a rubric, which is how you catch quality degradation that users don't report. Production has no reference answers, so online rubrics are **reference-free**: groundedness against the retrieved sources, whether the answer addressed the question, policy compliance, tone. Run them off the request path (asynchronously, or through the Batches API at half price, since nobody is waiting), calibrate them against human review as you would offline, and track the score as a time series per route and prompt version.
+
+### User feedback signals
+
+Explicit feedback (thumbs, ratings) is sparse and skews toward strong reactions. Implicit signals are richer: the user rephrases the same question, escalates to a human, abandons the session, copies the answer, or heavily edits a drafted reply before sending (edit distance is an excellent quality signal for drafting tools). Combine them with online eval scores; neither alone is reliable.
+
+### Drift detection
+
+Two kinds of drift degrade a system that hasn't changed:
+
+- **Input drift**: users start asking about a new product, a new language appears, inputs get longer, a new integration sends a different document format. Track the distribution of topics (a cheap classifier), languages, lengths and the rate of unknown entities. When the mix moves outside what your eval set covers, the eval no longer represents production: add cases.
+- **Quality drift after changes elsewhere**: a model version change, a document refresh, an embedding model upgrade, a tool API change. Mark these events on every dashboard; most quality drops start at one.
+
+### SLOs and alerting
+
+Define service-level objectives on all three planes: availability and p95 latency (operations), cost per task within budget (economics), and a quality floor measured by the online eval over a window (quality). Alert on sustained breaches and on sharp changes, not single events: one bad answer is a sample, a 2-point drop in the 7-day judge score is a signal.
+
+<ExamTip>
+"Users say the assistant 'got worse' over the last month, but error rates and latency are flat and there were no deploys." The best answer adds **quality monitoring**: online evals on sampled traffic and drift tracking on the input mix, plus a check of what changed upstream (documents, index, tools). Operations metrics can't see quality. Distractors: add more infrastructure alerts, switch models, or rely on thumbs-down rates alone (too sparse and biased).
+</ExamTip>
+
+## Watching spend
+
+Your own logs give cost per task, route and tenant. The organization-level view comes from the **Usage and Cost Analytics API** (beta), via the Admin API:
+
+- `GET /v1/organizations/analytics/usage` returns token and request counts, groupable by model, workspace, API key, service tier and more, with the cache split (uncached input, cache reads, cache writes by TTL, output).
+- `GET /v1/organizations/analytics/cost` returns spend in cents, groupable the same way and splittable by token type.
+- Data typically lands within 4 hours and can take up to 24, so it's for daily and weekly views, not real-time alerting. Each response's `data_refreshed_at` marks where complete data ends.
+
+These reports also count requests that never produced spans, so they're the source of truth for billing questions such as spotting a leaked API key. For attribution, give each project or environment its own **workspace** or API key, and set **workspace spend limits** as the final backstop against runaway costs.
+
+## Privacy: logging without leaking
+
+The exam frames this as a constraint: "compliance forbids logging full prompts, but the team needs to debug." The answer is layered, not binary:
+
+1. **Metadata everywhere.** IDs, timing, token counts, model, prompt version, stop reasons, tool names and error codes carry no user content and answer most operational questions. This is also the default content mode for Claude tracing.
+2. **Pseudonymize identities.** A keyed hash of the user or tenant ID lets you aggregate per user without storing who they are. On API requests, `metadata.user_id` takes an opaque ID, never an email.
+3. **Redact before storing content.** Run PII detection and redaction on transcripts before they reach the log store, not after.
+4. **Sample.** Keep a small fraction of redacted transcripts plus the anomalies, not everything.
+5. **Control access and retention.** Content logs live in a restricted store with audit logging, a retention limit and a path for erasure requests (logs, traces and any eval sets built from them).
+6. **Check where content goes.** If spans carry content to a third-party backend, that backend's retention and access controls now apply to your users' data. Treat it as a data processor in your compliance review.
+
+<ExamTip>
+"Can't log full prompts because they contain PHI; still need to debug failures." Look for the combination: **metadata logging plus redacted, sampled transcripts in an access-controlled store with retention limits**, and the observability backend covered by the same compliance controls. Wrong answers are the extremes: log everything to the standard log pipeline, or log nothing and debug blind.
+</ExamTip>
+
+## Closing the loop
+
+Observability earns its cost when it feeds improvement. Production failures, flagged by monitors, users or online evals, become eval cases. Drift in the input mix becomes new coverage in the eval set. Cost anomalies become optimization work. Each incident's root-cause tag (retrieval, tool, prompt, model, orchestration) tells you where to invest.
+
+<Diagram
+  caption="Production signals feed the eval suite, and the eval suite gates what reaches production."
+  chart={`
+flowchart TD
+  A[Production traffic] --> B[Telemetry, traces and sampled transcripts]
+  B --> C[Online evals, feedback and drift monitors]
+  C --> D[Flagged failures and new input patterns]
+  D --> E[New eval cases with labels]
+  E --> F[Offline eval gate]
+  F --> G[Next release]
+  G --> A
+`}
+/>
+
+<KeyTakeaways>
+- Monitor three planes (operations, economics, quality), all linked to readable traces. HTTP 200 says nothing about quality.
+- Log per call: request ID, task ID, route, prompt version, served model, all four `usage` meters, latency points, `stop_reason`, tool calls, retries, hashed tenant. Keep full transcripts as a separate, sampled, redacted, access-controlled stream.
+- Trace agent runs with spans per model and tool call and parent/child links across subagents. The Claude SDKs and API emit OpenTelemetry spans (beta) with GenAI conventions; content export is opt-in.
+- `gen_ai.usage.input_tokens` on spans includes cache tokens; the API's `usage.input_tokens` doesn't. Spans aren't a billing record; the Usage and Cost API is.
+- Monitor quality with sampled online evals (reference-free rubrics, calibrated), implicit and explicit feedback, and drift on the input mix.
+- Keep all anomalies and a random baseline sample; alert on sustained changes; mark model, data and prompt changes on every dashboard.
+- Feed production failures back into the eval suite.
+</KeyTakeaways>
+
+<QuizSet>
+
+<Quiz
+  scenario="A hospital's patient-messaging assistant must be debuggable, but compliance prohibits PHI in the general logging platform. Engineers currently can't investigate wrong answers at all."
+  question="What's the most appropriate observability design?"
+  options={[
+    { text: "Log full prompts and responses to the existing platform, with a strict 7-day retention limit.", why: "Short retention doesn't make PHI in an unapproved store compliant." },
+    { text: "Log nothing about requests, and debug from user complaints and clinician reports.", why: "This makes debugging impossible and gives no early warning of failures." },
+    { text: "Metadata-only logs, plus sampled PHI-redacted transcripts in a restricted, audited store.", correct: true, why: "Layered controls: metadata answers most questions, and redacted, sampled (plus all anomalies), access-controlled transcripts with retention limits make debugging possible within compliance boundaries." },
+    { text: "Instruct the model to omit PHI from its responses, so that responses can be logged safely.", why: "PHI is in the prompts and tool results too, and a prompt instruction isn't a reliable control for a compliance requirement." },
+  ]}
+/>
+
+<Quiz
+  scenario="An orchestrator agent delegates to four research subagents and a writer. Some final reports contain a wrong statistic. Each service writes its own logs, and engineers spend hours matching timestamps across them."
+  question="Which change most directly helps locate where the error is introduced?"
+  options={[
+    { text: "Distributed tracing, with context propagated to every subagent so all calls form one span tree.", correct: true, why: "Parent/child spans let you walk from the final report back to the subagent call and tool result that produced the wrong figure." },
+    { text: "Higher log verbosity in every service, so each step's inputs and outputs are recorded.", why: "More lines don't create causal links between them; the matching problem gets worse." },
+    { text: "A fact-checking agent before the writer that verifies every statistic against its sources.", why: "It may catch some errors, but it doesn't tell you where they come from." },
+    { text: "Having each subagent include its full reasoning, so every input to the writer is auditable.", why: "That bloats context, can be refused on current models, and still doesn't link steps causally across services." },
+  ]}
+/>
+
+<Quiz
+  scenario="Error rates, latency and costs for a contract-review assistant are all stable. Over six weeks, the share of reviews that lawyers send back for rework has crept from 8% to 15%. There have been no deploys."
+  question="What should the team add first?"
+  options={[
+    { text: "An alert on HTTP 5xx rates and timeouts, where silent upstream failures often surface first.", why: "Errors are stable; the degradation is in quality, which operations metrics can't see." },
+    { text: "Sampled online evals with a calibrated judge, plus drift tracking on the input mix.", correct: true, why: "Silent quality drift needs a quality signal. Drift tracking and a check of upstream changes (documents, index, tools) point at causes, such as new contract types the eval set doesn't cover." },
+    { text: "An upgrade to a more capable model, which should absorb whatever made reviews harder.", why: "Without knowing what changed, this is a guess, and it skips the eval gate." },
+    { text: "A thumbs-down button for lawyers, giving explicit per-review quality feedback.", why: "Explicit feedback is sparse and biased; the rework rate is already a better signal, and it doesn't explain the cause." },
+  ]}
+/>
+
+<Quiz
+  question="A team sums gen_ai.usage.input_tokens and the cache read and cache write attributes across their API spans to estimate input volume. Their estimate is far higher than the Usage and Cost API reports. What's the most likely mistake?"
+  options={[
+    { text: "The Usage and Cost API leaves out cached tokens, so its input totals are naturally lower.", why: "It reports cache reads and writes separately, as part of the profile." },
+    { text: "Span token counts are estimated before the call, so they overshoot the billed totals.", why: "Span usage attributes are recorded from the response's actual usage, not a pre-call estimate." },
+    { text: "The OTLP exporter rounds token counts up to histogram bucket boundaries on export.", why: "Exporters don't alter attribute values; compression and batching affect transport only." },
+    { text: "Span input_tokens already includes cache reads and writes, so adding them double counts.", correct: true, why: "Unlike the Messages API's usage.input_tokens, the span attribute includes cache tokens. Summing both SDK and API spans for one request double counts again. Sum one source per request, and use the usage reports for billing." },
+  ]}
+/>
+
+<Quiz
+  scenario="After a Friday deploy that added a 'last updated' timestamp to the system prompt, latency and error dashboards look normal. On Monday, finance flags that the weekend's API spend was 3× the usual."
+  question="Which metric would have caught this within an hour?"
+  options={[
+    { text: "p95 latency per route, since cache misses lengthen time to first token.", why: "Cache misses raise TTFT somewhat, but the change can be subtle in percentiles. Cost and cache metrics are the direct signals." },
+    { text: "Cache hit rate (reads as a share of input), alerting on sharp drops after deploys.", correct: true, why: "A changing timestamp in the prefix invalidates the cache on every request. The cache hit rate collapses immediately, long before a bill or usage report arrives." },
+    { text: "Daily totals from the Usage and Cost API, broken down by model and workspace.", why: "Useful, but data can take hours to a day to land: too slow for an hour-scale alert." },
+    { text: "Refusal rate, since a prompt change can make the model second-guess its instructions.", why: "A cache regression doesn't change refusals, and nothing here points to refusals." },
+  ]}
+/>
+
+</QuizSet>

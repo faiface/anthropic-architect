@@ -1,0 +1,579 @@
+Claude knows what was in its training data and what is in the context window, nothing else. Your company's policies, last week's release notes, a customer's contract and the internal wiki are in neither. Retrieval-augmented generation (RAG) fixes that by finding the few passages that matter for a question and putting them into the prompt, so the answer rests on your sources instead of the model's memory.
+
+A RAG demo takes an afternoon. A RAG system that answers correctly on a messy corpus of 40,000 documents, respects permissions, survives a re-index and cites its sources is an engineering project, and most of its problems live **before** the model is called. This lesson walks the whole pipeline with real code, concentrating on the choices that decide quality: how you parse and chunk, how you make chunks findable, how you combine search methods, and how you hand results to Claude.
+
+<Callout type="mental">
+**RAG is a search engine whose user is a language model.** Answer quality is capped by retrieval quality: if the right passage isn't among the chunks you pass in, no prompt and no model upgrade can produce a grounded answer. So treat it as two systems joined by a contract. The **offline indexing pipeline** turns documents into searchable chunks. The **online query pipeline** finds, ranks and presents them. The contract between them (same chunking, same embedding model, same metadata) is where many production bugs hide.
+</Callout>
+
+## Why RAG, and when not to
+
+RAG earns its complexity for four reasons:
+
+- **Grounding.** The model answers from text you supplied, and can cite it. This is the main defense against fluent but ungrounded answers (see *How Claude sees the world*).
+- **Freshness.** Update the index and the next answer reflects it. No retraining, no prompt redeploy.
+- **Access control.** You decide, per user and per query, which passages enter the context. A model can't leak a document it never saw.
+- **Cost and focus.** Twenty relevant chunks cost a few thousand tokens. A whole corpus costs far more per query and dilutes attention (context rot, from *Context engineering*).
+
+But current models have 1M-token windows, and prompt caching makes a stable prefix cheap to resend. For a **small, stable corpus**, putting the whole thing in the prompt is often simpler and better. Anthropic's Contextual Retrieval post makes the point directly: if your knowledge base is under about 200,000 tokens (roughly 500 pages), consider including all of it and using prompt caching instead of building retrieval. That guidance predates 1M windows, but the reasoning still holds. The deciding factors are size, how often the content changes, whether different users may see different subsets, and cost per query.
+
+<Compare>
+  <Option title="Stuff the corpus (long context + caching)" verdict="neutral">
+    No index, no chunking errors, and the model can reason across the whole corpus at once. With the corpus as a cached prefix, repeated queries pay the cache-read rate. Works for **small, stable, single-audience** knowledge: a product manual, a policy handbook, a contract under review. It breaks down when the corpus outgrows the window, changes hourly (every change rewrites the cache), or needs per-user filtering (one prefix per permission set kills cache sharing).
+  </Option>
+  <Option title="RAG" verdict="neutral">
+    Scales to millions of documents, updates incrementally, filters per user, and sends only what matters. In exchange you own an indexing pipeline and a new failure mode: **the right passage wasn't retrieved.** Required for large, changing or permissioned corpora.
+  </Option>
+</Compare>
+
+A rough comparison makes the trade-off concrete. Take a 150K-token handbook and Claude Opus 5.5 at illustrative list prices ($4 per million input tokens, cache reads at 0.05x on this model; check current pricing):
+
+| Approach | Input tokens per query | Approx. input cost per query |
+|---|---|---|
+| Stuff, cache miss | 150K at full price | ≈ $0.60 |
+| Stuff, cache hit | 150K at cache-read price | ≈ $0.03 |
+| RAG, 20 chunks of ≈400 tokens | ≈ 10K at full price | ≈ $0.04 |
+
+With good cache hit rates, stuffing a small static corpus costs about the same as RAG and removes a whole class of retrieval failures. With a 5M-token corpus, the question answers itself.
+
+## The pipeline at a glance
+
+<Diagram
+  caption="Offline indexing (left) and online querying (right). Both sides must agree on chunking, embedding model and metadata."
+  chart={`
+flowchart TD
+  subgraph Offline["Offline: indexing"]
+    S[Sources] --> P["Parse and clean"]
+    P --> C["Chunk + metadata"]
+    C --> X["Contextualize (Haiku)"]
+    X --> E["Embed (vectors)"]
+    X --> B["BM25 index"]
+  end
+  subgraph Online["Online: query"]
+    Q[User query] --> R["Hybrid search with ACL filter"]
+    R --> F["Fuse rankings (RRF)"]
+    F --> RR["Rerank top 150 to top 20"]
+    RR --> A["Assemble prompt"]
+    A --> G["Claude answers with citations"]
+  end
+  E --> R
+  B --> R
+`}
+/>
+
+<Steps>
+  <Step title="Ingest">Pull documents from their systems of record, parse them into clean text with structure (headings, tables, lists), and attach metadata: IDs, titles, versions, permissions.</Step>
+  <Step title="Chunk">Split documents into passages small enough to embed precisely and large enough to make sense alone.</Step>
+  <Step title="Contextualize">Prepend a short, model-written description that situates each chunk in its document, so it can be found by queries that use the document's vocabulary rather than the chunk's.</Step>
+  <Step title="Index">Embed each chunk into a vector index and add it to a lexical (BM25) index, with metadata for filtering.</Step>
+  <Step title="Retrieve">Search both indexes with the user's query, filtered to what the user may see, and fuse the rankings.</Step>
+  <Step title="Rerank">Rescore the top candidates with a cross-encoder and keep the best few.</Step>
+  <Step title="Assemble and generate">Present the chunks to Claude in a structure it can cite, with instructions to answer only from them.</Step>
+</Steps>
+
+## Ingestion: where quality is lost first
+
+Most RAG quality problems that look like model failures started in the parser. A PDF extractor that reads a two-column page straight across interleaves unrelated sentences. Running headers and footers ("Confidential – Page 14 of 212") get embedded into every chunk. A table becomes a soup of numbers with no column names. Scanned pages come out empty without OCR. **Look at the parsed text** of a sample of documents before you tune anything downstream.
+
+Practical rules:
+
+- **Keep structure.** Convert to a structured intermediate form (Markdown is a good choice) that preserves headings, lists, tables and code blocks. The chunker needs those boundaries.
+- **Render tables as tables**, with the header row intact, or as one row per line with column names repeated ("Plan: Gold; Deductible: $500; Copay: $20"). Both survive chunking far better than raw cell text.
+- **Strip boilerplate** (navigation, cookie banners, repeated headers and footers) before chunking, not after.
+- **For hard documents, consider Claude itself as the parser.** Claude reads PDFs natively (document blocks) and handles charts, scanned forms and complex tables well. It costs more per page than a library parser, so use it where library extraction measurably fails.
+
+**Metadata is half the value of ingestion.** Each chunk should carry everything you'll need to filter, cite, update or delete it:
+
+```python title="chunk.py"
+from dataclasses import dataclass
+
+@dataclass
+class Chunk:
+    doc_id: str                 # stable ID from the source system, not a file path
+    chunk_id: str               # f"{doc_id}:{position}"; deterministic, so re-indexing is idempotent
+    doc_title: str
+    section_path: list[str]     # ["Claims handling", "Water damage", "Exclusions"]
+    text: str                   # the original passage: what Claude reads and cites
+    source_url: str             # where a human can verify it
+    version: str                # revision or effective date; lets you replace and filter by validity
+    acl_groups: frozenset[str]  # who may see it; filtered at query time
+    content_hash: str           # detects changed documents on re-ingest
+    context: str = ""           # filled by contextual retrieval (below)
+
+    @property
+    def index_text(self) -> str:
+        """What gets embedded and BM25-indexed: generated context plus original text."""
+        return f"{self.context}\n\n{self.text}" if self.context else self.text
+```
+
+Note the split between `text` and `index_text`. The generated context helps **find** the chunk. The original text is what Claude should **read and cite**. Keep them apart.
+
+## Chunking
+
+Why chunk at all? An embedding compresses a span of text into one vector. Embed a whole 30-page document and the vector averages over dozens of topics, so it matches none of them sharply. Embed a single sentence and it matches precisely but arrives without the surrounding facts needed to answer. **Chunk size trades precision against self-sufficiency.**
+
+| Strategy | How it works | Strengths | Weaknesses |
+|---|---|---|---|
+| **Fixed-size with overlap** | Every N tokens, with M tokens shared between neighbors | Trivial, predictable | Cuts sentences, tables and arguments in half; overlap only partly compensates |
+| **Recursive / structural** | Split on headings, then paragraphs, then sentences, packing up to a size budget | Chunks follow the author's own units of meaning | Needs parsed structure; sections vary wildly in size |
+| **Semantic** | Embed sentences and cut where similarity between neighbors drops | Finds topic shifts in unstructured prose (transcripts) | More compute; boundaries can be noisy; harder to debug |
+| **Document-aware** | Special rules per content type: tables kept whole (header repeated if split), code split by function or class, Q&A pairs kept together | Preserves units that are useless when cut | Rules per format to maintain |
+| **Parent-child (small-to-big)** | Index small chunks for precise matching; when one hits, return its parent section to the model | Precise retrieval *and* enough context to answer | Bigger prompts; two levels to keep in sync |
+| **Late chunking / contextualized embeddings** | Encode the whole document with a long-context embedding model, then derive per-chunk vectors that carry document context | Chunk vectors "know" their document without extra LLM calls | Requires a model built for it; doesn't help the lexical index |
+
+There's no universal best size. The Contextual Retrieval post describes chunks as typically no more than a few hundred tokens, and its cost example assumes 800-token chunks. Start with **structural chunks of a few hundred tokens**, then tune with retrieval evals on your own queries. Measure, don't guess.
+
+A structure-aware chunker for Markdown that never splits tables or code blocks, carries the heading path, and overlaps by one block:
+
+```python title="chunker.py"
+import hashlib
+import re
+
+HEADING = re.compile(r"^(#{1,6})\s+(.+)$")
+
+def approx_tokens(text: str) -> int:
+    return len(text) // 4          # good enough for budgeting; use the embedding model's tokenizer if you need precision
+
+def split_blocks(markdown: str) -> list[str]:
+    """Split into paragraphs, but keep fenced code and tables as single atomic blocks."""
+    blocks, current, in_fence = [], [], False
+    for line in markdown.splitlines():
+        if line.startswith("```"):
+            in_fence = not in_fence
+        if not line.strip() and not in_fence:
+            if current:
+                blocks.append("\n".join(current)); current = []
+        else:
+            current.append(line)
+    if current:
+        blocks.append("\n".join(current))
+    return blocks                  # a table has no blank lines inside it, so it stays one block
+
+def chunk_markdown(doc, max_tokens: int = 500, overlap_blocks: int = 1) -> list[Chunk]:
+    chunks, path, buf = [], [], []
+
+    def flush():
+        if buf:
+            text = "\n\n".join(buf)
+            chunks.append(Chunk(
+                doc_id=doc.id, chunk_id=f"{doc.id}:{len(chunks)}", doc_title=doc.title,
+                section_path=list(path), text=text, source_url=doc.url, version=doc.version,
+                acl_groups=doc.acl_groups,
+                content_hash=hashlib.sha256(text.encode()).hexdigest(),
+            ))
+
+    for block in split_blocks(doc.markdown):
+        if m := HEADING.match(block):
+            flush(); buf.clear()                        # never let a chunk span two sections
+            level = len(m.group(1))
+            path[:] = path[: level - 1] + [m.group(2).strip()]
+            continue
+        if buf and approx_tokens("\n\n".join(buf + [block])) > max_tokens:
+            flush()
+            buf[:] = buf[-overlap_blocks:] if overlap_blocks else []
+        buf.append(block)                               # an oversized table stays whole rather than being cut
+    flush()
+    return chunks
+```
+
+Three decisions in that code matter more than the size parameter. Chunks never cross a heading, so a chunk is about one thing. Atomic blocks are never cut, so a table's numbers stay attached to its column names. Every chunk carries its `section_path`, which becomes part of the citation title and gives the contextualizer something to work with.
+
+## Contextual Retrieval
+
+Even a well-cut chunk often doesn't make sense alone. Anthropic's example is a chunk from a company filing that says revenue grew 3% over the previous quarter, without naming the company or the quarter. Ask "What was ACME's revenue growth in Q2 2023?" and neither the embedding nor a keyword search has much to match: the chunk never says "ACME" or "Q2 2023". The information is in the document, just not in the chunk.
+
+**Contextual Retrieval** fixes this at indexing time. For each chunk, Claude reads the whole document plus the chunk and writes a short context (the post reports usually 50 to 100 tokens) that situates the chunk: which document, which entity, which section, which period. That context is prepended to the chunk **before embedding and before BM25 indexing** (contextual embeddings plus contextual BM25).
+
+This is a good job for **Claude Haiku 5.5** (`claude-haiku-5-5`): the task is short, well specified and runs once per chunk across the whole corpus, so cost and throughput matter far more than deep reasoning. And **prompt caching** makes it cheap. The document goes first with a cache breakpoint, the chunk goes after it, so every chunk of a document after the first reads the document from cache.
+
+```python title="contextualize.py"
+import anthropic
+
+client = anthropic.Anthropic()
+
+SITUATE = """Here is a chunk from the document above:
+<chunk>
+{chunk}
+</chunk>
+Write one or two sentences that situate this chunk within the document, to help a search
+engine match it to questions about it. Mention the document, the entity, section and time
+period the chunk applies to when the document states them. Reply with the context only."""
+
+def contextualize(doc, chunks: list[Chunk]) -> None:
+    doc_block = {
+        "type": "text",
+        "text": f"<document title=\"{doc.title}\">\n{doc.markdown}\n</document>",
+        "cache_control": {"type": "ephemeral"},   # write once, read for every later chunk of this doc
+    }
+    for chunk in chunks:                          # sequential: the first call creates the cache entry
+        response = client.messages.create(
+            model="claude-haiku-5-5",             # cheap, fast, plenty for a 1-2 sentence summary
+            max_tokens=300,
+            thinking={"type": "disabled"},        # Haiku 5.5 accepts this at effort high or below
+            output_config={"effort": "low"},
+            messages=[{"role": "user", "content": [
+                doc_block,
+                {"type": "text", "text": SITUATE.format(chunk=chunk.text)},
+            ]}],
+        )
+        if response.stop_reason != "end_turn":    # refusal or truncation: index the chunk without context
+            log_skip(chunk, response.stop_reason)
+            continue
+        chunk.context = "".join(b.text for b in response.content if b.type == "text").strip()
+        log_cache(response.usage)                 # expect cache_read_input_tokens > 0 after the first chunk
+```
+
+Details that matter in production:
+
+- **Order the calls so the cache exists before the reads.** If you fire all chunks of a document in parallel, they all miss and each pays a cache write. Run the first chunk, then the rest (in parallel if you like). Parallelize *across* documents.
+- **Very long documents.** Haiku 5.5 has a 1M window, but prompts over 100K tokens are billed at a higher rate on that model. For a 900-page manual, pass the chapter rather than the whole book.
+- **Backfills.** Re-contextualizing a whole corpus is latency-tolerant. The Message Batches API (50% off, results within 24 hours) suits it.
+- **Domain prompts.** The post notes that tailoring the prompt to the domain (for example, including a glossary of internal terms) can help further.
+
+### What it buys you
+
+Anthropic measured retrieval failure as 1 minus recall@20 (the share of queries where a relevant chunk was not in the top 20), across codebases, fiction, ArXiv papers and science papers. The reported results:
+
+| Configuration | Top-20 retrieval failure rate | Reduction |
+|---|---|---|
+| Baseline (embeddings only) | 5.7% | — |
+| Contextual embeddings | 3.7% | **35%** |
+| Contextual embeddings + contextual BM25 | 2.9% | **49%** |
+| Contextual embeddings + contextual BM25 + reranking | 1.9% | **67%** |
+
+The post reported a one-time cost of about **$1.02 per million document tokens** for generating contexts with prompt caching, using Claude 3 Haiku and assuming 8K-token documents, 800-token chunks, 50 tokens of instructions and 100 tokens of context per chunk. Prices and models have changed since, so recompute for your corpus, but the order of magnitude, about a dollar per million tokens of documents, is why this technique is so often worth it. Other findings worth remembering: passing 20 chunks beat 5 or 10 in their tests, Voyage and Gemini embeddings performed best among those tested, and the reranker they used was Cohere's.
+
+<ExamTip>
+Know the shape of the numbers: contextual embeddings alone cut top-20 failures by about a third (35%), adding contextual BM25 about half (49%), adding reranking about two thirds (67%). The exam is more likely to test the *mechanism* than the digits: the context is generated **per chunk** by a model that sees the **whole document**, it is prepended **before both** embedding and BM25 indexing, and **prompt caching** of the document is what makes it affordable. A distractor might say the context is added at query time, or only to the embeddings.
+</ExamTip>
+
+<Deep title="Contextualized embeddings: the embedding-model version of the same idea">
+Some embedding models now do a version of this without an LLM call. Voyage AI's `voyage-context-4` (called through `contextualized_embed()` rather than `embed()`) takes all of a document's chunks together and returns per-chunk vectors that encode document-level context. The same family of ideas appears as "late chunking": run a long-context encoder over the whole document, then pool token embeddings per chunk.
+
+Compared with LLM-written contexts, this is cheaper and simpler at indexing time, but it only improves the **vector** side. Your BM25 index still sees bare chunk text, so the "ACME" chunk still has no "ACME" in it for keyword search. The context is also invisible, so you can't read it while debugging. Some teams combine them. Which wins on your data is an eval question.
+</Deep>
+
+## Embeddings and vector indexes
+
+**Anthropic does not offer its own embedding model.** Its docs point to **Voyage AI** (now part of MongoDB) as one provider with a wide range of models, while recommending that you assess several vendors for your use case. The current Voyage lineup includes `voyage-4-large` (best quality), `voyage-4` (balanced), `voyage-4-lite` (lowest latency and cost), domain models such as `voyage-code-4`, `voyage-law-2` and `voyage-finance-2`, `voyage-multimodal-3.5` for text, images and video, and `voyage-context-4` for contextualized chunks. Rerankers are `rerank-3` and `rerank-3-lite`.
+
+```python title="embed.py"
+import voyageai
+
+vo = voyageai.Client()                     # reads VOYAGE_API_KEY
+EMBED_MODEL = "voyage-4"                   # recorded with the index: queries MUST use the same model
+
+def embed_chunks(chunks: list[Chunk], batch: int = 128) -> list[list[float]]:
+    vectors = []
+    for i in range(0, len(chunks), batch):
+        texts = [c.index_text for c in chunks[i : i + batch]]
+        vectors += vo.embed(texts, model=EMBED_MODEL, input_type="document").embeddings
+    return vectors
+
+def embed_query(query: str) -> list[float]:
+    return vo.embed([query], model=EMBED_MODEL, input_type="query").embeddings[0]
+```
+
+Two details from Voyage's docs are easy to miss. First, **set `input_type`** to `"document"` when indexing and `"query"` when searching. The model prepends a different instruction for each, and omitting it measurably hurts retrieval. Second, Voyage embeddings are normalized to length 1, so dot product and cosine similarity give the same ranking (dot product is cheaper). Many Voyage models also support shorter output dimensions (256 to 2048) and quantized output types (`int8`, `binary`), which cut storage and memory at some cost in accuracy.
+
+### Vector indexes
+
+Exact nearest-neighbor search compares the query with every vector. That's fine for tens of thousands of chunks and too slow for tens of millions. Production stores use **approximate nearest neighbor (ANN)** indexes:
+
+| Index | Idea | Trade-offs |
+|---|---|---|
+| **Flat (exact)** | Brute-force comparison | Perfect recall; linear cost. Fine up to roughly 10⁵ vectors, and the right baseline for evals. |
+| **HNSW** | A layered proximity graph; search greedily walks from coarse to fine layers | High recall at low latency, handles inserts well; memory-hungry. Tuned with graph degree and search breadth (`ef`). The common default in vector databases. |
+| **IVF** (often with product quantization) | Cluster vectors; search only the few clusters nearest the query | Smaller memory footprint, good at very large scale; needs training on the data, and recall depends on how many clusters you probe. |
+
+You rarely build these yourself. pgvector, OpenSearch, Elasticsearch, MongoDB Atlas Vector Search and dedicated vector databases all provide them, usually with **metadata filtering** (needed for permissions) and often with built-in BM25 for hybrid search. Choosing the store is mostly about where your data and operations already live. As an architect, remember that ANN is *approximate*: a recall problem can come from the index parameters, not only from the embeddings.
+
+## Hybrid search: BM25 plus vectors
+
+Embeddings capture meaning: "my card got eaten by the machine" matches "ATM retained card". They are weak at **exact tokens**: error codes, part numbers, product names, people's names, new internal jargon the embedding model never saw. Anthropic's example is a query for error code "TS-999", where semantic search returns general material about error codes and misses the exact match. **BM25** (classic lexical ranking based on term frequency and inverse document frequency) finds exact terms and weights rare ones heavily, which is exactly what those queries need.
+
+Run both and fuse the rankings. **Reciprocal rank fusion (RRF)** is the standard way. Each document scores the sum of 1/(k + rank) across rankings, with k conventionally 60. It uses only ranks, so you never have to calibrate BM25 scores against cosine similarities.
+
+```python title="hybrid.py"
+import re
+from collections import defaultdict
+
+import numpy as np
+from rank_bm25 import BM25Okapi
+
+def tokenize(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9][a-z0-9_\-.]*", text.lower())   # keeps "ts-999" and "v2.3" intact
+
+def rrf(rankings: list[list[int]], k: int = 60) -> list[int]:
+    scores: dict[int, float] = defaultdict(float)
+    for ranking in rankings:
+        for rank, idx in enumerate(ranking):
+            scores[idx] += 1.0 / (k + rank + 1)
+    return sorted(scores, key=scores.get, reverse=True)
+
+class HybridIndex:
+    """In-memory for clarity. In production this is a vector DB / search engine with filters."""
+
+    def __init__(self, chunks: list[Chunk], vectors: list[list[float]], embed_model: str):
+        self.chunks = chunks
+        self.vectors = np.asarray(vectors)                       # (n, d), unit length
+        self.embed_model = embed_model
+        self.bm25 = BM25Okapi([tokenize(c.index_text) for c in chunks])   # contextual BM25
+
+    def search(self, query: str, user_groups: set[str], k: int = 150) -> list[int]:
+        assert self.embed_model == EMBED_MODEL, "query and index embedded with different models"
+        visible = np.array([bool(c.acl_groups & user_groups) for c in self.chunks])
+        if not visible.any():
+            return []
+
+        dense = np.where(visible, self.vectors @ np.asarray(embed_query(query)), -np.inf)
+        sparse = np.where(visible, self.bm25.get_scores(tokenize(query)), -np.inf)
+
+        n = min(k, int(visible.sum()))
+        dense_rank = list(np.argsort(-dense)[:n])
+        sparse_rank = [i for i in np.argsort(-sparse)[:n] if sparse[i] > 0]   # no term overlap, no vote
+        return rrf([dense_rank, sparse_rank])[:k]
+```
+
+Note where the permission filter sits: **inside retrieval, before ranking.** Unauthorized chunks never become candidates, so they can't reach the prompt. In a real store this is a metadata pre-filter on `acl_groups` (or tenant ID, or row-level security). *Auth & security of integrations* explains why "the prompt tells Claude not to reveal restricted documents" is not access control.
+
+## Reranking
+
+Embedding search is fast because documents and queries are encoded **separately** (a bi-encoder): you embed the corpus once and compare vectors at query time. The price is that the model never sees the query and the document together. A **reranker** is a cross-encoder: it reads each (query, document) pair jointly and scores relevance far more accurately, but it's too slow to run over a whole corpus. So you use them in sequence: retrieve wide and cheap, then rerank narrow and precise. Anthropic's experiment retrieved 150 candidates and kept the top 20 after reranking.
+
+```python title="rerank.py"
+def retrieve(index: HybridIndex, query: str, user_groups: set[str], top_k: int = 20) -> list[Chunk]:
+    candidates = index.search(query, user_groups, k=150)
+    if not candidates:
+        return []
+    docs = [index.chunks[i].index_text for i in candidates]
+    reranked = vo.rerank(query, docs, model="rerank-3", top_k=top_k)
+    return [index.chunks[candidates[r.index]] for r in reranked.results]
+```
+
+Reranking adds latency (a network call scoring up to 150 pairs) and cost per query, and the post notes the trade-off between reranking more chunks for quality and fewer for speed and cost. For an interactive assistant, measure the p95 latency it adds. For an overnight research job, rerank generously.
+
+**Top-k** is the other dial. More chunks raise the chance the answer is present, but also add noise and tokens. Anthropic found 20 better than 5 or 10 for their tasks. Your evals decide yours.
+
+## Prompt assembly with citations
+
+Retrieval gives you a ranked list of chunks. How you present them affects both the answer and whether you can verify it.
+
+1. **Deduplicate and merge.** Overlapping chunks and adjacent chunks from the same section waste tokens and split citations. Merge neighbors from the same document into one passage.
+2. **Order sensibly.** Keep chunks from the same document together and in document order. The model reasons better over coherent passages than over shuffled fragments.
+3. **Budget tokens.** Cap the total and drop the lowest-ranked chunks first.
+4. **Material first, question last**, and stable instructions in the cached system prompt.
+5. **Pass the original text, not the generated context.** The context was a retrieval aid written by a model. If Claude reads it as a source, it could cite a summary instead of the document. Put the document title and section path in the result's title instead.
+
+The Messages API has a content block made for this: **`search_result`**. Each one carries a `source` (any stable string: a URL or an ID such as `kb://policy-118#4`), a `title`, and `content` as a list of text blocks. With citations enabled, Claude's answer comes back as text blocks whose `citations` point to the exact search result and content blocks it relied on. You can put search results directly in the user message (pre-fetched, as here) or return them from a retrieval tool (agentic retrieval, covered in *Retrieval strategies for real data*).
+
+```python title="answer.py"
+ANSWER_POLICY = """You answer employee questions about Northwind's HR and benefits policies.
+Use only the search results provided in the user turn. If they don't contain the answer,
+say that you couldn't find it in the policy documents and suggest contacting HR. Don't fill
+gaps from general knowledge: policies differ between companies. When results conflict,
+prefer the most recent version and say that an older version differs."""
+
+def answer(question: str, chunks: list[Chunk]) -> anthropic.types.Message:
+    results = [
+        {
+            "type": "search_result",
+            "source": f"{c.source_url}#{c.chunk_id}",
+            "title": " › ".join([c.doc_title, *c.section_path]) + f" (version {c.version})",
+            # One text block per paragraph: a text block is the smallest unit Claude can cite.
+            "content": [{"type": "text", "text": p} for p in c.text.split("\n\n") if p.strip()],
+            "citations": {"enabled": True},          # all-or-nothing across a request
+        }
+        for c in merge_and_order(chunks, max_tokens=12_000)
+    ]
+    return client.messages.create(
+        model="claude-opus-5-5",
+        max_tokens=16000,
+        system=[{"type": "text", "text": ANSWER_POLICY, "cache_control": {"type": "ephemeral"}}],
+        messages=[{"role": "user", "content": [*results, {"type": "text", "text": question}]}],
+    )
+```
+
+The response interleaves plain text blocks with cited ones:
+
+```json title="response.content (abridged)"
+[
+  { "type": "text", "text": "New parents get " },
+  {
+    "type": "text",
+    "text": "16 weeks of fully paid leave, which can be taken within 12 months of the birth or adoption",
+    "citations": [{
+      "type": "search_result_location",
+      "source": "https://hr.northwind.example/policies/leave#leave-118:4",
+      "title": "Parental Leave Policy › Eligibility › Duration (version 2026-03)",
+      "cited_text": "Eligible employees receive 16 weeks of paid parental leave at full salary...",
+      "search_result_index": 2,
+      "start_block_index": 0,
+      "end_block_index": 1
+    }]
+  },
+  { "type": "text", "text": "." }
+]
+```
+
+Turning that into footnotes for the UI, and catching uncited answers:
+
+```python title="render.py"
+def render(message) -> tuple[str, dict[str, int], bool]:
+    parts, footnotes, cited_any = [], {}, False
+    for block in message.content:
+        if block.type != "text":
+            continue
+        parts.append(block.text)
+        for c in block.citations or []:
+            if c.type == "search_result_location":
+                n = footnotes.setdefault(c.source, len(footnotes) + 1)
+                parts.append(f"[{n}]")
+                cited_any = True
+    return "".join(parts), footnotes, cited_any   # an answer with no citations deserves a second look
+```
+
+Facts about the mechanism worth knowing:
+
+- `cited_text` doesn't count toward output tokens, so citations are cheap.
+- Citations are **all-or-nothing** per request: every search result must have them enabled, or none.
+- **Citations and structured outputs are incompatible.** Enabling citations together with `output_config.format` returns a 400. *Structured output & extraction* covers the workarounds (one line per field, or two passes).
+- `document` blocks are the alternative when you pass whole documents: plain text and PDFs are split into sentences for citation, and "custom content" documents use your own blocks as the citation units. `search_result` is the natural fit for retrieved chunks because it carries your own source identifier into every citation.
+
+<Callout type="warn" title="Don't feed cited text back as user input">
+On API version `2026-10-21`, a `text` block with non-empty `citations` inside a **user** message (directly, inside a `search_result`, or inside a `tool_result`) returns a 400. Claude's earlier turns, with their citations, are fine in `assistant` messages. The trap is a pipeline that copies one model's cited answer into the next model's user turn: send the text without the `citations` field.
+</Callout>
+
+## Keeping the index healthy
+
+An index is a **derived copy** of your documents, and derived copies drift. Most production RAG incidents are maintenance failures, not modeling failures.
+
+- **Incremental re-indexing.** On each sync, compare `content_hash` per document. Re-parse, re-chunk, re-contextualize and re-embed only what changed, and **replace** all of a document's old chunks atomically. Leaving old chunks next to new ones produces two contradicting versions of the same policy, and the model may cite the stale one.
+- **Deletions.** When a source document is deleted or retracted, delete its chunks and vectors. This is also a compliance requirement: a GDPR erasure request covers embeddings and BM25 entries derived from the person's data, not just the source system.
+- **Embedding model versioning.** Vectors from different embedding models (or different versions or dimensions of the same model) live in **different vector spaces**. A query embedded with `voyage-4` compared against an index built with `voyage-3.5` returns confident nonsense with no error. Store the model ID with the index, check it at query time (as the `assert` above does), and migrate by building a new index alongside the old one, evaluating it, and switching atomically.
+- **Pipeline changes are index changes.** A new parser, chunk size or contextualization prompt changes what's in the index. Treat it like a schema migration: rebuild, run the retrieval evals, then cut over.
+- **ACL sync.** Permissions change more often than documents. If someone loses access to a folder, their queries must stop retrieving it on the next sync, so ACL changes need their own fast path.
+- **Monitor the index itself:** document and chunk counts per source over time (a sudden drop means a failed ingest), staleness (time since last successful sync), empty-retrieval rate, and the share of answers with no citations.
+
+<ExamTip>
+The official sample question: after a **document refresh**, a RAG assistant gives **confident wrong answers**, and latency and the model are unchanged. Look at **retrieval and the index first**: a partial or failed re-index, stale chunks left next to new ones, or an embedding model mismatch between the index and the queries. Distractors aim at the generation side: "switch to a more capable model", "add 'only answer if sure' to the prompt", "lower the effort". Nothing changed on the generation side, so the cause is almost certainly in what was retrieved.
+</ExamTip>
+
+## Evaluating a RAG system in two halves
+
+Because RAG is two systems, evaluate it as two systems. Otherwise a bad answer tells you nothing about where to look.
+
+| Half | Question | Metrics |
+|---|---|---|
+| **Retrieval** | Did the relevant passages make it into the top k? | **recall@k** (share of relevant chunks in the top k; the metric Anthropic's numbers use), **precision@k**, **MRR** (how high the first relevant result ranks) |
+| **Generation** | Given what was retrieved, is the answer right and supported? | **Faithfulness / groundedness** (every claim supported by a retrieved passage), **answer relevance**, citation accuracy, correct "not found" when the answer is absent |
+
+```python title="retrieval_eval.py"
+def recall_at_k(retrieved: list[str], relevant: set[str], k: int) -> float:
+    return len(set(retrieved[:k]) & relevant) / len(relevant)
+
+def mrr(retrieved: list[str], relevant: set[str]) -> float:
+    return next((1 / (i + 1) for i, cid in enumerate(retrieved) if cid in relevant), 0.0)
+
+# A labeled set: real user questions, each with the chunk IDs (or doc IDs) that answer it.
+# Run it on every change to parsing, chunking, embeddings, fusion or reranking.
+```
+
+The diagnostic logic is simple. **Low recall** means fix retrieval (chunking, contextualization, hybrid search, reranking, filters). **High recall but wrong or unsupported answers** means fix generation (prompt, presentation order, too many noisy chunks, model and effort). Include questions whose answer is **not** in the corpus: a good system says so. Labeling relevant chunks is tedious, but Claude can draft candidate question-and-passage pairs for humans to verify. *Evals: success criteria to test suite* covers the full method.
+
+## Failure modes, and where to look
+
+| Symptom | Likely cause | First fix |
+|---|---|---|
+| Queries for error codes, SKUs or names miss obvious documents | Pure vector search | Add BM25 and fuse (hybrid) |
+| Answers quote half a table, or numbers without their column | Chunker split the table | Structure-aware chunking; tables atomic, headers repeated |
+| Right document found, wrong section; or "which product is this about?" confusion | Chunks lack context | Contextual retrieval; section path in metadata and titles |
+| Confident wrong answers after a content update | Stale or partial index, or duplicate versions | Check ingest logs and counts; atomic replace per document |
+| Retrieval quality collapsed after a "minor" upgrade | Embedding model changed for queries but not the index (or vice versa) | Pin and check the model ID; rebuild and swap |
+| A user sees content from a team they're not on | ACLs enforced in the prompt, not in retrieval | Pre-filter by permissions in the store |
+| Correct passages retrieved but the answer ignores them | Too many noisy chunks, poor ordering, or a weak instruction | Rerank and lower top-k; order coherently; answer-only-from-sources policy |
+| Answers with no citations | Model answering from memory | Check for empty retrieval; flag uncited answers |
+
+<ExamTip>
+Map symptoms to pipeline stages. "Exact-term queries fail" → **hybrid search**. "Chunks cut tables or clauses in half" → **structure-aware chunking**. "Chunks don't make sense on their own" → **contextual retrieval** or parent-child. "Users see documents they shouldn't" → **filter at retrieval time**. "Corpus is 80 pages and rarely changes" → maybe **no RAG at all**: put it in a cached prompt. A bigger model is almost never the first answer to a retrieval problem.
+</ExamTip>
+
+<KeyTakeaways>
+- Retrieval caps answer quality: if the right chunk isn't in the context, nothing downstream can fix it. Evaluate retrieval (recall@k, MRR) separately from generation (faithfulness).
+- For small, stable, single-audience corpora, long context plus prompt caching can beat RAG. RAG earns its keep with size, change and permissions.
+- Parse carefully and chunk along structure. Keep tables and code whole, carry the section path, and attach metadata for filtering, citing, updating and deleting.
+- Contextual Retrieval prepends a short Claude-written context to each chunk before embedding and BM25 indexing. With prompt caching and a cheap model such as Haiku 5.5, it costs little. Anthropic reported 35% / 49% / 67% fewer top-20 failures (contextual embeddings / plus contextual BM25 / plus reranking).
+- Anthropic has no embedding model of its own. Its docs point to Voyage AI. Use the same model for index and query, set `input_type`, and version the index by embedding model.
+- Hybrid search (BM25 plus vectors, fused with RRF) catches the exact-term queries embeddings miss. Rerank a wide candidate set down to the final top-k.
+- Present chunks as `search_result` blocks with citations enabled: original text, not generated context, with stable sources and paragraph-level content blocks.
+- Enforce permissions as a retrieval filter, and maintain the index like a database: atomic per-document replacement, deletions, ACL sync, monitored counts.
+</KeyTakeaways>
+
+<QuizSet>
+
+<Quiz
+  scenario="An IT helpdesk assistant uses vector search over 30,000 knowledge-base articles. Users report that questions like 'what does error 0x80070643 mean?' return generic articles about update failures, even though an article titled with that exact code exists."
+  question="What's the most effective first change?"
+  options={[
+    { text: "Switch the answering model from Sonnet to Opus so it reasons better about error codes.", why: "The right article never reaches the model. A stronger generator can't cite what retrieval didn't return." },
+    { text: "Add a BM25 index over the same chunks and fuse it with the vector results.", correct: true, why: "Exact identifiers are where embeddings are weakest and lexical search is strongest. Fusing both (hybrid search, e.g. with RRF) keeps semantic matching for paraphrased questions." },
+    { text: "Increase chunk size so each article is embedded as one vector that keeps its title and code.", why: "Bigger chunks blur embeddings further. The problem is matching an exact token, not missing context." },
+    { text: "Add an instruction to the system prompt: 'Always look for exact error-code matches first.'", why: "The model doesn't run the search; your retriever does. A prompt can't change which chunks were retrieved." },
+  ]}
+/>
+
+<Quiz
+  scenario="Your team indexed 2 million chunks with an embedding model. A dependency upgrade changed the query path to a newer version of the embedding model; the indexing job hasn't run since. Nothing errors, but answer quality fell sharply overnight."
+  question="What's the most likely cause and the right remediation?"
+  options={[
+    { text: "Context rot from longer prompts; reduce top-k so fewer chunks crowd the context.", why: "Prompt size didn't change. The symptom started exactly when the query-side embedding model changed." },
+    { text: "Query and index vectors come from different models; pin the query model, then re-index.", correct: true, why: "Vectors from different models aren't comparable, and search over mismatched spaces fails silently. Rebuild with the new model in a parallel index, switch after evals pass, and store and check the model ID." },
+    { text: "The reranker is miscalibrated for the new vectors; retrain it on a sample of recent queries.", why: "Nothing changed in reranking. It also can't recover relevant chunks the first stage no longer retrieves." },
+    { text: "The ANN index needs a higher search breadth (ef) to compensate for the shifted query vectors.", why: "Tuning recall on an index that compares incompatible vectors doesn't fix the mismatch." },
+  ]}
+/>
+
+<Quiz
+  scenario="A legal team wants Q&A over a firm's 120-page internal style and procedure manual. It changes about twice a year, every lawyer may read all of it, and questions often require connecting rules from different chapters."
+  question="What's the most appropriate design?"
+  options={[
+    { text: "A hybrid RAG pipeline with contextual retrieval and reranking, re-indexed on each revision.", why: "It would work, but it adds an indexing pipeline and a retrieval failure mode for a corpus that fits easily in the context window. Cross-chapter reasoning also suffers when only fragments are retrieved." },
+    { text: "Fine-tune a model on the manual so the rules are internalized instead of looked up.", why: "Not how you ground Claude in documents. You'd lose citations and freshness, and fine-tuning isn't the standard path for this." },
+    { text: "Put the whole manual in a cached prompt prefix, with citations enabled.", correct: true, why: "Small, stable, single-audience: long context plus prompt caching is simpler, keeps full cross-chapter context, and costs little per query on cache hits. Citations still give traceability." },
+    { text: "Let an agent grep the manual with file tools on every question, reading only what it needs.", why: "Agentic search shines on large, structured corpora like code. For 120 stable pages it adds latency and round trips for no gain." },
+  ]}
+/>
+
+<Quiz
+  question="In Anthropic's Contextual Retrieval technique, what exactly is added, and where?"
+  options={[
+    { text: "At query time, Claude rewrites the question to include document context before vector search.", why: "That's query rewriting, a different technique. Contextual Retrieval works at indexing time on chunks." },
+    { text: "At indexing time, Claude summarizes each document, and that summary is embedded instead of chunks.", why: "Chunks are still indexed. Each chunk gets its own short context; documents aren't replaced by summaries." },
+    { text: "At generation time, the full source document is appended next to each retrieved chunk for grounding.", why: "That would defeat the purpose of chunking. The context is short (usually 50–100 tokens) and is used for retrieval." },
+    { text: "At indexing time, each chunk gets a short document-derived context prepended before embedding and BM25.", correct: true, why: "Contextual embeddings plus contextual BM25: the context is chunk-specific, generated from the whole document. Caching the document across its chunks keeps the cost low." },
+  ]}
+/>
+
+<Quiz
+  scenario="A multi-tenant SaaS company runs one shared vector index for all customers' support documents. Its system prompt says 'Only use documents belonging to the current customer.' A penetration test gets the assistant to quote another tenant's internal runbook."
+  question="What's the correct fix?"
+  options={[
+    { text: "Strengthen the system prompt and add few-shot examples of refusing cross-tenant requests.", why: "Prompt instructions are probabilistic. Once another tenant's text is in the context, the boundary has already failed." },
+    { text: "Add an output classifier that blocks any response mentioning another tenant's name.", why: "A useful extra layer, but it detects leaks after the fact and can't recognize every piece of foreign content." },
+    { text: "Filter retrieval by tenant ID and user ACLs in the index query itself.", correct: true, why: "Access control belongs in retrieval, deterministically, before ranking, so other tenants' chunks never become candidates. Chunks that are never retrieved can't leak." },
+    { text: "Use a separate embedding model per tenant so other tenants' vectors never match a query.", why: "Embedding models don't enforce access. A shared index without a filter still returns other tenants' chunks as candidates, just with meaningless scores." },
+  ]}
+/>
+
+<Quiz
+  scenario="Retrieval evals show recall@20 of 0.96 on a labeled set, but human graders mark 25% of answers as containing claims the retrieved passages don't support."
+  question="Where should the team focus?"
+  options={[
+    { text: "Generation: grounding instructions, chunk presentation and count, and unsupported-claim checks.", correct: true, why: "The right passages are nearly always present, so retrieval isn't the bottleneck. Work on grounding instructions, citations, chunk ordering and count, and faithfulness evals." },
+    { text: "Retrieval: switch to a larger embedding model so the top results are more precisely relevant.", why: "Recall is already 0.96. Improving retrieval further barely moves a 25% faithfulness problem." },
+    { text: "Chunking: reduce chunk size so each retrieved passage carries less irrelevant text.", why: "Smaller chunks change retrieval, which is already working. They may even remove context the answer needs." },
+    { text: "Indexing: re-run ingestion in case the corpus is stale and the passages are outdated.", why: "Stale content would show up as retrieval failures against current labels. These answers go beyond correctly retrieved text." },
+  ]}
+/>
+
+</QuizSet>

@@ -1,0 +1,383 @@
+A prompt engineer writes one good prompt. An agent doesn't run on one prompt. It runs on a request that your code rebuilds at every step: the system prompt, the tool definitions, the whole conversation so far, every document you retrieved and every tool result that came back. By step 40 of a support investigation, the instructions you carefully wrote are a few thousand tokens floating in a sea of log excerpts, JSON payloads and half-finished reasoning.
+
+**Context engineering** is the discipline of deciding what goes into that window at each step and what stays out. Anthropic's guidance frames it as the natural successor to prompt engineering: prompt engineering is about writing good instructions; context engineering is about curating and maintaining the whole set of tokens the model sees, turn after turn. It is iterative. Every time the agent acts, the curation question comes up again.
+
+This lesson is about that curation: why more context isn't free, where the tokens in a real agent go, and the techniques (at the source, in the loop, and across sessions) that keep a long-running system sharp.
+
+<Callout type="mental">
+Treat the context window as **a working-memory budget you spend on every request**, not a bucket you fill. At each step, ask: what is the smallest set of high-signal tokens that makes the right next action likely? Everything else should live outside the window (in files, databases, memory, subagents) and come in only when needed.
+</Callout>
+
+## Why more context isn't free
+
+*How Claude sees the world* introduced **context rot**: as the token count grows, the model's ability to recall and use any one piece of information in the window degrades. The decline is gradual, not a cliff, but it is real, and it compounds with two other effects.
+
+- **Attention is a budget.** In a transformer every token can attend to every other token, which gives n² pairwise relationships for n tokens. Anthropic's context engineering post describes this as a finite *attention budget*: every new token draws on it. Irrelevant tokens aren't neutral filler. They compete with the tokens that matter.
+- **Distractors look relevant.** The worst context isn't random noise; it's material that resembles the right answer. Five old versions of a refund policy, three stale order snapshots, a log excerpt from a different incident. The model has to discriminate among them, and sometimes it picks wrong.
+- **Cost and latency compound.** The API is stateless, so every turn re-sends everything. A 40-turn agent sends its first turn 40 times. Total input tokens grow roughly with the square of the turn count. Caching softens the price (next lesson), not the attention cost.
+
+So the guiding principle from Anthropic's guidance is the one to remember: find the **smallest possible set of high-signal tokens** that maximizes the likelihood of the outcome you want. A 1M-token window raises the ceiling. It doesn't change the principle.
+
+<Callout type="info" title="Right altitude, revisited">
+The same principle applies to the system prompt itself. *Prompt engineering that holds up* covered the "right altitude": specific enough to give real signals, not so rigid that it encodes brittle if-else logic in prose. Anthropic's advice is to start with a minimal prompt on a capable model and add instructions and examples in response to observed failures, rather than front-loading every edge case you can imagine. A few diverse, canonical examples beat a laundry list of rules.
+</Callout>
+
+## Where the tokens go in an agent
+
+Before optimizing, measure. Here is a realistic profile of one request late in a support-investigation agent's run:
+
+| Component | Typical size | Grows over the session? | Notes |
+|---|---|---|---|
+| Tool definitions | 3K–60K | No (unless you add tools) | Rendered first. Five MCP servers can reach tens of thousands of tokens before the user says anything. |
+| System prompt | 2K–10K | No | Stable; ideal cache prefix. |
+| Conversation turns | 1K–20K | Slowly | User messages and Claude's visible replies. |
+| **Tool results** | 10K–300K+ | **Fast** | Usually the dominant term. One unfiltered API response can be 50KB of JSON. |
+| Retrieved documents | 5K–100K | Per retrieval | Often re-retrieved and duplicated. |
+| Thinking blocks | Varies | Yes | Prior-turn thinking is kept by default on current models. |
+
+The pattern is consistent across agent types: **tool results dominate**. That's why most of the techniques in this lesson target them.
+
+### Measuring it
+
+Two instruments tell you where tokens go.
+
+1. **`usage` on every response.** The input total is `input_tokens + cache_creation_input_tokens + cache_read_input_tokens`. Log all of them per step and plot them over a session. A steep climb tells you which steps are expensive.
+2. **The token counting endpoint.** `POST /v1/messages/count_tokens` returns the exact input count for a would-be request, with tools and system prompt. Count variants to attribute tokens to components.
+
+```python title="token_profile.py"
+import anthropic
+
+client = anthropic.Anthropic()
+MODEL = "claude-opus-5-5"
+
+def count(**kwargs) -> int:
+    return client.messages.count_tokens(model=MODEL, **kwargs).input_tokens
+
+probe = [{"role": "user", "content": "ping"}]
+base = count(messages=probe)
+
+profile = {
+    "tools":    count(messages=probe, tools=TOOLS) - base,
+    "system":   count(messages=probe, system=SYSTEM_PROMPT) - base,
+    "history":  count(messages=history),
+    "full":     count(messages=history, tools=TOOLS, system=SYSTEM_PROMPT),
+}
+print(profile)
+# {'tools': 18412, 'system': 3140, 'history': 141877, 'full': 163420}
+```
+
+Counts are model-specific, so pass the model you'll run. Don't estimate Claude tokens with another vendor's tokenizer; it undercounts. (One caveat: the counting endpoint rejects server tools, so measure those from a real request's `usage`.)
+
+<ExamTip>
+When a scenario says an agent "gets slower and more expensive as sessions go on" or "starts making mistakes late in long sessions", the expected diagnosis is **context growth**, and the expected fix is **context management**: filter tool results, clear stale ones, compact, or isolate subtasks. "Switch to a bigger model" and "use the 1M context window" are the classic distractors. A bigger window lets the noise grow further before the request fails; it doesn't remove the noise.
+</ExamTip>
+
+## Technique 1: Keep junk out at the source
+
+The cheapest token is the one that never enters the context. Most bloat comes from tools returning everything they can, so fix it where it's produced.
+
+**Filter and project in the tool.** A `get_order` tool that returns the raw 50KB order document (audit fields, internal flags, nested shipment events) forces the model to dig through it. Return the twelve fields the agent actually reasons about. If something else is sometimes needed, add a parameter (`include_shipment_events: bool`) or a second, narrow tool.
+
+**Bound every list.** Search and list tools take `limit`, filters and date ranges, with sensible defaults. When results are truncated, say so in the result and say how to narrow the query: "Showing 20 of 1,312 matching tickets. Filter by `status` or `created_after` to narrow."
+
+**Summarize big payloads before they arrive.** For a tool that must look at a lot of data (a 2MB log file), let the tool do the reduction: grep for the error signature, return the matching lines with a few lines of context, plus counts. If the reduction needs judgment, a cheap model call or a subagent can do it outside the main context (Technique 4).
+
+**Process data in code, not in context.** For "join these three datasets and find the outliers", the right move is to let Claude write code that runs over the data in a sandbox, so only the answer enters the context. Code execution and programmatic tool calling (see *Tool use under the hood*) exist for exactly this.
+
+<Compare>
+  <Option title="Tool returns everything" verdict="bad">
+    `get_customer(id)` → 38KB: full profile, 400 orders, every support interaction since 2019, internal risk flags. The agent needs the plan, open orders and last three tickets. 90% of the tokens are noise, and they stay in the history for the rest of the session.
+  </Option>
+  <Option title="Tool returns what the task needs" verdict="good">
+    `get_customer_context(id)` → 1.2KB: plan, account status, open orders (summarized), last three tickets with one-line summaries, and IDs the agent can use to fetch detail on demand.
+  </Option>
+</Compare>
+
+Tool response design gets its own treatment in *Designing tools for agents*. For context engineering, the rule is simple: **the tool owns the shape of what enters the context.**
+
+## Technique 2: Just-in-time retrieval and lightweight identifiers
+
+There are two broad strategies for getting knowledge into the window.
+
+<Compare>
+  <Option title="Pre-load (up front)" verdict="neutral">
+    Retrieve or stuff everything plausibly relevant into the prompt before the model starts. **Simple, predictable, fast at inference time, and cache-friendly** if the content is stable. Fails when the relevant set is large or unknown in advance: you pay for irrelevant tokens and dilute attention.
+  </Option>
+  <Option title="Just-in-time (on demand)" verdict="neutral">
+    Give the agent **lightweight identifiers** (file paths, document IDs, ticket numbers, saved queries, URLs) plus tools to dereference them. The agent loads what it needs when it needs it. **Lean context and better focus**, at the cost of extra round trips and the risk that the agent explores badly without good guidance.
+  </Option>
+</Compare>
+
+Lightweight identifiers carry more information than they seem to. Anthropic's post points out that metadata is signal: a file named `test_utils.py` under `tests/` means something different from one under `src/core_logic/`, and a ticket titled "P1: payments failing EU" with yesterday's timestamp tells the agent whether to open it. A list of 200 identifiers with titles and dates costs a few thousand tokens. The 200 documents behind them might cost two million.
+
+Real systems use a **hybrid**. Claude Code is the canonical example: `CLAUDE.md` files are loaded up front because they're small, stable and always relevant, while the codebase itself is explored just in time with glob and grep. A contract-review assistant might pre-load the firm's playbook (stable, always needed, cached) and fetch clauses from the contract under review on demand.
+
+<Diagram
+  caption="A hybrid context strategy: small, stable, always-relevant content up front; everything else behind identifiers and tools."
+  chart={`
+flowchart LR
+  subgraph Window["Context window"]
+    S["System prompt + playbook (stable)"]
+    I["Index: IDs, titles, dates"]
+    W["Working set: items fetched this task"]
+  end
+  subgraph Outside["Outside the window"]
+    D[(Documents)]
+    DB[(Databases)]
+    M[(Memory files)]
+  end
+  I -- "agent picks an ID" --> T["fetch tool"]
+  T --> D
+  T --> DB
+  T -- "only the needed slice" --> W
+  M -. "read on demand" .-> W
+`}
+/>
+
+The progressive-discovery-versus-monolithic decision for tools and integrations (tool search, Skills, MCP resources) is covered in *Choosing integration mechanisms*. The same trade-off shows up there at the level of tool catalogs.
+
+## Technique 3: Manage context across a long session
+
+Some tasks run long by nature: a migration agent working through 300 files, a research agent reading 80 sources, a support conversation that spans an afternoon. Even with perfect tool hygiene, the history grows. The platform gives you three server-side or client-side mechanisms, and they solve different problems.
+
+### Context editing: clear what's stale
+
+**Context editing** prunes. When the prompt passes a threshold, the API removes old tool results (and optionally the tool inputs that produced them), replacing each with a placeholder that tells Claude the content was cleared. The conversation's structure stays intact: Claude can still see that it called `search_logs` at step 12, just not the 9,000 tokens that came back. It's the lightest-touch technique, and Anthropic's guidance calls clearing old tool results the safest first step: once a result has been used, the agent rarely needs it raw again.
+
+It is a beta feature (`context-management-2025-06-27`) configured under `context_management.edits`:
+
+```python title="context_editing.py"
+response = client.beta.messages.create(
+    model="claude-opus-5-5",
+    max_tokens=16000,
+    betas=["context-management-2025-06-27"],
+    tools=TOOLS,
+    messages=messages,
+    context_management={
+        "edits": [{
+            "type": "clear_tool_uses_20250919",
+            "trigger": {"type": "input_tokens", "value": 120_000},   # start clearing above this
+            "keep": {"type": "tool_uses", "value": 4},               # keep the 4 most recent results
+            "clear_at_least": {"type": "input_tokens", "value": 20_000},  # only clear if worth it
+            "exclude_tools": ["get_case_facts"],                     # never clear these
+        }]
+    },
+)
+print(response.context_management.applied_edits)  # what was cleared this request
+```
+
+A sibling strategy, `clear_thinking_20251015`, clears old thinking blocks. The defaults matter: the trigger defaults to 100K input tokens and `keep` to the three most recent tool uses.
+
+Two subtleties. First, every clear rewrites the cached conversation, so each clearing pass costs a cache write. That's what `clear_at_least` is for: clear in a few big batches, not a little every turn. Anthropic's cost guidance is blunt that context editing is a **context-window tool, not a savings lever**. Second, `exclude_tools` protects results the agent must keep, which leads to the case-facts pattern below.
+
+### Compaction: summarize and continue
+
+**Compaction** summarizes. When a conversation gets long, Claude writes a summary of the earlier turns on the server, and that summary replaces them. There are two forms, both beta:
+
+| | Compaction at a threshold | Compaction on demand |
+|---|---|---|
+| Beta header | `compact-2026-01-12` | `compact-2026-09-04` |
+| How you ask | `context_management.edits: [{"type": "compact_20260112"}]` on ordinary requests | A separate request with `compaction: {"type": "summarize"}` |
+| Who decides when | The API, when input reaches the trigger (default 150K, minimum 50K) | Your code |
+| What comes back | A `compaction` block at the start of the assistant response, then the reply | Only the `compaction` block, with `stop_reason: "compaction"` |
+| What you send next | Append the **full** `response.content`; the API ignores everything before the block | Replace the summarized messages: the block goes first in `messages` |
+
+Anthropic's docs recommend the on-demand form where it's available, because your application controls the timing and can keep recent turns verbatim. The threshold form is a one-parameter change, which makes it the easiest to adopt:
+
+```python title="threshold_compaction.py"
+response = client.beta.messages.create(
+    betas=["compact-2026-01-12"],
+    model="claude-opus-5-5",
+    max_tokens=16000,
+    messages=messages,
+    context_management={"edits": [{
+        "type": "compact_20260112",
+        "trigger": {"type": "input_tokens", "value": 150_000},
+        "instructions": SUMMARY_INSTRUCTIONS,   # optional; REPLACES the default prompt
+    }]},
+)
+# Append the whole content list, not just the text: the compaction block must come back.
+messages.append({"role": "assistant", "content": response.content})
+```
+
+<Callout type="warn" title="The bug everyone writes once">
+Code that appends only the reply text (`{"role": "assistant", "content": text}`) silently drops the `compaction` block. The next request re-sends the full, uncompacted history, and nothing appears to be compacted. The same bug drops `tool_use` blocks in a tool loop and thinking blocks with adaptive thinking. Append `response.content`, always.
+</Callout>
+
+Also note the billing shape: the summarization pass is a real model call. It appears as its own entry in `usage.iterations`, and the top-level `input_tokens` and `output_tokens` exclude it, so sum the iterations to get the true cost.
+
+**What a summary loses.** Summaries are lossy by design. A good summary of a two-hour billing dispute keeps the gist ("customer was double-charged in March; we agreed to a credit") and may drop the exact figure ($1,284.50), the invoice number, or the precise wording of what was promised. Custom `instructions` help ("preserve every amount, ID and commitment verbatim"), but a custom prompt *replaces* the default one entirely, so it must also ask for everything the default would have kept. The robust fix is structural, and it's next.
+
+### The case-facts block: don't let summaries hold critical state
+
+For anything that must survive exactly (customer and account IDs, amounts, dates, decisions made, commitments given, constraints the user stated), keep a **structured record in your application** and render it into the context every turn, instead of hoping it survives summarization.
+
+```python title="case_facts.py"
+from dataclasses import dataclass, field, asdict
+import json
+
+@dataclass
+class CaseFacts:
+    customer_id: str
+    account_tier: str
+    disputed_invoice: str | None = None
+    disputed_amount: str | None = None          # string, verbatim: "EUR 1,284.50"
+    decisions: list[str] = field(default_factory=list)
+    commitments: list[str] = field(default_factory=list)
+
+def render(facts: CaseFacts) -> dict:
+    body = json.dumps(asdict(facts), sort_keys=True, indent=1)   # deterministic bytes
+    return {"type": "text", "text": f"<case_facts>\n{body}\n</case_facts>"}
+
+# Each turn: the latest user message carries a fresh copy after its other content.
+user_turn = {"role": "user", "content": [*new_content, render(facts)]}
+```
+
+The record is updated by code (from tool results, or from a small `record_decision` tool the agent calls), never by re-reading a summary. Because a fresh copy rides along with the newest turn, it's always near the end of the context, where it's most reliably used, and it never depends on what compaction kept. Earlier copies stay where they are, so the history remains append-only and the cache stays valid. (On current models, a turn-scoped mid-conversation system message is a cleaner carrier for this kind of per-turn state; the caching lesson covers mid-conversation system messages.)
+
+<ExamTip>
+"After a long conversation, the agent quoted the wrong refund amount; the exact figure had been discussed early on." The answer is not "improve the summarization prompt" or "use a larger context window." It is to **keep critical facts in a structured, persistent block outside the summarized history** and re-inject them, so their accuracy doesn't depend on a lossy summary.
+</ExamTip>
+
+### The memory tool: state that survives the session
+
+Context editing and compaction act **within** one conversation. When state must persist **across** sessions (a coding agent that resumes tomorrow, a research assistant that accumulates findings over weeks), use structured note-taking. Anthropic's context engineering post describes agents keeping a `NOTES.md` or to-do file outside the window; in their Pokémon-playing example, the agent kept precise tallies over thousands of steps and picked up its strategy again after context resets.
+
+The **memory tool** (`{"type": "memory_20250818", "name": "memory"}`) standardizes this. It's an Anthropic-defined, client-executed tool: Claude issues file commands (`view`, `create`, `str_replace`, `insert`, `delete`, `rename`) against a `/memories` directory, and **your code** implements them against whatever storage you choose: a per-user directory, a database table, an encrypted bucket. When the tool is present, the API adds an instruction telling Claude to check its memory directory before starting and to record progress as it works, assuming its context could be reset at any moment.
+
+Two design points matter more than the API shape:
+
+- **You own the storage, so you own the risks.** Validate every path (reject anything that escapes `/memories`), isolate memory per user or tenant, cap file sizes, expire old files, and keep secrets and unnecessary personal data out. Memory is a data store with retention and privacy obligations, not a scratchpad.
+- **Memory pairs with the other two.** With context editing enabled, Claude gets a warning as the clearing threshold approaches, so it can save what matters from tool results before they're cleared. With compaction, memory keeps what must survive the summary. Long-running agents commonly use all three.
+
+### Sub-agents: isolate the mess
+
+The most powerful context technique is not to put the work in the main context at all. A **sub-agent** gets a narrow task and a fresh, empty context window, burns through as many tokens as it needs (reading 40 files, running 15 searches), and returns a condensed result. Anthropic's post gives the shape: sub-agents may use tens of thousands of tokens each but return summaries of around 1,000–2,000 tokens. The lead agent's context holds conclusions, not the exploration that produced them.
+
+The cost is real: more total tokens, coordination overhead, and no shared prompt cache between parent and child. *Multi-agent systems* covers when it pays and how to design the hand-off.
+
+### Choosing among them
+
+| Situation | Reach for | Why |
+|---|---|---|
+| Old tool results are no longer needed raw | Context editing | Cheapest, structure-preserving, no summarization risk |
+| A conversational session will exceed the window | Compaction | Keeps the gist of long back-and-forth |
+| Exact values must survive the session | Case-facts block | Deterministic; not subject to summary loss |
+| Work spans multiple sessions or restarts | Memory tool | Persistent, agent-curated notes you store |
+| A subtask needs lots of exploration but returns a small answer | Sub-agent | Isolates the exploration entirely |
+
+Anthropic's post offers a compact heuristic: compaction for long conversational flow, note-taking for iterative work with clear milestones, sub-agents for parallel exploration.
+
+<Callout type="warn" title="Don't hand-edit history on current models">
+It's tempting to trim old turns yourself: replace a bulky tool result with a one-line summary, delete a reminder you injected last turn. On current models with **preserved thinking**, Claude's earlier thinking blocks are bound to the exact conversation that produced them, and a client-side edit to earlier turns invalidates every later thinking block. On some models (Fable 5.2 on every account) the API then rejects the request. Client-side edits also restart the prompt cache from the edit point. Treat `messages` as **append-only**: size tool results correctly *before* they enter the history, and use the server-side mechanisms (context editing, compaction) to remove things later. Those don't count as edits.
+</Callout>
+
+## Message threads: a transport optimization, not memory
+
+A newer beta, **message threads** (`message-threads-2026-08-12`), lets the API hold a conversation for a short time so that each later request sends only the new messages instead of the whole history. That keeps request payloads small and time to first token steadier in long loops.
+
+Be precise about what it isn't. Threads don't change pricing, don't cache anything for you (you still place cache breakpoints), and don't change what the model sees: Claude still processes the whole conversation. A thread expires five minutes after its last request, is best-effort, and can't be compacted in place. Your application must keep its own copy and be ready to replay it. It's a bandwidth and latency optimization layered on top of the same context model.
+
+## Long documents: chunk, map, reduce, quote
+
+Context engineering also applies to single requests over big inputs. A 900-page regulatory filing fits in a 1M window, but "fits" and "works well" are different things. Three patterns help:
+
+<Steps>
+  <Step title="Chunk along structure">Split by section, chapter or table boundaries, not fixed character counts, so each chunk is coherent. Carry a header with each chunk (document title, section path, page range) so results stay traceable.</Step>
+  <Step title="Map">Run the same focused question over each chunk independently, in parallel or via the Batches API: "List every obligation imposed on the reporting entity in this section, with the clause number." Each call works on a small, high-signal context.</Step>
+  <Step title="Reduce">Merge the per-chunk results in a final call that sees only the extracted findings (plus the question), not the raw document. Deduplicate and resolve conflicts there.</Step>
+  <Step title="Quote for grounding">Where traceability matters, have each map step return exact quotes with locations (or use the Citations API), so the reduce step and human reviewers can verify claims against the source.</Step>
+</Steps>
+
+Map-reduce trades a little cross-chunk reasoning for much better recall per chunk. When the question genuinely requires reasoning across distant sections ("does the definition in section 2 conflict with the exemption in section 47?"), a single long-context call with the document first and the question last, or an agent that navigates the document with tools, can do better. That's an eval question, not a style preference.
+
+<Deep title="Why server-side context management plays better with caching and thinking">
+Prompt caching is a prefix match: the cache is keyed on the exact bytes of the request up to each breakpoint. Any edit in the middle of the history means everything after the edit is re-processed at full price. Preserved thinking adds a second constraint: each thinking block is bound to the conversation prefix that produced it.
+
+Server-side context editing and compaction happen **inside** the API, which knows how to apply them consistently. The request you send is still the append-only history you've always sent; the server decides what the model actually sees. That's why the cost guidance treats server-side clearing as the safe way to prune on current models, and why it still recommends clearing in large, infrequent batches: each clearing pass does change what's cached, so you want to pay that write rarely and reclaim a lot of space when you do.
+
+The general lesson for architects: **make the history append-only in your own code**, and push any rewriting to well-defined boundaries (a compaction, a new session, a sub-agent) instead of sprinkling small edits everywhere.
+</Deep>
+
+## Failure modes to recognize
+
+| Symptom | Likely context cause | Fix |
+|---|---|---|
+| Quality degrades late in long sessions | Context rot from accumulated tool output | Filter at source, clear stale results, compact |
+| Agent re-reads the same files repeatedly | Results were cleared or truncated without a pointer to re-fetch | Keep identifiers in cleared placeholders; use memory notes |
+| Wrong exact value after a long session | Critical fact lived only in summarized history | Case-facts block re-injected each turn |
+| Agent picks stale data over fresh data | Multiple versions of the same entity in context | Fetch on demand; return only current state; label snapshots with timestamps |
+| Costs balloon with session length | Quadratic re-sending; no caching; bulky results | Caching, smaller results, compaction, sub-agents |
+| Compaction "doesn't work" | Code appends text only, dropping the `compaction` block | Append the full `response.content` |
+| 400 errors after trimming history | Client-side edit invalidated preserved thinking | Keep history append-only; use server-side clearing |
+
+<ExamTip>
+"A tool returns 50KB of JSON per call and the agent is slow and expensive." The best answer fixes it **at the source**: have the tool return only the needed fields, filter server-side, paginate. Context editing or compaction would only clean up a mess that shouldn't have been made, and "increase `max_tokens`" is unrelated (it caps output, not input).
+</ExamTip>
+
+<KeyTakeaways>
+- Context engineering curates the whole token set (system, tools, history, retrieved documents, tool results) at every step. The goal is the smallest high-signal set that makes the right action likely.
+- More context isn't free: context rot, a finite attention budget, distractors, and roughly quadratic re-sending cost in multi-turn loops.
+- Measure before optimizing: log all `usage` fields per step and attribute tokens with `count_tokens`. Tool results usually dominate.
+- Fix bloat at the source: tools return projected, bounded, summarized results. Prefer just-in-time retrieval via lightweight identifiers, with a small stable pre-loaded core (the hybrid).
+- Within a session: context editing clears stale tool results; compaction summarizes. Append the full `response.content` so compaction blocks survive.
+- Keep exact, critical facts in a structured case-facts block outside the summarized history. Use the memory tool for state that must survive across sessions, with storage you secure.
+- Sub-agents isolate exploration and return condensed results. Treat history as append-only on current models and let server-side features do the pruning.
+</KeyTakeaways>
+
+<QuizSet>
+
+<Quiz
+  scenario="A claims-processing agent works well for the first 20 minutes of a session. After about an hour and 60+ tool calls (mostly policy lookups and claim-history queries returning large JSON), it starts citing outdated policy versions and occasionally confuses two claimants. The team proposes switching from Opus 5.5 to Fable 5.2."
+  question="What should the architect recommend first?"
+  options={[
+    { text: "Switch to Fable 5.2 as proposed, since a more capable model tracks details far more reliably across long, tool-heavy agent sessions.", why: "The degradation tracks context growth, not task difficulty. A stronger model still works through the same noisy, distractor-filled context, at higher cost, and model swaps should be eval-gated." },
+    { text: "Raise max_tokens so the agent has more room to reason through the history it has accumulated.", why: "max_tokens caps output. The problem is the input context filling with stale tool results." },
+    { text: "Trim tool results to needed fields, clear old tool results, and keep a structured record of the claimants and current policy.", correct: true, why: "This attacks the cause: bulky, stale tool output accumulating as distractors. Projected results and context editing shrink the noise, and a structured record keeps the critical identities exact." },
+    { text: "Add 'Always use the latest policy version and double-check claimant names' near the top of the system prompt.", why: "Instructions can't make the model reliably discriminate among many similar stale snapshots buried in a huge context. Remove the stale snapshots instead." },
+  ]}
+/>
+
+<Quiz
+  question="Your chat backend enables threshold compaction (compact_20260112), but logs show input tokens keep growing past the trigger and nothing ever seems to compact. What's the most likely bug?"
+  options={[
+    { text: "The trigger is set below the 50K-token minimum, so the API quietly skips compaction on every request.", why: "An invalid trigger produces a 400 error, not silent non-compaction." },
+    { text: "The code appends only the reply text to history, dropping the compaction block from response.content.", correct: true, why: "Compaction only takes effect if the compaction block comes back on later requests. Appending text only discards it, so every request sends the full uncompacted history again." },
+    { text: "Prompt caching is also enabled, and a cached prefix stops the server from compacting the turns it covers.", why: "They work together. Compaction changes the conversation once at the compaction point; caching continues from there." },
+    { text: "The memory tool isn't enabled, and compaction needs it as the place to store the summary it writes.", why: "Memory pairs well with compaction but isn't required for it; the summary comes back as a compaction block in the response." },
+  ]}
+/>
+
+<Quiz
+  scenario="A billing-dispute assistant handles long conversations. Compaction keeps sessions inside the context window, but QA found cases where, after compaction, the assistant restated a refund amount incorrectly or forgot a commitment the agent had made earlier."
+  question="What's the most robust fix?"
+  options={[
+    { text: "Write custom compaction instructions telling the summary to preserve every amount, ID and commitment verbatim.", why: "This helps but stays probabilistic: a summary is lossy, and custom instructions replace the default prompt, which can drop other things. A complement, not the robust fix." },
+    { text: "Disable compaction and rely on the 1M-token context window, which can hold even the longest dispute conversations.", why: "This defers the problem and brings back context rot and cost growth. Long sessions will still degrade." },
+    { text: "Have a second model check every reply against the full transcript and flag mismatched amounts before it's sent.", why: "It's expensive, adds latency, and is itself probabilistic. It also treats the symptom rather than structuring the state." },
+    { text: "Keep amounts, IDs and commitments in a structured case-facts record updated by code, injected fresh each turn.", correct: true, why: "Critical state lives outside the summarized history, so its accuracy doesn't depend on what a summary keeps. This is deterministic state management, which the exam favors for must-be-exact data." },
+  ]}
+/>
+
+<Quiz
+  question="Which pairing of problem and mechanism is correct?"
+  options={[
+    { text: "An agent must resume a multi-day migration exactly where it left off after a process restart → context editing.", why: "Context editing prunes within a single conversation. Cross-session persistence needs memory (or your own state store)." },
+    { text: "Search results from 30 steps ago are still in the history and no longer needed → memory tool.", why: "The memory tool persists notes; it doesn't remove stale content from the window. Clearing old tool results is context editing." },
+    { text: "A research subtask must read 40 documents, but only a short synthesis matters → sub-agent with its own context.", correct: true, why: "Sub-agents isolate heavy exploration in a fresh window and return a condensed result, keeping the lead agent's context clean." },
+    { text: "Requests in a long loop upload too many bytes and time to first token keeps creeping up → compaction.", why: "Payload size per request is what message threads optimize. Compaction changes what the model sees, which is a different (and lossy) intervention." },
+  ]}
+/>
+
+<Quiz
+  scenario="To cut costs, an engineer adds a step to the agent loop that rewrites earlier tool_result blocks in the stored history into one-line summaries after each phase completes. The agent runs on Opus 5.5 with adaptive thinking."
+  question="What's the main problem with this approach?"
+  options={[
+    { text: "tool_result blocks must keep their original structure, so the API rejects content replaced by plain-text summaries.", why: "tool_result content can be any text. The problem is editing history, not the format." },
+    { text: "Client-side rewrites invalidate the cache and preserved thinking from the edit onward; use server-side context editing.", correct: true, why: "On current models, history should be append-only in your code. Client-side edits restart the cache at the edit and break thinking bound to the original prefix; server-side clearing doesn't count as an edit." },
+    { text: "One-line summaries drop details that later phases may need, so the agent will fail whenever it revisits earlier work.", why: "Lossiness is a trade-off, not an automatic failure. The concrete platform issue is cache and thinking invalidation." },
+    { text: "It saves no tokens, because the API keeps the original history server-side and processes that version anyway.", why: "The Messages API is stateless (threads aside); it processes what you send. The rewrite does reduce tokens; it just has costs elsewhere." },
+  ]}
+/>
+
+</QuizSet>

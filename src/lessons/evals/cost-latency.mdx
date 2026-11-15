@@ -1,0 +1,246 @@
+A proof of concept that costs $0.40 per conversation and takes 50 seconds is fine for a demo. At 20,000 conversations a day it's $240,000 a month and a queue of frustrated users. Almost every production LLM system goes through an optimization phase, and the teams that do it well follow the same pattern: **measure where the tokens and seconds go, apply the levers that don't cost quality first, and validate every trade-off against an eval.**
+
+The unit that matters is **cost and time per completed task**, not per token or per request. A cheaper model that fails and retries, or takes three extra turns, can cost more than a pricier one that gets it right the first time.
+
+<Callout type="mental">
+Cost and latency each have a simple equation, and every lever moves one term:
+
+**cost per task = Σ over calls of (uncached input × input rate + cache writes × write rate + cache reads × read rate + output tokens × output rate)**
+
+**task time ≈ calls × time to first token + output tokens ÷ output speed + everything outside the model**
+
+Levers come in two kinds. **Free wins** (caching, trimming input, shaping output, batching) lower cost or time without changing what the model can do. **Trade-offs** (effort, model tier, thinking, fewer steps) exchange capability for money or seconds. Free wins go first; trade-offs go through the eval.
+</Callout>
+
+## Measure first
+
+You can't optimize what you haven't decomposed. Two profiles, per **traffic class** (an interactive chat route and a nightly batch job are different workloads, even on the same API key):
+
+**The token profile.** Every response's `usage` object splits the bill into the four quantities the levers act on: `input_tokens` (uncached remainder only), `cache_creation_input_tokens`, `cache_read_input_tokens` and `output_tokens`, which includes thinking. Total prompt size is the sum of the first three. Log all four per call, with the model from the response, the route, and a task ID so you can roll calls up into tasks. Organization-wide, the **Usage and Cost Analytics API** (`/v1/organizations/analytics/usage` and `/cost`, in beta) gives the same split by model, workspace, API key and service tier; *Observability & monitoring at scale* covers it.
+
+**The latency profile.** Four measures name where a wait comes from:
+
+<Terms>
+  <Term name="Time to first token (TTFT)">How long until the response starts, even if the first token is thinking. A model-dependent floor, plus the time to process whatever part of the prompt isn't cached.</Term>
+  <Term name="Time to first visible output">How long until the first text or tool call a person or program can use. With thinking first, it can be many seconds after TTFT.</Term>
+  <Term name="Time to finish">How long until the response is complete. For an agent, the wait that matters is the whole task: every call plus everything between calls.</Term>
+  <Term name="Output speed (OTPS)">Output tokens per second between first and last token, thinking included.</Term>
+</Terms>
+
+Here's a small cost helper that prices each call from its `usage`, using current list prices (check the pricing page before relying on these, since they change):
+
+```python title="cost.py"
+# $ per million tokens, from the pricing page (Nov 2026). Cache reads are 0.05x input
+# on Opus 5.5 and Sonnet 5.5, 0.025x on Fable 5.2, 0.1x on Haiku 5.5.
+PRICES = {
+    "claude-fable-5-2":  {"in": 8.00, "out": 40.00, "read": 0.20, "w5m": 10.00, "w1h": 16.00},
+    "claude-opus-5-5":   {"in": 4.00, "out": 20.00, "read": 0.20, "w5m": 5.00,  "w1h": 8.00},
+    "claude-sonnet-5-5": {"in": 2.00, "out": 10.00, "read": 0.10, "w5m": 2.50,  "w1h": 4.00},
+    "claude-haiku-5-5":  {"in": 0.10, "out": 0.50,  "read": 0.01, "w5m": 0.125, "w1h": 0.20},  # prompts up to 100K tokens
+}
+
+def call_cost(model: str, u, batch: bool = False) -> float:
+    p = PRICES[model]
+    w1h = (u.cache_creation.ephemeral_1h_input_tokens or 0) if u.cache_creation else 0
+    w5m = (u.cache_creation_input_tokens or 0) - w1h
+    dollars = (u.input_tokens * p["in"] + (u.cache_read_input_tokens or 0) * p["read"]
+               + w5m * p["w5m"] + w1h * p["w1h"] + u.output_tokens * p["out"]) / 1e6
+    return dollars * (0.5 if batch else 1.0)   # Batches: 50% off every token type
+```
+
+Two price modifiers the helper leaves out: `inference_geo: "us"` multiplies every token type by 1.1×, and fast mode has its own rates. Haiku 5.5 also charges higher rates on prompts over 100K tokens.
+
+### A worked cost model
+
+An internal support copilot on Claude Opus 5.5 handles **20,000 conversations a day, 5 model calls each** (the agent looks up the customer, checks orders, reads policy, drafts). Each call sends a **10K-token static prefix** (system prompt and tool definitions), about **6K tokens of conversation and tool results**, and produces about **800 output tokens** including thinking.
+
+| Per call | Without caching | With caching |
+|---|---|---|
+| Static prefix, 10K | 10K × $4/M = $0.040 | 10K read × $0.20/M = $0.002 |
+| Conversation, 6K | 6K × $4/M = $0.024 | 4.5K read ($0.0009) + 1.5K new written × $5/M ($0.0075) = $0.0084 |
+| Output, 800 | 800 × $20/M = $0.016 | $0.016 |
+| **Per call** | **$0.080** | **$0.026** |
+| Per conversation (× 5) | $0.40 | $0.13 |
+| **Per day (× 20,000)** | **$8,000** | **$2,640** |
+
+Three lessons from the arithmetic:
+
+1. **Caching is the biggest single lever** for anything with a stable prefix or a multi-turn loop: here it cuts the bill by two thirds. With 20,000 conversations a day, the shared prefix stays warm, so nearly every call reads it at 5% of the input price.
+2. **After caching, output dominates**: $0.016 of $0.026 per call. The next levers target output tokens: effort, output shape, and fewer calls.
+3. **The model is the last thing to touch**, not the first. Switching to a cheaper tier before caching would have saved less and risked quality.
+
+Sanity-check any estimate against the real bill. Single-turn estimates routinely miss how history grows in multi-turn conversations.
+
+## The levers, in order
+
+<Diagram
+  caption="Apply free wins first and keep them on; then trade-offs, one at a time, against the eval."
+  chart={`
+flowchart TD
+  A[Profile tokens and seconds per traffic class] --> B[Prompt caching]
+  B --> C[Trim input]
+  C --> D[Shape output]
+  D --> E[Batch what nobody waits for]
+  E --> F[Effort sweep]
+  F --> G[Fewer calls per task]
+  G --> H[Model tier or routing]
+`}
+/>
+
+### Free wins
+
+**1. Prompt caching.** Static content first (tools, then system prompt, then stable context), volatile content last, a breakpoint at the end of the static part, and automatic caching for the growing conversation tail. A cache read skips reprocessing the prefix, so it cuts **TTFT** as well as cost; on a long prefix that's often the more visible benefit. Verify from `usage`, not from code review: on a warm loop, `cache_read_input_tokens` should dominate. The usual silent breakers are a timestamp in the system prompt, unsorted JSON in tool definitions, per-user data above the breakpoint, changing tool sets, and switching models or top-level effort mid-conversation. *Prompt caching, modular prompts & Skills* covers the mechanics; here the point is that this lever comes first and stays on.
+
+**2. Trim input.** Send what the task needs; let the model fetch the rest.
+
+- **Tool results**: filter at the source. A tool that returns 50KB of JSON when the model needs three fields costs tokens on every later call of the loop, because results accumulate in history.
+- **Tool definitions**: if schemas run past roughly 10K tokens (MCP servers get there fast), tool search with `defer_loading` loads definitions only when needed. Below that, the search step is overhead.
+- **Reference documents**: a manual pasted into every request can move behind a tool or a Skill, unless most calls need most of it, in which case it's cheaper to leave it in the cached prefix.
+- **Images**: they're tokenized by pixel area, so downscale to the resolution the task needs.
+- **Prompt text**: prompts written for older models often over-instruct newer ones, which then do more work than needed. Audit for redundant emphasis and restated tool documentation.
+
+A smaller prompt isn't automatically a cheaper *task*: the model may spend extra turns fetching what it used to read inline. Validate on the eval.
+
+**3. Shape output.** Output tokens cost five times input on current models and are generated one at a time, so they dominate both cost and time to finish once caching is on.
+
+- **Specify the output shape**, ideally with an example. Put what the user acts on first.
+- **Use structured outputs** where a free-text answer would come with a preamble.
+- **No commentary between tool calls** when nobody reads it (test this: commentary sometimes helps long tasks stay on track).
+- **`max_tokens` is a backstop, not a tuning knob.** The model never sees it. Hitting it cuts the answer off, and a cut-off answer is a failed attempt you still pay for. Set it generously and shorten output through the prompt and effort instead.
+
+**4. Batch what nobody is waiting for.** The Message Batches API takes **50% off every token**, and the discount stacks with cache pricing. Results arrive asynchronously within 24 hours, with no latency SLA. Ideal for nightly scoring, eval runs, backfills and bulk classification. Batch requests are single-shot (no mid-batch tool loop), fast mode isn't available with batches, and Managed Agents sessions have no batch mode.
+
+### Trade-offs
+
+From here on, every lever changes what the model can do. Sweep each on the eval, one at a time.
+
+**5. Effort before model.** `output_config.effort` (low → max) scales how much the model thinks and how many tool calls it makes, without changing the model. Anthropic's published runs found research and knowledge work nearly flat across effort levels (lower effort gave up little accuracy for a large saving) while long-horizon coding showed a real trade-off. Your workload's curve is the only one that counts. Defaults differ by model (Opus 5.5 defaults to medium, Sonnet 5.5 to high), so set effort explicitly and re-sweep after a model change. Where turns differ in difficulty, a per-message effort setting raises effort only where needed without breaking the cached prefix. A related pattern: run everything at low effort and re-run only the failures at higher effort, when you have a cheap failure signal (tests, a validator).
+
+**6. Fewer calls per task.** In an agent, each call pays its own TTFT and re-reads the context. Prefetch what the application already knows (run the predictable first lookups before the first model call). Let tools return more per call (accept several IDs, bigger pages). Move deterministic steps (format conversion, arithmetic, a lookup by key) into code. **Programmatic tool calling** lets the model write one script that makes a chain of tool calls, so intermediate results never enter its context; Anthropic's docs report 24% fewer input tokens on agentic search benchmarks with a higher score.
+
+**7. Model tier and routing.** Price candidates in **cost per completed task on your traffic**, including a larger model at lower effort: per-token price lists don't predict the ranking, because a stronger model can finish in fewer turns. Compare on the hardest tenth of the workload, where the cheap model's failures and retries live. Route **per traffic class or per conversation**, never mid-conversation: caches are per model, so a switch starts the cache over, and for many model pairs the earlier model's thinking can't be carried across.
+
+<Callout type="warn" title="Before you build a cascade">
+Cheap-model-first cascades (try Haiku, escalate to Opus on low confidence) look attractive on paper. In practice: the escalation decision needs a reliable signal, which the cheap model often lacks; escalated requests pay for both attempts and start with a cold cache on the second model; and the added latency lands exactly on the hard cases. Anthropic's measurements found that an advisor setup (a cheap executor consulting a frontier model) landed roughly on the executor's own effort curve, and that orchestrator-worker splits paid off only when there was bulk, parallelizable work to hand off. **Try the strongest model at lower effort first**, then consider separate routes by traffic class (a dedicated classification endpoint on Haiku 5.5, say), validated on the eval.
+</Callout>
+
+**8. Thinking.** On models that can disable thinking, turning it off is the steepest capability trade. Opus 5.5 and Fable 5.2 can't disable it, so effort is the main control over thinking spend there. Watch output tokens either way: some models move reasoning into the visible reply.
+
+**9. Budgets that cap the damage.** Task budgets (beta) give the model an advisory token budget it can see and pace itself against. A Managed Agents session budget is a hard dollar stop. A workspace spend limit is the final backstop. These bound runaway costs rather than lowering typical ones.
+
+### Latency-specific levers
+
+Some levers change time without changing cost, or buy time with money:
+
+| Lever | What it moves | Cost effect | Watch out |
+|---|---|---|---|
+| **Streaming** | Perceived wait: users read from the first visible token | None | Doesn't shorten the task; essential for chat UIs |
+| **Parallel tool execution** | Time between calls | None | The model may request several tools in one turn; you only gain if your code runs them concurrently and returns all results in one message |
+| **Parallel subagents** | Independent subtasks run side by side | Usually higher (each reads its own context) | Requests sent at the same moment don't share a fresh cache |
+| **Fast mode** (`speed: "fast"`) | Up to about 2.5× output speed, same model | Premium: Opus 5.5 at $8/$40 per MTok vs $4/$20 | Not with batches; check availability per model and platform |
+| **Compaction off the user's path** | Removes the turn that waits for a summary | Neutral | On-demand compaction in the background, where available |
+| **Hedged requests** | The slow tail caused by sampling variance or stalls | A second attempt for each task that reaches the deadline | Only for operations safe to run twice |
+
+<ExamTip>
+Latency questions often hide which wait matters. "Users stare at a blank panel for 12 seconds before a long answer appears" → **streaming** (and maybe the thinking display), because the problem is perceived latency. "TTFT is high on every request, and each request carries a large static system prompt" → **prompt caching**. "A nightly job over 50,000 records" → **Batches**, not fast mode or parallel streaming. "p99 breaches the SLA, p50 is fine" → find out **why the slow tasks are slow** before choosing a lever.
+</ExamTip>
+
+## Latency anatomy of an agent
+
+Apply the time equation to the copilot above, with illustrative numbers from a latency log: 5 calls × 1.5 s TTFT, 4,000 output tokens at 100 tokens per second, and 1 second of tool time per call:
+
+> 5 × 1.5 s + 4,000 ÷ 100 + 5 × 1 s = 7.5 + 40 + 5 ≈ **52 s**
+
+Output generation dominates, so the levers that matter are fewer output tokens (effort, output shape), faster output (fast mode, a faster model), and fewer calls. Caching would trim the 7.5 seconds of TTFT; it wouldn't touch the 40.
+
+For many agents the picture is different: lots of short calls and slow tools. Then **calls × TTFT** and **time outside the model** dominate, and the levers are fewer round trips (prefetching, programmatic tool calling, batching lookups) and concurrency (parallel tool execution, subagents). The equation tells you which term to attack; a fitted line of call duration against output tokens across your logs gives you the intercept (fixed time per call) and the slope (seconds per output token) for your actual workload.
+
+### Percentiles need different levers
+
+- **p50 (the typical wait)** is usually round trips and tokens on an ordinary task: fewer calls, less output, lower effort.
+- **p90/p99 (the tail)** has one of three causes. **Long work**: the slow tasks are simply heavier, so shorten every task or bound the longest. **Sampling variance**: the same task is fast one time and slow the next, so a hedged request helps. **Stalls outside generation**: a cold cache after a quiet period, a compaction turn, a 429 retry, a slow tool. Attack the stall directly: pre-warm, move compaction off the path, add tool timeouts, keep rate-limit headroom.
+
+A percentile needs data: roughly ten tasks beyond it, so about 100 tasks for p90 and 1,000 for p99. A p99 from an eval of 50 cases is noise. *Production reliability patterns* covers the accuracy-latency trade-off table and how to justify a configuration choice.
+
+## Validating changes honestly
+
+Every lever, free wins included, needs evidence that quality held and cost or time fell. The discipline:
+
+- **One lever per change**, so effects can be attributed and reverted.
+- **Read quality and cost together.** A lever that saves money and costs accuracy isn't an optimization. Revert it and record why.
+- **Warm the cache before measuring.** A caching change measured cold looks like a regression, because the first request pays the 1.25× write.
+- **Compare in the same run.** Service speed drifts by the hour. Interleave the old and new configurations on the same tasks from the same client, and never compare against last week's numbers. Keep retries out of latency comparisons.
+- **Repeat until the decision clears the noise.** For a production cutover, Anthropic's guidance is around fifty cases and at least five trials per configuration. A smaller eval is fine for per-lever decisions when trials are repeated.
+- **Plot score against cost per task and take the Pareto frontier.** The decision is the cheapest configuration that clears the quality floor and the latency SLO. Write it down, with the trigger for revisiting it.
+
+<ExamTip>
+"After enabling a new feature, the monthly bill jumped 60% while traffic was flat." First checks: **the cache hit rate** (did the feature add something dynamic to the prefix, reorder tools, or switch models mid-conversation?) and **output and thinking tokens** (did the feature raise effort or add a reasoning step?). Distractors: move to a cheaper model immediately, cut `max_tokens` (truncates answers, saves little), or move everything to Batches (breaks the interactive path).
+</ExamTip>
+
+<KeyTakeaways>
+- Optimize cost and time **per completed task**, per traffic class. Log the four `usage` meters, model, route and timing for every call.
+- Order matters: caching → trim input → shape output → batch what nobody waits for → effort → fewer calls → model tier. Free wins first and permanently; trade-offs one at a time against the eval.
+- Cache reads cost 0.05× input on Opus 5.5 and Sonnet 5.5 (0.025× on Fable 5.2, 0.1× on Haiku 5.5); writes cost 1.25× (5-minute) or 2× (1-hour). Batches take 50% off everything, stacking with cache pricing.
+- After caching, output tokens usually dominate both cost and time. Effort and output shape are the next levers; `max_tokens` is a backstop, not a lever.
+- Sweep effort before switching models. Route per conversation or traffic class, never mid-conversation; try the strongest model at lower effort before building a cascade.
+- task time ≈ calls × TTFT + output ÷ speed + outside time. Streaming fixes perceived latency; parallel tool execution and fewer round trips fix agent latency; fast mode buys speed with dollars.
+- p50 and p99 respond to different levers. Find out why the slow tasks are slow first.
+</KeyTakeaways>
+
+<QuizSet>
+
+<Quiz
+  scenario="A contract-analysis assistant sends a 9,000-token system prompt with legal guidelines on every request, followed by a short user question. Time to first token averages 3.5 seconds and costs are over budget. Answer quality is good."
+  question="What's the first change to make?"
+  options={[
+    { text: "Switch to Haiku 5.5, which is cheaper and faster and handles short legal questions perfectly well.", why: "A model switch is the riskiest lever and needs an eval. It's a trade-off; a free win is available." },
+    { text: "Shorten the guidelines to 3,000 tokens, keeping only the rules that come up most often.", why: "Removing content risks quality, and the stable prompt can be made cheap without losing anything." },
+    { text: "Put the static guidelines first, add a cache breakpoint after them, and verify cache reads.", correct: true, why: "A stable prefix re-sent every request is the textbook caching case: reads cost a small fraction of input and skip reprocessing the prefix, cutting both cost and TTFT. Check cache_read_input_tokens on repeat requests." },
+    { text: "Move the workload to the Message Batches API, which halves the price of every request.", why: "Users are waiting interactively. Batches has no latency SLA." },
+  ]}
+/>
+
+<Quiz
+  scenario="Your agent's cost profile after enabling caching: cache reads are 85% of input tokens, and output tokens (mostly thinking) account for 70% of spend. The workload is research-style question answering, currently at effort 'high' on Opus 5.5."
+  question="Which lever should you try next?"
+  options={[
+    { text: "An effort sweep (high, medium, low) on the eval, comparing quality and cost per task.", correct: true, why: "Output and thinking dominate, and effort is the direct control. Research-style work often shows a flat quality curve across effort levels, so a lower level may hold quality for much less." },
+    { text: "Lower max_tokens to 1,000, which caps how many tokens the model can spend thinking.", why: "max_tokens is a backstop: hitting it truncates the answer, and you still pay for the failed attempt." },
+    { text: "Add a second cache breakpoint later in the prompt to push the cache-read share higher.", why: "Caching is already working well (85% reads). The remaining spend is output." },
+    { text: "Route easy questions to Haiku 5.5 mid-conversation, chosen by a difficulty classifier.", why: "Mid-conversation switches restart the cache. And effort on the current model should be swept before adding a router." },
+  ]}
+/>
+
+<Quiz
+  question="A customer-support chat shows long answers only after generation completes, about 14 seconds. The team wants users to feel the assistant is faster without lowering quality. What's the best first step?"
+  options={[
+    { text: "Enable fast mode on every request so the full answer is generated sooner.", why: "It may shorten generation, at premium prices. It doesn't address the blank wait as directly as streaming, which adds no cost." },
+    { text: "Stream the response so users see text from the first token onward.", correct: true, why: "The complaint is perceived latency. Streaming lets users start reading almost immediately, at no extra cost and with no quality change." },
+    { text: "Lower effort to low on every request, since support answers rarely need deep reasoning.", why: "That can cut time, but it's a capability trade-off requiring an eval, and it doesn't address the blank screen as directly." },
+    { text: "Send long answers through the Batches API, which frees capacity for short ones.", why: "Batches is for work nobody is waiting on; results could take hours." },
+  ]}
+/>
+
+<Quiz
+  scenario="An agent makes 9 model calls per task. Logs show each call spends 1.2 s before the first token, generates about 150 tokens, and between calls waits 2–3 seconds on three independent read-only lookups that run one after another."
+  question="Which change most directly reduces task time?"
+  options={[
+    { text: "Fast mode, which speeds up output generation on every one of the nine calls.", why: "Output is only about 150 tokens per call. Generation isn't the dominant term." },
+    { text: "Switch to a larger model, which would likely need fewer turns to finish the task.", why: "Possibly, but speculative and costly. The logs point at a clear, cheaper fix." },
+    { text: "Raise max_tokens so each call can do more work and fewer calls are needed.", why: "The cap isn't binding at 150 tokens; it changes nothing." },
+    { text: "Run the independent lookups concurrently, and cut round trips with prefetching.", correct: true, why: "Calls × TTFT and time outside the model dominate. Concurrent tool execution and fewer round trips (prefetching predictable lookups, or programmatic tool calling for the chain) attack exactly those terms." },
+  ]}
+/>
+
+<Quiz
+  scenario="A team proposes a cascade: every request first goes to Haiku 5.5; if Haiku's self-reported confidence is below 0.8, the conversation continues on Opus 5.5. They expect a 70% cost reduction."
+  question="What's the strongest objection?"
+  options={[
+    { text: "Haiku 5.5 can't emit a structured confidence score, so the gate would have to parse free text.", why: "Not the issue: however the score is formatted, self-reported confidence is a weak signal. The objection is about the design's economics and reliability." },
+    { text: "Confidence is a weak gate, escalations pay twice on a cold cache, and Opus at low effort is untested.", correct: true, why: "Cascades depend on a reliable gate, forfeit cache reuse when switching, and add latency to hard cases. Measure Opus at lower effort and per-route tiering against the eval first." },
+    { text: "Cascades breach the API terms, which forbid moving one conversation across model tiers.", why: "Nothing prohibits them; they're just often less efficient than expected." },
+    { text: "Opus 5.5 can't continue a conversation whose earlier assistant turns came from Haiku 5.5.", why: "Any model can read prior text turns. The problems are the gate, the cache and the cost of double attempts." },
+  ]}
+/>
+
+</QuizSet>

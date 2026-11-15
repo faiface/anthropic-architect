@@ -1,0 +1,295 @@
+Customers rarely arrive asking for an orchestrator-workers system with contextual retrieval. They arrive with "our support team is drowning", "contract review takes three weeks", or "we want to use AI in claims". The architect's job is to turn that into a system where every piece of work goes to the worker best suited to it, wired together so it can be measured and improved.
+
+This lesson is about that translation: framing the business problem, decomposing it into Claude work, system work and human work, laying out the end-to-end flow including the feedback loops, choosing a reference architecture, and tying the result to business value the sponsor can measure. It covers blueprint objectives 1.1, 1.2, 1.5 and 1.6. The previous lesson gave you the patterns. This one is about deciding where they go.
+
+<Callout type="mental">
+**Design from the job outward, and give each unit of work to the cheapest worker that can do it reliably.** Deterministic code takes anything that must be exact, transactional or reproducible. Claude takes language, judgment against clear criteria, and synthesis. Humans take accountability, irreversible decisions and genuine ambiguity. The architecture is the plumbing between those three workers, **plus the feedback loop that makes the system better every week.**
+</Callout>
+
+## Step 1: Frame the problem before designing anything
+
+A vague goal produces a vague system. Before drawing boxes, pin down the frame. *Discovery & requirements* covers how to get these answers from stakeholders. Here is what the design needs from discovery:
+
+| Element | Question | Example (support team) |
+|---|---|---|
+| **Job to be done** | What outcome does the business need, in its own words? | Resolve customer tickets faster without hurting satisfaction |
+| **Users** | Who uses the output, and who is affected by it? | Support agents (internal), customers (external) |
+| **Inputs** | What arrives, in what form, from where? | Emails and web-form tickets, English and German, some with screenshots |
+| **Outputs** | What must the system produce, and where does it go? | Draft replies in the helpdesk, tags, refund proposals |
+| **Success metrics** | How will the business judge it? | Average handle time (AHT) down 30%, CSAT not lower, reopen rate not higher |
+| **Quality bar** | What error rate is tolerable, and which errors are unacceptable? | Draft quality can vary; no wrong refunds, no leaked account data |
+| **Constraints** | Latency, cost, compliance, data access, platform | Drafts ready before an agent opens the ticket; GDPR; existing AWS estate |
+| **Volume** | How many, how spiky? | 30,000 tickets/month; Monday peaks at 3× average |
+| **Current process and cost** | What happens today, and what does it cost? | 14 minutes average handle time; 40 agents |
+
+Two items deserve emphasis. **Success metrics must be business metrics**, not model metrics. "92% accuracy" means nothing to a sponsor until it's connected to handle time, revenue, risk or cost. And **the quality bar must distinguish kinds of errors**. A slightly awkward draft that an agent fixes is cheap. A refund paid to the wrong account is not. That distinction drives where humans sit in the design.
+
+## Step 2: Decompose the work
+
+Take the job and break it into units of work. Then assign each unit to a worker by asking what the unit actually requires.
+
+<Compare>
+  <Option title="Claude work" verdict="good">
+    Reading and writing language; extracting structure from messy input; classifying and judging **against explicit criteria**; summarizing and synthesizing across sources; drafting; planning steps in open-ended tasks. Tolerates a small, measurable error rate, or has a downstream check.
+  </Option>
+  <Option title="Existing-systems work" verdict="neutral">
+    Arithmetic, pricing, eligibility rules, date math; reading and writing **systems of record**; transactions and other side effects; enforcing permissions and invariants; anything that must be exactly reproducible or auditable line by line. Usually already exists in the client's estate: reuse it.
+  </Option>
+  <Option title="Human work" verdict="neutral">
+    Decisions with **accountability** attached (legal, financial, medical, HR); **irreversible** or high-cost actions; genuinely ambiguous cases; exceptions to policy; relationship moments. Also the source of corrections that improve the system.
+  </Option>
+</Compare>
+
+The four properties of generative AI from *How Claude sees the world* make a practical checklist when you're unsure where a unit belongs:
+
+| Property | Design question for each unit of work | If it's a problem |
+|---|---|---|
+| **Next token prediction** | Does this unit need an exact, reproducible answer, or is a plausible, checkable one acceptable? | Move it to code, or add a deterministic check after Claude. |
+| **Knowledge** | Does it depend on private, current or fast-changing facts? | Supply them through retrieval or live system calls, never from the model's memory. |
+| **Working memory** | Does it need more context than fits well, or state that persists across sessions? | Use retrieval, structured state in a database, or decomposition into smaller calls. |
+| **Steerability** | Can you state the criteria clearly enough that the model, and an evaluator, can apply them? | Write explicit criteria and examples. If you can't, the unit isn't ready to automate; keep a human on it. |
+
+### Decomposition techniques
+
+How you break the work down shapes the architecture. Four techniques cover most cases:
+
+| Technique | Idea | Maps to | Example |
+|---|---|---|---|
+| **Task breakdown** | Split by function: the distinct jobs inside the process | Separate components; routing between them | Support: classify, gather context, draft, decide remedies, send |
+| **Pipeline** | Ordered stages, each transforming the previous output | Prompt chaining with gates; mixed LLM and code stages | Claims intake: parse, extract, validate, enrich, route |
+| **Divide and conquer** | Split the *input* into independent parts, process each, merge | Parallelization (sectioning), map-reduce, batches | Review a 300-page data room document by document, then aggregate findings |
+| **Hierarchical planning** | Break a goal into subgoals at runtime, recursively if needed | Orchestrator-workers, agents | "Assess this acquisition target": the subareas depend on the company |
+
+The first three produce **workflows**: you know the structure in advance. Only hierarchical planning hands structure to the model, which is why it's the costliest and least predictable. Push as much of the problem as you can into the first three.
+
+Three rules fall out of the decomposition and recur on the exam:
+
+- **Never make Claude do arithmetic or transactions** that a system can do exactly. Claude can decide *that* a customer may be due a credit and explain it. The billing system computes the amount and issues it.
+- **Keep humans on irreversible, high-consequence decisions**, at least until data shows the automated path is safe, and even then keep sampling audits.
+- **Enforce invariants in code.** "Refunds only for verified customers" is a precondition in the refund tool, not a sentence in the prompt.
+
+<ExamTip>
+Solution-design questions reward a recognizable shape: **Claude for language and judgment, deterministic systems for calculations, transactions and records, humans for irreversible or accountable decisions.** Be suspicious of options where the LLM computes totals, issues payments, updates the system of record without a check, or makes the final call on a loan, claim denial or termination. Equally, be suspicious of options that keep a human on every low-risk step: that throws away the value.
+</ExamTip>
+
+## Step 3: Design end to end, including the loop back
+
+An LLM component doesn't stand alone. It needs inputs normalized, context assembled, outputs validated, actions controlled and, most often forgotten, a **feedback loop** that turns production experience into improvements.
+
+<Diagram
+  caption="A reference end-to-end architecture. The bottom loop is what turns a launch into a system that improves."
+  chart={`
+flowchart TD
+  IN["Inputs: email, chat, documents, events"] --> NORM["Intake and normalization (code)"]
+  NORM --> SCR["Input screening"]
+  SCR --> CTX["Context assembly: retrieval, live system data"]
+  CTX --> LLM["Claude: single call, workflow or agent"]
+  LLM --> VAL["Validation: schema, business rules (code)"]
+  VAL --> GATE{"Risk gate"}
+  GATE -->|"low risk"| ACT["Action or output to systems and users"]
+  GATE -->|"high risk"| HUM["Human review"]
+  HUM --> ACT
+  ACT --> LOG["Logs, traces, outcomes"]
+  HUM -.->|"corrections"| FB["Feedback store"]
+  ACT -.->|"user ratings, reopens"| FB
+  LOG -.->|"sampled for grading"| FB
+  FB -.->|"evals, examples, retrieval fixes, prompt changes"| CTX
+  FB -.-> LLM
+`}
+/>
+
+Walk the stages:
+
+1. **Input:** where work arrives. Normalize formats in code (extract text from email, attach the customer ID, detect language) so Claude receives clean, consistent input.
+2. **Processing:** screening (injection, abuse, PII where needed), then **context assembly** by code: retrieval for knowledge, live calls for state, customer data from the CRM. Then the Claude component itself, using whichever pattern fits.
+3. **Output:** validate before anything leaves. Schema validity, then business rules (amounts within policy, required fields present). A **risk gate** sends high-impact or low-confidence outputs to humans and lets the rest through.
+4. **Feedback loops:** capture what happened and feed it back. This is what separates a demo from a product.
+
+| Feedback signal | Captured from | What it improves | Cadence |
+|---|---|---|---|
+| **Human corrections** (edits to drafts, overturned decisions) | Review UI, as diffs with reasons | New eval cases; better few-shot examples; prompt fixes | Continuous capture, weekly review |
+| **User outcomes** (thumbs, reopens, escalations, CSAT) | Product analytics, helpdesk | Detects quality drift; prioritizes failure categories | Dashboards, alerts |
+| **Sampled grading** (LLM judge or human on a sample of production traffic) | Logs and traces | Online quality metrics; regression detection | Daily or weekly |
+| **Retrieval misses** ("not found" answers, uncited claims) | Answer logs | Content backlog; chunking and index fixes | Weekly |
+| **Cost and latency** (tokens, cache hit rate, p95) | Usage telemetry | Caching, model tiering, effort settings | Continuous |
+
+Every improvement driven by the loop goes through the same gate: **change, run the evals, compare, ship or revert** (*Evals: success criteria to test suite*). And the loop itself needs governance: corrections can carry personal data, and a few reviewers' habits can bias the examples. Decide who curates what flows back.
+
+## Step 4: Start from a reference architecture
+
+Most enterprise use cases fall into a handful of shapes. Recognizing the shape gets you most of the architecture and, just as useful, its typical risks.
+
+| Problem shape | Core components | Usual pattern | Key risks |
+|---|---|---|---|
+| **Conversational assistant / copilot** | Chat UI, system prompt and policies, retrieval, a few tools, conversation state, escalation path | Augmented LLM; routing for distinct intents; agent for multi-step tasks | Scope creep, hallucinated policy, prompt injection, long-session context degradation |
+| **Document processing / extraction pipeline** | Ingestion, parsing (or Claude reading PDFs), structured extraction, validation, review queue, system-of-record write | Prompt chaining with gates; parallelization over documents; Batches API for volume | Silent extraction errors, fabricated values for missing fields, layout edge cases |
+| **RAG knowledge assistant** | Indexing pipeline, hybrid retrieval with ACL filters, reranking, cited answers | Augmented LLM (single-shot or agentic retrieval) | Retrieval misses, stale index, permission leaks, uncited answers |
+| **Autonomous / background agent** | Trigger (schedule or event), sandboxed environment, scoped tools, budgets, approvals, reporting | Agent, or orchestrator-workers | Runaway cost, unsafe actions, silent failures, low debuggability |
+| **Classification / routing at scale** | Queue, small fast model, structured output, confidence routing, audit sampling | Single call per item; routing; Batches API when latency allows | Label drift, class imbalance, unmonitored error rates |
+| **Coding agent** | Repository access, agentic search, edit and test tools, CI, human code review | Agent with environment feedback (tests) | Plausible but wrong changes, scope creep in diffs, secrets exposure |
+
+Two cross-cutting checks apply to every shape:
+
+- **Live state replaces retrieval** whenever the data changes faster than an index refreshes: balances, stock, statuses. If a design indexes operational state, flag it (*Retrieval strategies for real data*).
+- **The entry point follows the users.** A copilot for knowledge workers may be best delivered through Claude apps with connectors and Skills rather than a custom UI. A pipeline belongs in your backend on the API. Developers already live in Claude Code (*Models, thinking & platforms*).
+
+## Step 5: Tie the architecture to business value
+
+Blueprint objective 1.6 names five value pillars. Each one implies different metrics and different architectural priorities:
+
+| Pillar | What the business wants | Metrics | Architectural lever |
+|---|---|---|---|
+| **Efficiency** | The same work with less effort or time | Handle time, cycle time, touches per case | Automate the high-volume, low-risk units; keep humans on the rest |
+| **Productivity** | More output per person | Cases per agent per day, drafts accepted | Copilot patterns: Claude drafts, humans approve and edit |
+| **Cost** | A lower cost per unit of work | Cost per completed task (LLM + infrastructure + human time) | Caching, model tiering, Batches for offline work, avoiding agents where workflows suffice |
+| **Transformation** | Things that weren't possible before | New products, coverage (every contract reviewed, not 10%), speed to market | Scale through parallelization and batch; quality through evals |
+| **Performance SLAs** | Predictable speed, availability and quality | Latency percentiles, uptime, quality floors | Pattern choice (workflows have tighter tails), streaming, fallbacks, capacity planning |
+
+Present value as **cost per completed task against the current process**, not cost per API call. A design with an expensive model and a 90% first-pass acceptance rate can beat a cheap one that people redo half the time.
+
+### Writing SLAs for an LLM system
+
+Traditional SLAs cover latency and availability. LLM systems need a third dimension, **quality**, measured statistically:
+
+| SLA dimension | How to state it | How to measure it |
+|---|---|---|
+| **Latency** | Percentiles per route: "p95 time to first token under 2 s" for chat; "p95 draft ready within 60 s of ticket arrival" for async work | Per-request telemetry, by route |
+| **Availability** | Percentage of requests served, including what "served" means in degraded mode | Uptime, error rates, fallback activations |
+| **Quality floor** | "At least 90% of sampled drafts rated usable as-is or with minor edits"; "routing accuracy at least 95% on the eval set"; "zero refunds without policy-engine approval" | Eval suite before release; sampled grading in production |
+| **Cost ceiling** | Cost per completed task, or monthly budget per route | Usage and cost telemetry |
+
+State quality floors as **rates over samples**, because a non-deterministic system can't promise that every output is perfect. Separate **invariants** (which must hold always and are enforced in code, like "no refund without approval") from **statistical targets** (like draft acceptance rates). And design **degraded modes** into the availability story: if the Claude API is slow or unavailable, tickets flow to humans exactly as they did before launch.
+
+<ExamTip>
+When a question asks how to "guarantee" a quality outcome, separate the two kinds. Hard guarantees (never exceed a refund limit, never expose another customer's data) come from **deterministic controls**. Quality targets (draft accuracy, groundedness) are **statistical SLOs measured by evals and production sampling**. An answer that promises "100% accuracy through better prompting" is wrong, and so is one that has no quality metric in the SLA at all.
+</ExamTip>
+
+## Step 6: Draw explicit boundaries
+
+Every design should say what the system **won't** do. Explicit scope boundaries set stakeholder expectations, simplify guardrails (an assistant that never changes account ownership doesn't need that tool), and keep the eval suite finite. Typical boundary statements:
+
+- "The assistant drafts replies; in phase 1, agents send every reply."
+- "Refund proposals above €200, and all account closures, go to a human."
+- "Launch languages: English and German. Other languages route to the existing queue."
+- "No legal, tax or medical advice; such questions are escalated with a standard response."
+
+Write boundaries down alongside the assumptions they rest on, and revisit them with data. Phase 2 might auto-send replies in two low-risk categories once six weeks of evals and review data support it. That's how scope expands safely: by evidence, not by enthusiasm.
+
+## Worked example: "reduce support handling time"
+
+A B2B software company handles 30,000 tickets a month. Average handle time is 14 minutes. The VP of Support wants it cut by 30% with no drop in CSAT. Data lives in a helpdesk, a CRM, a billing system and a knowledge base of 2,000 articles. The company is on AWS and serves EU customers.
+
+**Decomposition.** Walk through what an agent does with a ticket today and assign each step:
+
+| Step today | Worker | Why |
+|---|---|---|
+| Read the ticket, work out product and intent | **Claude** (Haiku 5.5 classifier) | Language understanding at high volume; narrow task |
+| Look up the account, plan, recent tickets, open incidents | **Code** | Deterministic fetches from CRM and status page; no judgment needed |
+| Check whether an active incident explains the issue | **Code** (live status API) | Live state: never from an index |
+| Find relevant help articles | **Retrieval** (hybrid RAG) + Claude | Unstructured knowledge; citations so agents can verify |
+| Draft the reply | **Claude** (Opus 5.5) | Synthesis and tone; cited against articles |
+| Decide on credits or refunds | **Code** (policy engine) proposes; **human** approves above threshold | Eligibility and amounts are rules; money movement needs accountability |
+| Review and send | **Human agent** (phase 1) | Accountability while quality data accumulates |
+| Tag, set status, close | **Code**, from the classifier's structured output | Deterministic writes to the helpdesk |
+
+**Architecture.** A **workflow**, not an agent. The steps are known, the volume is high, and latency and cost need to be predictable. Routing at the front, a chain behind it, a deterministic policy engine for money, and humans at the send step.
+
+<Diagram
+  caption="The support design: routing plus a chain, with code for data and money and humans at the send step."
+  chart={`
+flowchart TD
+  T[New ticket] --> C["Classify intent and product (Haiku)"]
+  C --> D["Fetch account, plan, history, incidents (code)"]
+  D --> R["Retrieve help articles (hybrid RAG)"]
+  R --> W["Draft reply with citations (Opus)"]
+  D --> P["Policy engine: eligible credit? (code)"]
+  W --> Q["Agent review in helpdesk"]
+  P --> Q
+  Q -->|"send, edit or reject"| S[Customer]
+  Q -.->|"edits and reasons"| F["Feedback store: evals and examples"]
+`}
+/>
+
+**Value and cost.** Agents start from a researched, cited draft, plus a credit proposal where one applies, instead of a blank screen. The target is to cut handle time from 14 to under 10 minutes. A rough cost model per ticket (illustrative list prices; check current pricing): the drafting call reads an 8K-token cached policy prefix (on Opus 5.5 cache reads cost $0.20 per million tokens, so about $0.002) plus about 10K tokens of ticket, account context and articles at $4 per million (about $0.04), and writes about 600 output tokens at $20 per million (about $0.012). Adding the Haiku classifier and embedding costs, that's roughly **$0.06 per ticket, or about $1,800 a month** at 30,000 tickets, against the agent time saved. The sponsor sees cost per resolved ticket falling, not an API bill.
+
+**SLAs.** p95 draft ready within 60 seconds of ticket arrival (async, so no streaming needed). At least 85% of sampled drafts rated "send as-is or minor edit" in weekly grading. Zero credits issued without policy-engine approval (an invariant, enforced in code). If the Claude API is unavailable, tickets are handled manually as today.
+
+**Boundaries.** No auto-send in phase 1. No account changes. English and German only. Security incidents and legal threats route straight to senior staff without a draft.
+
+**Feedback.** Every agent edit is stored as a diff with a reason code. Weekly, the team reviews the most common edit categories, adds failing cases to the eval set, and updates prompts, examples or help articles, each change gated by the evals. After six weeks, categories with a 95%+ "send as-is" rate become candidates for auto-send with sampling audits.
+
+Notice what the design avoids: an autonomous agent that "handles tickets end to end", Claude computing refund amounts, a vector index of account data, and a launch without a quality metric.
+
+<ExamTip>
+Scenario stems often describe a business goal and ask for the "best initial architecture". The winning answer usually: decomposes the work explicitly; uses a **workflow** where steps are known; delegates calculations, records and transactions to **existing systems**; keeps **humans on irreversible or accountable** steps; reads **live state** instead of indexing it; and defines **measurable success criteria** before building. Answers that start with "deploy an autonomous agent with access to all systems" or "fine-tune a model on historical tickets" rarely win.
+</ExamTip>
+
+<KeyTakeaways>
+- Frame the problem before designing: job to be done, users, inputs and outputs, business success metrics, the quality bar by error type, constraints and volume.
+- Decompose the work and assign each unit: Claude for language and judgment, existing systems for exactness, records and transactions, humans for accountability and irreversible decisions.
+- Use the four properties (next token prediction, knowledge, working memory, steerability) as a checklist for where each unit belongs.
+- Prefer decompositions with known structure (task breakdown, pipelines, divide and conquer). Hand structure to the model (hierarchical planning) only when the problem demands it.
+- Design end to end: input, processing, validation, risk-gated output, and feedback loops from corrections, outcomes and sampled grading, with every change gated by evals.
+- Start from a reference architecture for the problem shape, and replace retrieval with live calls for changing state.
+- Tie the design to value pillars with cost per completed task. Write SLAs with latency percentiles, availability including degraded modes, and statistical quality floors, separating invariants from targets.
+- State explicit scope boundaries and expand them with evidence.
+</KeyTakeaways>
+
+<QuizSet>
+
+<Quiz
+  scenario="A bank wants Claude to help process small-business loan applications. Applications include financial statements; the bank's credit policy defines ratios and thresholds; final credit decisions carry regulatory accountability."
+  question="Which division of work is most appropriate?"
+  options={[
+    { text: "Claude extracts figures and computes the ratios, then auto-approves applications below a size cap.", why: "Ratio math belongs in code, and credit decisions carry accountability. Even small approvals shouldn't rest on LLM arithmetic and judgment alone." },
+    { text: "Claude extracts figures and drafts a memo, a rules engine checks policy, an officer decides.", correct: true, why: "Each unit goes to the right worker: Claude for extraction (validated against totals in code) and synthesis, deterministic systems for ratios and policy checks, a human for the accountable decision." },
+    { text: "A human does all the work, with Claude available as a general chat assistant on the side.", why: "Safe, but it leaves most of the value unclaimed: extraction and memo drafting are good Claude work with checks in place." },
+    { text: "An autonomous agent with core-banking access handles each application, escalating when unsure.", why: "Self-reported uncertainty isn't a reliable gate, and an agent with write access to core banking for an accountable decision violates least privilege." },
+  ]}
+/>
+
+<Quiz
+  scenario="An SLA draft for a document-extraction service says: '100% of extracted invoice totals will be correct, achieved through careful prompt engineering and the most capable model.'"
+  question="How should the architect revise it?"
+  options={[
+    { text: "Keep the target, but add a second Claude call that double-checks every extracted total.", why: "Two probabilistic checks still don't make a guarantee, and the real fix (checking totals against line items in code) is cheaper." },
+    { text: "Drop quality from the SLA and commit only to latency and availability, which are measurable.", why: "Quality is the point of the service. Leaving it out means nobody can tell when it degrades." },
+    { text: "Raise effort to max and promise 99.9% accuracy, a realistic figure for the strongest model.", why: "Still an unmeasured promise made through prompting, with no deterministic control." },
+    { text: "Enforce in code that totals reconcile with line items, and add a measured accuracy target.", correct: true, why: "Guarantees come from deterministic controls (mismatches go to review); quality targets are rates, e.g. 98% field-level accuracy, measured on the eval set and sampled production documents. Both belong in the SLA." },
+  ]}
+/>
+
+<Quiz
+  scenario="A retailer's design for a shopping assistant indexes product descriptions, return policies and current stock levels into one vector store, refreshed nightly."
+  question="What's the most important design change?"
+  options={[
+    { text: "Read stock live from the inventory system; index only descriptions and policies.", correct: true, why: "Stock is operational state that changes all day. Index content, query state." },
+    { text: "Refresh the whole index every hour so stock levels lag by at most sixty minutes.", why: "Still stale between refreshes, and it costs more. The data shape calls for a live query." },
+    { text: "Add a note to every answer that stock information may be up to a day out of date.", why: "It admits the defect instead of fixing it, for a question the inventory system can answer exactly." },
+    { text: "Move stock data into its own vector index so it can be refreshed on a faster schedule.", why: "A separate snapshot is still a snapshot, stale between refreshes." },
+  ]}
+/>
+
+<Quiz
+  scenario="Six months after launch, a contract-summary tool's quality has quietly declined. Reviewers have been fixing summaries by hand in the document system, but the team only finds out when a client complains."
+  question="Which missing element of the architecture most directly explains this?"
+  options={[
+    { text: "A more capable model, so that summaries need fewer manual fixes in the first place.", why: "There's no evidence the model is the problem, and without measurement nobody would know if a new one helped." },
+    { text: "A feedback loop that captures reviewer edits and sample-grades production output.", correct: true, why: "Corrections were happening but disappearing. Capturing them as structured data, plus sampled grading feeding the eval set, would have shown the drift early and given data to fix it." },
+    { text: "A larger context window, so long contracts are never truncated before summarizing.", why: "Nothing suggests the documents stopped fitting. The gap is in measuring and learning from outcomes." },
+    { text: "An evaluator-optimizer loop that critiques and revises every summary before delivery.", why: "It might raise first-pass quality, but it still wouldn't detect drift or learn from reviewers' fixes." },
+  ]}
+/>
+
+<Quiz
+  scenario="An executive sponsor asks how to justify an AI triage system to the CFO. The team's current slide shows 'Claude API cost: $2,400/month' and 'Model accuracy: 93%'."
+  question="Which framing best ties the architecture to business value?"
+  options={[
+    { text: "Show that the monthly API cost is lower than it would be with a competitor's model.", why: "Vendor price comparisons say nothing about value to the business." },
+    { text: "Report accuracy to more decimal places, with confidence intervals from a larger eval set.", why: "Rigor helps, but a model metric alone still isn't a business outcome." },
+    { text: "All-in cost per triage versus today's cost per case, plus cycle time and key error rates.", correct: true, why: "Value pillars (cost, efficiency, SLAs) in business units, including LLM, infrastructure and remaining human review, tied to the process being replaced, give the CFO a decision." },
+    { text: "Stress that AI is strategically transformative and that early adopters gain a lasting edge.", why: "Without numbers, it's a pitch, not a justification." },
+  ]}
+/>
+
+</QuizSet>

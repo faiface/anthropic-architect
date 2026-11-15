@@ -1,0 +1,32 @@
+{
+  "name": "anthropic-architect-course",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "lint:quiz": "node scripts/quiz-lint.mjs"
+  },
+  "dependencies": {
+    "@mdx-js/react": "^3.1.1",
+    "mermaid": "^12.3.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-router-dom": "^7.18.5"
+  },
+  "devDependencies": {
+    "@mdx-js/rollup": "^3.1.1",
+    "@shikijs/rehype": "^4.6.0",
+    "@types/mdx": "^2.0.14",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.0",
+    "remark-gfm": "^4.0.1",
+    "shiki": "^4.6.0",
+    "typescript": "^7.0.2",
+    "vite": "^8.3.8"
+  }
+}

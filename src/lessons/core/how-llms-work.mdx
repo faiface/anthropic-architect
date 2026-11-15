@@ -1,0 +1,330 @@
+Most bad LLM architectures come from a wrong picture of the model. Teams treat Claude like a database that looks facts up, like a deterministic function that returns the same output for the same input, or like a colleague who remembers yesterday's conversation. It is none of those things, and every one of those assumptions turns into a production incident sooner or later.
+
+The good news is that the right picture is small. A handful of mechanical facts about how a language model turns text into more text explains why hallucinations happen, why prompts are fragile, why long contexts degrade, why costs scale the way they do, and which parts of a system should never be handed to a model at all. This lesson builds that picture. Everything else in the course rests on it.
+
+<Callout type="mental">
+**Claude is a function from (frozen weights, the tokens in this request) to a probability distribution over the next token, run in a loop.** Everything it "knows" during a request is either baked into the weights at training time or present in the context you sent. There is no third place. No hidden memory, no live lookup, no state carried over from the last call.
+</Callout>
+
+## Next-token prediction, for engineers
+
+Under the product surface, a large language model does one thing: given a sequence of tokens, it outputs a probability for every token in its vocabulary being the next one. Generation is a loop around that single operation.
+
+```python title="the autoregressive loop (conceptual, not a real API)"
+def generate(context_tokens, max_tokens):
+    output = []
+    for _ in range(max_tokens):
+        probs = model(context_tokens + output)   # one forward pass over everything so far
+        token = sample(probs)                    # pick one token from the distribution
+        if token == END_OF_TURN:
+            break
+        output.append(token)                     # the new token becomes input for the next step
+    return output
+```
+
+Three consequences fall straight out of this loop.
+
+**Every token is conditioned on everything before it, including the model's own output.** Once the model has written "The capital of Australia is Sydney", the next tokens will build on that mistake rather than correct it. Text generated early in a response steers everything after it. This is why asking for reasoning *before* the answer helps, and why an answer-first format can lock in a bad guess.
+
+**Generation is sampling, so outputs vary.** At each step the model picks from a distribution. Two runs of the same prompt can diverge at token 40 and end up with differently worded, occasionally differently reasoned, answers. Older APIs exposed `temperature` and `top_p` to shape that sampling. Current Claude models reject those parameters entirely, and even when they existed, a temperature of 0 never made results fully deterministic: Anthropic's own glossary notes that identical inputs can produce different outputs across calls. Treat every model call as a draw from a distribution. You test it like a distribution (with evals over many cases), not like a pure function (with one assertion).
+
+**The model generates; it does not retrieve.** There is no lookup table of facts inside. When Claude states a statute number or a library function signature, it is producing the most plausible continuation given its training. Most of the time plausible and true coincide. When they don't, you get a fluent, confident, wrong answer. That failure mode has a name, and we'll come back to it.
+
+<Deep title="Where the 'assistant' comes from">
+A model pretrained on a huge corpus to predict the next token is a superb autocompleter but a poor assistant: ask it a question and it might continue with three more questions, as a web page would. Claude is that pretrained model further trained (fine-tuning and reinforcement learning from human feedback, plus Anthropic's own methods) to continue a conversation the way a helpful, honest, harmless assistant would.
+
+The mechanism didn't change. The model still predicts the next token. Training changed *which continuations are probable*: following instructions, refusing harmful requests, saying "I don't know" when appropriate. That's why these behaviors are strong but statistical. They are learned tendencies, not rules enforced by code, and a sufficiently unusual context can shift them.
+</Deep>
+
+## Tokens: the unit of everything
+
+Models don't read characters or words. Text is split into **tokens**, chunks from a fixed vocabulary that can be whole words, word pieces, punctuation, or single bytes for rare characters. "Authentication" might be one or two tokens; a UUID might be twenty.
+
+Rough sizes worth carrying in your head:
+
+| Content | Rough behavior |
+|---|---|
+| English prose | Older Claude tokenizers averaged about **3.5 characters per token**. Claude 4.7 and later models use a newer tokenizer that produces roughly **30% more tokens** for the same text. |
+| Code | More tokens per character than prose: symbols, indentation and identifiers split finely. |
+| Non-English text | Often noticeably more tokens per word than English, varying by language and script. |
+| Numbers, IDs, hashes | Split into short digit or character groups. A long ID is expensive and easy to garble. |
+
+Rules of thumb are for back-of-envelope sizing only. **For real numbers, count with the API** using the model you'll actually call, because counts are model-specific. Third-party tokenizers (such as OpenAI's `tiktoken`) undercount Claude tokens, sometimes by a lot on code.
+
+```python title="count_tokens.py"
+import anthropic
+
+client = anthropic.Anthropic()
+
+count = client.messages.count_tokens(
+    model="claude-opus-5-5",
+    system="You are a contracts analyst for Acme Corp.",
+    messages=[{"role": "user", "content": open("msa_contract.txt").read()}],
+)
+print(count.input_tokens)   # exact input tokens for this request shape
+```
+
+### Why tokens matter to an architect
+
+**Tokens are the billing unit, and output costs more than input.** Input and output tokens are priced separately. On Claude Opus 5.5, input is $4 per million tokens and output is $20 per million: output is 5x the price. A request that reads a 50-page contract and writes a one-paragraph summary is cheap per word of output; a request that writes a 20-page report is not. Thinking tokens (see below) are billed as output too.
+
+**Tokens explain some odd weaknesses.** Because the model sees chunks, not characters, character-level tasks (counting the letters in a word, reversing a string, checking that two 32-character hashes match exactly) are surprisingly unreliable. Arithmetic over long numbers suffers for a related reason: digits are grouped into tokens and the model is predicting plausible digit sequences, not running an adder. These are jobs for code.
+
+**Tokens are the unit of every limit.** Context window, `max_tokens`, rate limits (input and output tokens per minute) and latency all scale with tokens. Generation speed is roughly a fixed number of output tokens per second, so long outputs mean long waits.
+
+## The context window: the model's entire working memory
+
+The **context window** is the maximum number of tokens the model can process in one request: everything you send plus everything it generates. Current Claude models (Fable 5.2, Opus 5.5, Sonnet 5.5, Haiku 5.5) have a **1M-token** context window and can generate up to **128K output tokens** in a single response.
+
+Everything counts against it:
+
+- the system prompt
+- tool definitions
+- every message in the conversation, including tool results, images and documents
+- the output being generated, including thinking
+
+This is the model's whole world for that request. Anthropic's documentation describes the context window as the model's "working memory", distinct from the training data. If a fact isn't in the weights and isn't in the window, the model does not have it. If a policy changed last week and you didn't put the new policy in the prompt, Claude will answer from whatever version (if any) it saw in training.
+
+<Callout type="key" title="There is no hidden memory">
+Product features that look like memory (assistant "memory" settings, Claude Projects, a support bot that "remembers" a customer) are all implemented the same way: something outside the model stores information and **puts it back into the context** on a later request. When you design memory for your own system, you are designing what gets written to storage and what gets injected into context, and when.
+</Callout>
+
+What happens at the edge:
+
+- If the **input alone** exceeds the window, the API rejects the request with a 400 ("prompt is too long").
+- If input fits but **generation runs into the limit**, current models stop with `stop_reason: "model_context_window_exceeded"`. Your code must treat that as truncation.
+
+A million tokens is a lot (several thick novels), and it invites a lazy design: put everything in and let the model sort it out. The next two sections explain why that's a trap.
+
+## The rendered prompt: one long sequence
+
+The API accepts structured input (a `system` field, a `tools` array, a `messages` list with typed content blocks), but the model doesn't see JSON objects. All of it is **rendered into a single token sequence** with special formatting tokens marking the boundaries between parts. The model then predicts what comes after that sequence.
+
+The order of rendering is fixed:
+
+<Diagram
+  caption="The order the request is serialized in. Stable parts come first, which is what makes prefix caching possible."
+  chart={`
+flowchart LR
+  T["Tool definitions"] --> S["System prompt"]
+  S --> M1["Message 1 (user)"]
+  M1 --> M2["Message 2 (assistant)"]
+  M2 --> M3["... latest user turn"]
+  M3 --> G(["Generation starts here"])
+`}
+/>
+
+This has three consequences you'll use constantly.
+
+**1. Tools are prompt text.** Each tool's name, description and JSON schema are rendered into the prompt, along with a few hundred tokens of tool-use instructions. A 40-tool agent may spend tens of thousands of tokens on definitions before the user says anything, on every single request. That's why "capability bloat" is a cost and accuracy problem, not just a tidiness problem.
+
+**2. Order is a design decision.** Because tools, then system, then messages always come first, the stable part of a request naturally forms a **prefix**. Prompt caching exploits that: if the first N tokens of this request are byte-identical to a recent one, the provider can reuse the processed prefix instead of recomputing it. A timestamp at the top of your system prompt silently breaks that. (The caching lesson goes deep on this.) Order also affects quality: for long inputs, putting documents first and the question last measurably improves answers.
+
+**3. The system prompt is privileged by training, not by enforcement.** Claude is trained to give system-prompt instructions more weight than user turns, and it does. But nothing in the architecture *enforces* a system-prompt rule the way a permission check in code does. "Never issue refunds above $500" in a system prompt is a strong statistical tendency. A deterministic check in the refund tool is a guarantee. Keep that distinction in mind for the whole course.
+
+## Statelessness
+
+Each API request is independent. The server holds no conversation. To have a multi-turn conversation, your code resends the entire history every turn, and the model "remembers" earlier turns only because they're in the context again. (Prompt caching and newer conversation-holding features are optimizations layered on top. They don't change the model's view.)
+
+Two consequences matter right away:
+
+- **Cost and latency grow with conversation length.** Turn 50 re-reads turns 1 to 49 as input.
+- **You control what the model sees.** You can trim, summarize, reorder or inject content into the history. That's both a power (context engineering) and a responsibility (if your code drops a turn, the model has genuinely forgotten it).
+
+The next lesson, on the Messages API, shows exactly what this looks like on the wire.
+
+## Knowledge, cutoffs and hallucination
+
+The weights are a snapshot. Each model has a **training cutoff**; Claude Opus 5.5's knowledge runs to June 2026. Anything after that (a new regulation, this quarter's prices, today's order status) is simply absent. Even before the cutoff, coverage is uneven: popular topics are well represented, your company's internal systems not at all.
+
+**Hallucination** is what next-token prediction does when the context and training don't pin down the answer: it produces the most plausible-looking continuation anyway. It's not a bug in the usual sense. It's the generation mechanism operating outside the region where plausible equals true. It clusters in predictable places:
+
+| High-risk output | Why |
+|---|---|
+| Specific numbers, dates, amounts | Many plausible values; nothing in context to anchor the right one. |
+| Citations, URLs, case names, API signatures | The *form* is highly predictable even when the specific instance doesn't exist. |
+| Facts about private or recent entities | Not in training data at all. |
+| Required fields with no data | If the output format demands a value, the model is pushed to produce one. |
+
+The fix is almost never "a smarter model" or "tell it not to hallucinate". The fix is **grounding**: making sure the facts the answer depends on are in the context, and making the answer traceable to them.
+
+| Grounding mechanism | What it does | Where it's covered |
+|---|---|---|
+| Retrieval (RAG) | Fetch relevant documents into the context at query time. | RAG pipelines, retrieval strategies |
+| Tools | Let the model query live systems (orders, inventory, prices) instead of recalling. | Tool use |
+| Citations | Make the model point at the exact source passage for each claim, so humans and code can verify. | Retrieval strategies, structured output |
+| Permission to abstain | Instruct and allow "not found" / "I don't know", and make output schemas accept it. | Prompt engineering, structured output |
+| Evals | Measure groundedness so you know the rate, not just the anecdote. | Evals branch |
+
+<ExamTip>
+When a scenario describes **confident, fluent, wrong answers**, the exam usually wants you to locate the grounding failure: missing or stale retrieved content, a broken index, no tool for live data, or a schema that forces a value. "Switch to a larger model" and "add 'do not hallucinate' to the prompt" are the classic distractors. A larger model hallucinates less often, but no model can know what isn't in its weights or its context.
+</ExamTip>
+
+## Context quality: more is not free
+
+A bigger window doesn't mean the model uses all of it equally well. Anthropic's docs put it directly: as token count grows, accuracy and recall degrade, a phenomenon called **context rot**. Anthropic's context engineering guidance gives the intuition: in a transformer every token can attend to every other token, which means n² pairwise relationships for n tokens. The model has a finite **attention budget**, and every irrelevant token you add draws on it.
+
+Independent research has documented a related effect often called **lost in the middle**: on long inputs, models tend to use information at the beginning and end of the context more reliably than information buried in the middle.
+
+The practical rules that follow:
+
+- **Curate, don't dump.** The goal is the smallest set of high-signal tokens that makes the right output likely. Twenty relevant pages beat two hundred loosely related ones.
+- **Put long material first and the question last.** Anthropic reports that queries placed at the end can improve response quality by up to 30% on complex, multi-document inputs.
+- **Expect degradation over long agent sessions.** An agent that has accumulated 300K tokens of old tool output is working in a noisier context than it was at step 3. That's why compaction, context editing and sub-agents exist.
+
+The context engineering lesson turns these into techniques. For now, hold onto the principle: **context is a budget, not a bucket.**
+
+## Thinking: computation you can buy
+
+Because each output token comes from one forward pass, the model has a fixed amount of computation per token. A hard problem answered in its first ten tokens gets very little computation. **Thinking** (also called extended or adaptive reasoning) lets the model generate reasoning tokens *before* the answer: exploring the problem, trying approaches, checking intermediate results. Those tokens become context the final answer can attend to.
+
+That's the whole mechanism. It isn't a separate reasoning engine. It's more tokens, spent where they help.
+
+- **Why it helps:** multi-step problems (debugging, planning, analysis with many constraints, careful judgment calls) get serial computation and a scratch space. Interleaved thinking lets an agent reason between tool calls about what it just learned.
+- **What it costs:** thinking tokens are billed as output tokens, count toward `max_tokens`, and add latency before the first visible token of the answer.
+
+On current models you don't hand-tune a token budget for thinking. You use **adaptive thinking**, where the model decides whether and how much to think, and you set **effort** as the dial for how much work it should put in overall:
+
+```python
+response = client.messages.create(
+    model="claude-opus-5-5",
+    max_tokens=16000,                                   # covers thinking + answer
+    thinking={"type": "adaptive", "display": "summarized"},
+    output_config={"effort": "high"},                   # low | medium | high | xhigh | max
+    messages=[{"role": "user", "content": "Find the race condition in this code: ..."}],
+)
+for block in response.content:
+    if block.type == "thinking":
+        print("[reasoning summary]", block.thinking)
+    elif block.type == "text":
+        print(block.text)
+```
+
+On Claude Opus 5.5 thinking is always on and effort is the only control. Effort defaults, per-model differences and when to turn the dial are covered in the models and platforms lesson.
+
+## The four properties of generative AI
+
+Anthropic's AI Fluency materials summarize everything above as **four properties of AI**. They make a good checklist when you assess whether a use case suits a language model, and the exam's solution-design objectives use this lens.
+
+| Property | What it means | What it enables | What it limits | Architect's response |
+|---|---|---|---|---|
+| **Next token prediction** | Answers are generated one token at a time as plausible continuations. | Fluent, flexible language, code and synthesis on almost any topic. | Plausible is not the same as true; outputs vary between runs. | Ground answers; verify important claims; test with evals over many samples. |
+| **Knowledge** | What the model knows comes from training data, frozen at a cutoff. | Broad general knowledge with no setup. | Nothing recent, nothing private, uneven coverage. | Supply current and proprietary facts through retrieval and tools. |
+| **Working memory** | The model attends only to what's in its context window. | Large documents and long tasks can be handled in one request. | Quality degrades as context fills; nothing persists between requests. | Curate context; manage long sessions; store state outside the model. |
+| **Steerability** | The model follows instructions by continuing the pattern they set up. | Behavior can be shaped quickly with prompts and examples. | It follows what you *wrote*, which may differ from what you *meant*; steering is probabilistic. | Write explicit, specific prompts; review outputs; enforce invariants in code. |
+
+## What models are good at, and what deterministic systems should do
+
+Put the mechanics together and a clear division of labor emerges.
+
+<Compare>
+  <Option title="Give to Claude" verdict="good">
+    - Reading, writing and transforming language: summaries, drafts, translation, tone changes
+    - Extracting structure from messy input (emails, PDFs, transcripts)
+    - Classification and judgment **against clear criteria**
+    - Synthesis across many sources
+    - Writing and explaining code
+    - Planning and choosing next steps in open-ended tasks
+  </Option>
+  <Option title="Give to conventional code" verdict="bad">
+    - Arithmetic, totals, currency conversion, date math
+    - Looking up live facts and system-of-record data
+    - Anything that must be exactly reproducible
+    - Enforcing invariants, permissions and business rules
+    - Executing transactions and other side effects
+    - Long-horizon state (what's done, what's pending) without external storage
+  </Option>
+</Compare>
+
+The left column isn't "things Claude does well enough". It's work where flexibility with language is the point and a small error rate is tolerable or checkable. The right column is work where a deterministic system is cheaper, faster and *guaranteed*, and an LLM's probabilistic nature is a liability.
+
+There's a third party in every design: **humans**. They own accountability, approvals for irreversible or high-cost actions, and the genuinely ambiguous cases.
+
+<Diagram
+  caption="An expense-claim assistant split three ways. Claude handles language and judgment; code handles facts, math and side effects; a human approves what's risky."
+  chart={`
+flowchart LR
+  E["Employee email + receipt PDF"] --> C1["Claude: extract fields, classify category"]
+  C1 --> K1["Code: validate totals, check policy limits, look up employee"]
+  K1 -->|"within policy"| K2["Code: create reimbursement"]
+  K1 -->|"over limit or ambiguous"| H["Human approver"]
+  H --> K2
+  K1 --> C2["Claude: draft explanation for the employee"]
+`}
+/>
+
+<ExamTip>
+Exam scenarios reward designs that **delegate deterministic steps to code and keep humans on irreversible or high-cost decisions**. If an option has the model calculate a refund amount, decide whether a customer is verified, or enforce a spending limit through the prompt alone, it's almost certainly wrong. The right answer puts that logic in code (often inside the tool the model calls) and lets the model do the language work around it.
+</ExamTip>
+
+<ExamTip>
+"Set temperature to 0 for consistent results" is an outdated distractor. Sampling parameters are rejected on current Claude models, and they never guaranteed determinism anyway. Consistency comes from clear instructions, examples, structured outputs, deterministic post-processing in code, and evals that measure variance.
+</ExamTip>
+
+<KeyTakeaways>
+- Claude predicts the next token in a loop. Outputs are sampled, so they vary; test with distributions (evals), not single runs.
+- Everything the model knows in a request is weights plus context. No hidden memory, no live lookup.
+- Tokens are the unit of cost, limits and latency. Output costs about 5x input on current models. Count tokens with the API, not a third-party tokenizer.
+- The request is rendered as one sequence, tools → system → messages. Order drives caching and quality, and the system prompt is privileged by training, not enforcement.
+- Hallucination is fluent generation without grounding. Fix it with retrieval, tools, citations and permission to abstain, then measure it.
+- Context is a budget: accuracy degrades as it fills with irrelevant material. Curate it; put documents first and the question last.
+- Thinking is extra generated tokens before the answer. It buys accuracy on hard problems at the cost of output tokens and latency.
+- Split every system three ways: language and judgment to Claude, facts, math, invariants and side effects to code, accountability and risky approvals to humans.
+</KeyTakeaways>
+
+<QuizSet>
+
+<Quiz
+  scenario="An internal HR assistant answers policy questions from its training knowledge plus a short system prompt. After the company changed its parental-leave policy last month, employees report that the assistant confidently quotes the old number of weeks."
+  question="What's the most appropriate fix?"
+  options={[
+    { text: "Upgrade to the most capable model tier, whose more recent training cutoff should cover last month's policy change.", why: "A newer cutoff still won't contain your internal policy, and the next change will break it again. The model can't know private, recent facts." },
+    { text: "Add 'Only state facts you are certain of; otherwise say you don't know' to the system prompt so it stops guessing.", why: "The model is 'certain' in the sense that the old value is plausible. Instructions can't supply missing facts." },
+    { text: "Retrieve the current policy documents at query time and answer from them, saying so when they don't cover it.", correct: true, why: "This is a grounding failure. Put the authoritative, current source into the context and allow abstention." },
+    { text: "Fine-tune the model on the updated HR policies so the new parental-leave figures are built into its weights.", why: "Expensive, slow to update, and still not traceable. Policies change; retrieval keeps the source of truth outside the weights." },
+  ]}
+/>
+
+<Quiz
+  question="A team runs the same classification prompt twice on the same ticket and gets two different labels. A teammate proposes setting temperature to 0. What's the best response?"
+  options={[
+    { text: "Agree: temperature 0 removes sampling randomness, so the same prompt on the same ticket will always return the same label.", why: "Sampling parameters are rejected on current Claude models, and even where they existed, temperature 0 didn't guarantee identical outputs." },
+    { text: "Treat it as a sign of unclear criteria: tighten criteria and examples, constrain the output to an enum, and measure consistency.", correct: true, why: "Variation concentrates on cases the prompt leaves underspecified. Clear criteria, constrained output and measurement are the levers that work." },
+    { text: "Run each ticket five times and keep the majority label, since voting averages out run-to-run noise without any prompt changes.", why: "Voting is a legitimate technique for high-stakes calls, but as the first move it multiplies cost without fixing the underspecified prompt." },
+    { text: "Cache the first label for each ticket, keyed on its content, so repeat runs always return a consistent answer.", why: "That hides the inconsistency instead of fixing it; the first label is no more likely to be right than the second." },
+  ]}
+/>
+
+<Quiz
+  scenario="A procurement assistant reads supplier quotes (PDFs) and must report the total cost across 14 line items, including tax and a currency conversion, to the finance system."
+  question="Which division of work is best?"
+  options={[
+    { text: "Claude extracts line items, prices and currency as structured data; code computes totals, tax and conversion and does the write.", correct: true, why: "Extraction from messy documents is language work. Arithmetic, conversion and writes to a system of record are deterministic work for code." },
+    { text: "Claude does all of it end to end, with thinking set to max effort so the multi-step arithmetic and conversion are worked carefully.", why: "More thinking reduces arithmetic errors but doesn't guarantee correctness, and a finance write needs guarantees." },
+    { text: "Claude computes the total and writes it, after code validates the figure against a regex for a well-formed currency amount.", why: "A format check can't catch a wrong number. The computation itself belongs in code." },
+    { text: "Route every quote to a human for all steps, since LLM output on financial data can't be audited well enough.", why: "Over-conservative. Extraction is a strong fit for Claude, and code-side validation plus human review of exceptions makes it auditable." },
+  ]}
+/>
+
+<Quiz
+  question="Which statement about the context window is correct?"
+  options={[
+    { text: "It only limits the input; output tokens are budgeted separately by max_tokens.", why: "The window holds input and the generated output, thinking included. max_tokens caps output, but output still occupies the window." },
+    { text: "Filling more of a 1M-token window always improves answers because the model has more information.", why: "Accuracy and recall degrade as context grows with irrelevant material (context rot). Curation beats volume." },
+    { text: "The system prompt, tool definitions, messages and generated output all count toward it.", correct: true, why: "Everything rendered into the sequence, plus what's generated, occupies the window." },
+    { text: "Claude keeps a separate long-term memory outside the window for each API key.", why: "There's no hidden memory. Anything 'remembered' was put back into the context by some system." },
+  ]}
+/>
+
+<Quiz
+  scenario="An agent has 45 tools registered. Requests cost far more than the team estimated from message lengths alone, even for one-line user questions."
+  question="What's the most likely explanation?"
+  options={[
+    { text: "The model generates hidden reasoning tokens about each registered tool, billed as output on every request.", why: "Tools don't produce output unless called. The cost here is on the input side." },
+    { text: "Tool definitions are rendered into the prompt and billed as input tokens on every request.", correct: true, why: "Names, descriptions and schemas for all 45 tools are part of every request's input. Trim per role or load tools on demand." },
+    { text: "Because the API is stateless, it charges a per-request session setup fee on top of token usage.", why: "There's no session fee; statelessness affects how history is resent, not a per-request surcharge." },
+    { text: "Tool definitions are cached automatically after the first call, so the extra cost must be coming from elsewhere.", why: "Caching has to be designed for and isn't free on the first write; and cached tokens still occupy context." },
+  ]}
+/>
+
+</QuizSet>

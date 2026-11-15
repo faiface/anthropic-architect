@@ -1,0 +1,414 @@
+Architecture reviews that end with "let's take this offline" are a communication failure, not a technical one. The options were presented as a tour of technology, the risks were vague, nobody could see what it would cost to change course later, and so nobody felt safe deciding. The project then stalls for weeks while the same questions get asked in different meetings.
+
+This lesson is about the architect's other output: not the system, but the **decisions and documents that let other people approve, build, secure, fund and run it**. It covers blueprint objectives 6.2 (communicating architectural decisions and trade-offs) and 6.4 (documenting architectures and providing implementation guidance), plus the light go-to-market role a partner architect plays. The running example continues from *Discovery & requirements*: an assistant that investigates accounts-payable (AP) invoice exceptions and drafts resolutions, while clerks keep every posting decision.
+
+<Callout type="mental">
+**One architecture, many projections.** The system is the same for everyone. Each audience needs a different view of it, cut along the dimensions they're accountable for: the sponsor sees outcomes, cost and risk; security sees data flows and controls; engineers see components and contracts. And every decision you bring to any of them has the same shape: **options, each costed in money, risk and effort to undo, with a recommendation and the evidence that would change it.**
+</Callout>
+
+## Framing trade-offs so reviews end in decisions
+
+A review produces a decision when the people in the room can compare options on terms they understand. Three dimensions cover almost everything:
+
+<Terms>
+  <Term name="Cost">Build cost (people and weeks), run cost (API, infrastructure, people to operate it), and opportunity cost (what the team doesn't build meanwhile). Express run cost per unit of work, not per API call.</Term>
+  <Term name="Risk">What could go wrong, how likely it is, and how bad it would be: wrong outputs, security exposure, compliance findings, delivery delays, vendor dependency. Name the failure concretely ("a stale receipt makes the assistant recommend rejecting a valid invoice"), not abstractly ("data quality risk").</Term>
+  <Term name="Reversibility">How much effort it takes to undo the decision if it turns out wrong. Some choices are two-way doors (a prompt, a model ID, a feature flag). Others are one-way or nearly so (copying regulated data into a new store, committing to a three-year cloud contract, letting users get used to auto-sent replies).</Term>
+</Terms>
+
+Reversibility is the dimension most often left out, and it's the one that unlocks decisions. **Reversible decisions should be made quickly, by the team, with less evidence. Irreversible ones deserve the slow, careful review.** When stakeholders see that a choice can be undone in a week, they stop demanding certainty they can't have. When they see a choice can't be undone, they understand why you're asking for their time.
+
+### An options table, with a recommendation
+
+Here's a real decision from the AP project: how should the assistant get ERP data (purchase orders, goods receipts, invoice images)?
+
+| | **A. Workflow code calls the ERP read API** | **B. An MCP server exposing ERP read tools to Claude** | **C. Robotic process automation (RPA) on the ERP screens** | **D. Nightly ERP export into a vector store** |
+|---|---|---|---|---|
+| **How it works** | Code fetches the exact records for each exception and places them in the prompt | Claude decides which records to fetch, through tools | A bot reads the ERP user interface | Retrieval over yesterday's data |
+| **Build cost** | 3 weeks | 5 weeks | 2 weeks | 4 weeks |
+| **Run cost** | Low | Low; more tokens (tool round trips) | Medium: bot licences, maintenance after every UI change | Medium: pipeline, index, a second copy of data to govern |
+| **Risk** | Low: fixed queries, one read-only service account scoped to AP objects | Medium: the model chooses what to read, so scope and injection risks grow; harder to audit | High: brittle, breaks silently on UI changes | High: receipts posted today are invisible, so the assistant reasons over stale state |
+| **Reversibility** | High: a thin adapter | High, and reusable later by other hosts (Claude Code, Claude apps) | Medium: bot scripts are throwaway | Low: a new store of financial and personal data needs retention, erasure and access controls, and is hard to retire once others depend on it |
+| **Fits phase-1 scope?** | Yes: every exception needs the same records | More flexibility than phase 1 needs | Only if no API exists | No: exceptions are about live state |
+
+**Recommendation: A.** Every exception needs the same three records, so there's nothing for the model to decide about what to fetch, and live reads avoid stale state. **What would change it:** a second consumer of ERP data (for example, controllers wanting ERP lookups from Claude apps) makes B worth building, and A's adapter becomes the MCP server's backend. **Decision needed from:** the ERP platform lead (service account and API quota) by the end of the month.
+
+Notice the structure: options side by side on the same rows, the recommendation stated first in the text, the revisit trigger, and a named decision owner with a date. The table also quietly teaches the reviewers something from *Retrieval strategies for real data*: operational state should be queried live, not indexed.
+
+### Running a review that ends in a decision
+
+The options table is half the job. The other half is how the meeting runs:
+
+- **Send a pre-read, and say what decision you want.** The first line of the pre-read is the question ("Approve option A for ERP access"), not the background. People who read it arrive with objections you can answer, not questions you could have answered in writing.
+- **Lead with the recommendation, then the alternatives.** Building suspense through four options before revealing your view wastes the room's attention and looks like you don't have one.
+- **Separate facts from judgments.** "Build estimate: 3 weeks (ERP team's estimate)" is a fact with a source. "Risk: low" is your judgment; say why. Reviewers trust the judgments more when they can see where the facts end.
+- **Name what you don't know and how you'll find out.** "We haven't measured how often supplier emails contain the PO number. We'll know after the spike in week 1, and it doesn't change the recommendation." Unknowns that don't affect the decision shouldn't block it.
+- **Close with the decision, the owner and the next date in writing.** Record it in an ADR if it's significant. A decision that lives only in meeting memory gets re-opened.
+
+When a stakeholder disagrees, find out which dimension they're weighing differently. A security lead who prefers option B "for reuse" and one who rejects it "for scope risk" are both right about different rows of the same table. Putting the disagreement on a row turns an argument about preferences into a question with evidence.
+
+<ExamTip>
+Questions about communicating trade-offs reward answers that present **a small number of options compared on cost, risk and reversibility, with an explicit recommendation and the conditions that would change it**. Common distractors: presenting a single option as the only possibility, presenting many options with no recommendation ("it depends"), going deep on technical detail for an executive audience, or deferring the decision until more data exists when the choice is cheap to reverse.
+</ExamTip>
+
+## Tailoring the message to the audience
+
+Same system, different questions. Prepare for the question each audience will actually ask, and bring the artifact that answers it:
+
+| Audience | Their real question | What to show | Artifact |
+|---|---|---|---|
+| **Executive sponsor** | Will this deliver the outcome, at what cost, and what could embarrass us? | Outcome metric versus baseline, cost per unit of work, top three risks and their mitigations, the decision you need | Outcome document (below), one-page status |
+| **Finance** | What does it cost to run and how sure are you? | Run cost per unit with ranges, the sensitivity table, the assumptions that matter | Sizing workbook |
+| **Security** | Where does data go, who can access what, and what stops misuse? | Data-flow diagram with trust boundaries, identities and permissions, control mapping | DFD plus control matrix |
+| **Privacy, legal, compliance** | Which personal or regulated data is processed, on what basis, and where? | Data inventory, processors and routes, retention, data subject rights handling | Data inventory, DPIA input, control matrix |
+| **Engineering (delivery team)** | What do we build, against which contracts, and how do we know it works? | Component responsibilities, interfaces and schemas, prompt and model inventory, eval harness | Architecture doc, implementation guide |
+| **Operations** | What breaks, how will we know, and what do we do? | Failure modes, alerts, degraded mode, rollback | Runbooks |
+| **End users** | What changes for me, can I trust it, and what do I do when it's wrong? | Before and after workflow, how to check evidence, how to give feedback | Training, in-tool guidance |
+
+### Answering "is it accurate?"
+
+Every executive asks it. The wrong answer is a model metric. The right answer translates eval and pilot results into **error rates the business can reason about, separated by kind of error, with what happens when it's wrong**.
+
+<Compare>
+  <Option title="Model-speak" verdict="bad">
+    "We're using the most advanced model available and it scored 91% on our benchmark."
+
+    Which benchmark? 91% of what? What happens in the other 9%? The sponsor can't weigh that against anything.
+  </Option>
+  <Option title="Business terms" verdict="good">
+    "We tested it on 300 real exceptions from last year. In 88 out of 100 it found the right cause and the right fix. In 10 it was incomplete, and clerks finished the work as they do today. In 2 out of 100 it was misleading. In every one of those, the clerk's check against the purchase order caught it, and nothing was posted wrongly, because the assistant can't post. We're measuring the same rates on live cases in the pilot."
+  </Option>
+</Compare>
+
+The good answer has four parts: **the test (real cases, how many)**, **rates by kind of outcome**, **the consequence of each kind of error and what contains it**, and **how it will keep being measured**. It also never claims perfection. A non-deterministic system has an error rate, and a sponsor who learns that in a meeting from you trusts you more than one who learns it from an incident.
+
+### Delivering bad news
+
+Sooner or later you'll report a miss: the eval plateaued below the threshold, the pilot saved 5 minutes instead of 12, an integration slipped a month. The pattern that preserves trust is the same as for good news, with one addition. State the **fact against the target**, the **cause as far as you know it**, the **options with their cost, risk and reversibility**, and your **recommendation**. "Recommendations are right 78% of the time against a target of 85%. Failures concentrate in missing-receipt cases, where receipts are posted late at one plant. Options: exclude that type for now (two days, no risk), or wait for the plant's process fix (six weeks). We recommend excluding it and re-adding it when receipts are on time."
+
+Report early. A miss raised in week 3 is a decision for the sponsor. The same miss discovered at the go-live review is a crisis, and it's yours. And never soften a number by switching metrics: if the agreed metric was minutes per exception, report minutes per exception, even when a different metric looks better.
+
+<ExamTip>
+"An executive asks whether the AI is accurate" or "a sponsor wants assurance it won't make mistakes": the best answer reports **eval results and error rates in business terms** (with the kinds of error, their consequences and the controls that contain them) and commits to ongoing measurement. Distractors: citing the model's general benchmark scores, promising 100% accuracy, or explaining how transformers work.
+</ExamTip>
+
+## The architecture documentation set
+
+Good architecture documentation is small, owned and current. Aim for a set of artifacts, each with one audience and one owner, rather than one enormous document that nobody updates:
+
+| Artifact | Answers | Primary audience | Update when |
+|---|---|---|---|
+| **Context diagram** | What is the system, who uses it, what does it connect to? | Everyone | Scope changes |
+| **Data-flow diagram with trust boundaries** | Where does each kind of data go, crossing which boundaries? | Security, privacy | Any new data source, tool or route |
+| **Component responsibilities** | What does each part own, and what does it never do? | Engineering, operations | Design changes |
+| **Prompt and model inventory** | Which prompts, models and settings run where, at which version? | Engineering, operations, audit | Every release |
+| **Eval plan and current results** | How quality is measured, thresholds, latest numbers | Engineering, sponsor (summary) | Every release, weekly in production |
+| **ADRs** | Why each significant decision was made | Future maintainers, reviewers | Each significant decision |
+| **Runbooks** | What to do when something breaks | Operations, on-call | After each incident |
+| **Outcome document** | Is it working for the business? | Sponsor | Monthly or quarterly |
+
+### Context and data flow
+
+The data-flow diagram is the artifact security reviewers need most, and the one teams most often skip. Draw **trust boundaries** explicitly: every place where data crosses from one owner, network or processor to another is where a reviewer will ask about identity, encryption, retention and contracts.
+
+<Diagram
+  caption="AP assistant data flow. Each outer box is a trust boundary; every crossing needs an identity, a contract and a retention answer."
+  chart={`
+flowchart TD
+  subgraph CORP["Company network and AWS account"]
+    ERP["ERP: invoices, POs, receipts"]
+    MAIL["Mail archive: supplier threads"]
+    WF["Exception workflow service"]
+    LOG["Audit store: recommendation, evidence, model and prompt version"]
+    UI["ERP exception screen"]
+  end
+  subgraph AI["Model provider: route per ADR"]
+    API["Claude API endpoint"]
+  end
+  subgraph USERS["AP clerks"]
+    CL["Clerk reviews, edits, posts"]
+  end
+  ERP -->|"read-only service account"| WF
+  MAIL -->|"scoped mailbox read"| WF
+  WF -->|"invoice pages, PO lines, thread excerpts, no bank details"| API
+  API -->|"recommendation JSON, draft email"| WF
+  WF --> LOG
+  WF --> UI
+  UI --> CL
+  CL -->|"posting by clerk only"| ERP
+`}
+/>
+
+Pair the diagram with a control mapping for each boundary crossing. This turns a stalled security review into a checklist the reviewer can tick or challenge:
+
+| Flow | Risk | Control | Evidence |
+|---|---|---|---|
+| ERP → workflow | Over-broad data access | Read-only service account limited to AP objects; no write scope | IAM policy, access review |
+| Workflow → Claude API | Sensitive data sent to a processor | Field allowlist (no bank details); DPA in place; route chosen per ADR; commercial data not used for training by default | Allowlist code and tests, DPA reference, route ADR |
+| Supplier email text → model | Prompt injection in supplier emails | Emails passed as data, not instructions; output schema enforced; no tools with side effects | Injection test cases in the eval suite |
+| Model output → clerk | Misleading recommendation accepted | Evidence links required for every claim; clerk posts manually; weekly sampled audit | Schema, audit reports |
+| Everything → audit store | Unreproducible decisions | Model ID, prompt version and evidence stored per recommendation | Retention policy, sample records |
+
+*Guardrails & prompt injection* and *Compliance & data governance* cover the controls themselves. The communication point is that **a reviewer who can see every flow and its control can approve. One who can't, stalls.**
+
+### Component responsibilities and the prompt and model inventory
+
+A component table should say what each part owns and, just as importantly, **what it must never do**. The "never" column is where invariants live, and it's what a delivery team needs most:
+
+| Component | Owns | Never does |
+|---|---|---|
+| Exception workflow service | Fetching records, assembling context, calling Claude, validating output, writing the audit record | Writes to the ERP |
+| Classifier step | Assigning an exception type from a fixed list | Invents new types; out-of-list results become "other" |
+| Investigation step | Cause, fix and evidence as structured output | Computes amounts (code does tolerance math); claims without evidence references |
+| Drafting step | Supplier or buyer email in the right language | Sends anything |
+| ERP exception screen | Showing the recommendation and evidence, capturing the clerk's action | Auto-applies a recommendation |
+
+The **prompt and model inventory** is the LLM-specific addition to classic architecture docs. Prompts are code, models are dependencies, and both need versions:
+
+| Step | Model | Effort | Prompt (repo path @ version) | Output contract | Eval suite | Owner |
+|---|---|---|---|---|---|---|
+| Classify | `claude-haiku-5-5` | low | `prompts/classify.md` @ v4 | `ExceptionType` schema | `evals/classify` (300 cases) | AP platform team |
+| Investigate | `claude-opus-5-5` | medium | `prompts/investigate.md` @ v11 | `Recommendation` schema | `evals/investigate` (300 cases) | AP platform team |
+| Draft | `claude-opus-5-5` | low | `prompts/draft_email.md` @ v6 | Text, language check in code | `evals/draft` (120 cases) | AP platform team |
+
+*Observability & monitoring at scale* covers logging these versions per call, so any output can be traced back to the exact prompt and model that produced it.
+
+## Architecture decision records
+
+An ADR captures one significant decision: the context, the options, what was decided, and what follows from it. ADRs exist for the person who joins in a year and asks "why on earth did they do it this way?", and for the reviewer who needs to know when a decision should be revisited. Keep them short and immutable: when a decision changes, write a new ADR that supersedes the old one.
+
+For LLM systems, add one section that classic ADR templates lack: **revisit triggers**. Models, prices and platform features change every few months, so many decisions are correct only until a measurable condition changes. Writing the condition down turns "let's revisit sometime" into a monitorable rule.
+
+```markdown title="docs/adr/0007-phase-1-recommend-only.md"
+# ADR-0007: Phase 1 is recommend-only; clerks perform every ERP posting
+
+Status: Accepted (2026-10-02) · Deciders: CFO, Head of AP, architect
+Supersedes: none · Related: ADR-0004 (ERP read access via workflow code)
+
+## Context
+Exceptions cost ~22 clerk-minutes each (7,200/month). The business case
+needs ~12 minutes saved. Offline evals on 300 historical cases: correct
+recommendation 88%, misleading 2%. Postings are reversible until the payment
+run; payments are not. No production data yet on clerk review behavior.
+
+## Options considered
+1. Recommend-only: Claude recommends, clerk posts.
+   Cost: lowest build. Risk: low (no write path). Reversibility: high.
+   Saving depends on review being fast.
+2. Auto-post the "price variance within 2% tolerance" type (31% of volume).
+   Cost: +3 weeks (write integration, controls). Risk: medium (wrong postings
+   reach the payment run). Reversibility: medium (needs a correction process).
+3. Agent with ERP write tools handling all types.
+   Cost: high. Risk: high. Reversibility: low (process and audit redesign).
+
+## Decision
+Option 1 for phase 1. The tolerance check for option 2 already runs in the
+ERP (code), so promoting that type later needs no model change.
+
+## Consequences
++ No ERP write credentials in the AI system; smaller security review.
++ Every posting has a human approver, satisfying the internal control.
+- Saving is capped by review time; pilot must measure it (assumption A1).
+- Clerks may over-trust recommendations; weekly sampled audit required.
+
+## Revisit triggers
+- A type sustains ≥ 98% acceptance-without-edit over 2,000 cases AND the
+  audit finds ≤ 0.5% wrong postings → propose auto-post for that type
+  (new ADR, CFO approval).
+- Misleading rate > 3% for two consecutive weeks → stop pilot expansion.
+- Model or prompt change → re-run evals; this ADR stands unless gates fail.
+```
+
+Three features make this a good ADR. The **options carry cost, risk and reversibility**, so the record shows the trade-off, not just the outcome. The **consequences include the downsides**, which is where honesty earns trust. And the **revisit triggers are measurable**, which tells operations what to monitor and tells the sponsor exactly how the scope will grow: by evidence.
+
+## An outcome document for a non-technical sponsor
+
+The sponsor doesn't need the architecture. They need to know whether the money is producing the outcome they promised their boss, and what decisions they need to make. An outcome document is short, written in business language, and has the same structure every time so changes jump out:
+
+```markdown title="AP Exception Assistant — outcome report, pilot week 6"
+## Bottom line
+Clerk time per exception in the pilot group fell from 22 to 11 minutes
+(control group: unchanged). On track for the 10-minute target. Recommend
+expanding to all German clerks in December. Decision needed: approve expansion.
+
+## Outcome vs. target
+| Measure                       | Baseline | Target | Pilot | Trend   |
+| ----------------------------- | -------- | ------ | ----- | ------- |
+| Clerk minutes per exception   | 22       | 10     | 11    | improving |
+| Wrong postings (audited)      | 0.4%     | ≤ 0.4% | 0.3%  | stable  |
+| Recommendations accepted      | –        | 70%    | 74%   | stable  |
+| Cost per exception (AI)       | –        | ≤ $0.25| $0.11 | stable  |
+
+## What's working / what isn't
+Working: price and quantity variances (80% accepted as-is).
+Not yet: missing-receipt cases (51% accepted). Cause: receipts posted late
+in one plant. Fix in progress with the plant (process, not AI).
+
+## Risks and what we're doing about them
+1. Clerks accepting without checking — weekly audit, 2 cases found, coached.
+2. Works-council review for wider rollout — HR engaged, meeting 4 Dec.
+
+## Decisions needed
+1. Approve expansion to all German AP clerks (Dec). Cost: +$600/month AI.
+2. Approve 2 weeks of ERP team time for the US instance (Q1).
+
+## Next report: week 10
+```
+
+What makes it work: the **bottom line comes first, with the decision being asked for**. Every metric has a **baseline and a target**, so "11 minutes" means something. **Bad news is reported plainly** with its cause and owner (the missing-receipt problem is a process issue, and saying so protects the AI program from blame it doesn't deserve). And there's **no jargon**: no tokens, prompts, models or evals, though every number came from them.
+
+## Implementation guidance and handoff to delivery
+
+When a delivery team (the client's engineers, a partner's team, or a team you won't be part of) builds from your design, the handoff document is what prevents the design from being "simplified" into something unsafe. It should contain:
+
+| Section | Contents |
+|---|---|
+| **Goal and scope** | Link to the requirements, the in-scope and out-of-scope lists |
+| **Non-negotiables** | Invariants and why: read-only ERP access, no bank details in prompts, no auto-send, evidence required per claim |
+| **Component contracts** | Interfaces and schemas between components, including the model's output contract |
+| **Prompts and models** | Initial prompt files in the repo, model IDs pinned, effort settings, where each is configured |
+| **Eval harness** | The dataset, graders, thresholds, and the rule that every prompt or model change runs it |
+| **Acceptance criteria** | What "done" means for each milestone, in eval and non-functional terms |
+| **Known risks and open questions** | With owners and dates |
+| **Decision log** | Links to ADRs, so the team knows which choices were deliberate |
+
+The output contract deserves a concrete schema in the handoff, because it's where the model meets code and UI. With structured outputs it's also enforced at generation time (*Structured output & extraction*):
+
+```json title="Recommendation (output contract, v3)"
+{
+  "type": "object",
+  "properties": {
+    "exception_type": {"enum": ["price_variance", "quantity_variance", "missing_receipt", "duplicate", "other"]},
+    "likely_cause": {"type": "string"},
+    "proposed_action": {"enum": ["approve_within_tolerance", "request_credit_note", "request_receipt_posting", "reject_duplicate", "escalate"]},
+    "evidence": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "source": {"enum": ["invoice", "purchase_order", "goods_receipt", "email"]},
+          "reference": {"type": "string"},
+          "quote": {"type": "string"}
+        },
+        "required": ["source", "reference", "quote"],
+        "additionalProperties": false
+      }
+    },
+    "needs_supplier_contact": {"type": "boolean"}
+  },
+  "required": ["exception_type", "likely_cause", "proposed_action", "evidence", "needs_supplier_contact"],
+  "additionalProperties": false
+}
+```
+
+The enum on `proposed_action` is a design decision worth explaining in the guide: it limits what the assistant can propose to actions the AP policy recognizes, and `escalate` gives the model a legitimate way out instead of forcing a guess.
+
+<ExamTip>
+Questions about stalled reviews or handoffs usually point to a **missing artifact for a specific audience**. Security stalls → a data-flow diagram with trust boundaries plus a control mapping. A delivery team "simplified" away a safeguard → non-negotiables with reasons in the handoff and an ADR. Nobody knows why a decision was made → ADRs. A sponsor losing confidence → an outcome document with baselines, targets and plainly reported problems. "Schedule more meetings" and "write a comprehensive 80-page design document" are the usual distractors.
+</ExamTip>
+
+## The partner and go-to-market role
+
+Architects at partner firms also help win and shape the work: demos, technical objections, and scoping. The same principles apply. Be concrete, be honest about limits, and tie everything to the customer's outcome.
+
+### Scenario-based demos
+
+A demo builds belief, and belief built on a staged happy path collapses at the first real case. Build demos around the customer's own scenario:
+
+<Compare>
+  <Option title="Generic showcase" verdict="bad">
+    A chatbot answering trivia, or a polished flow on hand-picked sample data. Impressive for ten minutes, irrelevant to the customer's process, and it sets expectations the production system can't meet.
+  </Option>
+  <Option title="Scenario-based demo" verdict="good">
+    The customer's actual workflow with realistic (anonymized or synthetic but representative) data, including messy cases: a blurry scan, a German email thread, a duplicate invoice. **Show a failure on purpose** and show what catches it: the evidence link, the escalation, the human step. End with the measured error rates from a small eval, not with adjectives.
+  </Option>
+</Compare>
+
+Showing failure is the counterintuitive part. It's what makes the success credible, it sets the right expectation (a checked assistant, not an oracle), and it demonstrates that the design handles errors, which is what the security and risk people in the room actually care about.
+
+### Handling technical objections
+
+Objections are usually a real concern in technical clothing. Answer the concern with evidence and design, not reassurance:
+
+| Objection | The concern behind it | A good answer |
+|---|---|---|
+| "It hallucinates." | Wrong outputs will hurt us and we won't notice | Ground outputs in retrieved or live data with evidence references; validate in code; route by risk to humans; **show the measured error rate on their cases** and the monitoring that tracks it |
+| "Our data can't leave our environment." | Confidentiality, regulation, contractual obligations | Show the data flow and what's actually sent (minimized). Explain the options: commercial data not used for training by default, zero-data-retention arrangements for eligible features, delivery through their existing cloud (Bedrock, Vertex AI, Claude Platform on AWS) with their IAM and billing. Check each against their actual obligation (*Compliance & data governance*) |
+| "It'll be too expensive at scale." | Unbounded variable cost | Cost per unit of work against today's cost, with a sensitivity table; caching, model tiering and batch for offline work; spend limits and alerts |
+| "We'll be locked in." | Strategic dependency on one vendor | Claude is available through several clouds; prompts, eval suites and tool servers (MCP) are portable assets; a thin client layer keeps the provider swappable; the eval suite is what makes any future switch measurable rather than a leap of faith |
+| "It'll replace my team." | Job security, change resistance | Be honest about what changes. Show the decomposition: humans keep accountable decisions; the time goes to work currently backlogged. Involve users in the pilot and the feedback loop |
+| "AI isn't accurate enough for us." | Unclear quality bar | Agree on the bar first (from the current process's own error rate), then test against it on their data |
+
+### Joint scoping with Anthropic
+
+Partner architects don't scope large engagements alone. Through the Claude Partner Network, Anthropic provides **dedicated Applied AI engineers to partners working on live customer deals** and **technical architects to help scope more complex implementations**. In practice, you bring discovery output (the use case, volumes, constraints, assumptions and the proposed architecture), and the joint session sharpens it: whether the pattern fits, what platform features and routes apply, which risks are known from similar deployments. The engagement mechanics vary and change, so check current details through the partner program rather than relying on a fixed process. The architect's job is to arrive with a scoped, measurable proposal so that time is spent on hard questions, not on rediscovering the basics.
+
+<KeyTakeaways>
+- One architecture, many projections: sponsors see outcomes, cost and risk; security sees data flows and controls; engineers see components and contracts; operations sees failure modes and runbooks.
+- Present decisions as a few options compared on cost, risk and reversibility, with a recommendation, a revisit trigger, a decision owner and a date. Decide reversible choices fast; review irreversible ones carefully.
+- Answer "is it accurate?" with eval and pilot results in business terms: rates by kind of outcome, the consequence of each error and what contains it, and ongoing measurement.
+- Keep a small documentation set, each artifact with one audience and owner: context diagram, data-flow diagram with trust boundaries, component responsibilities (including what each never does), prompt and model inventory, eval plan, ADRs, runbooks, outcome document.
+- ADRs for LLM systems need measurable revisit triggers, because models, prices and features change.
+- The sponsor's outcome document leads with the bottom line and the decision needed, compares every metric with a baseline and target, and reports problems plainly.
+- Handoff guidance states non-negotiables with reasons, component and output contracts, pinned models and prompts, the eval harness, and acceptance criteria.
+- In go-to-market work, demo the customer's scenario with realistic data and an honest failure case, answer objections with design and evidence, and arrive at joint scoping with Anthropic already scoped.
+</KeyTakeaways>
+
+<QuizSet>
+
+<Quiz
+  scenario="In a steering meeting, the CFO asks the architect: 'Before I approve the rollout, is this thing accurate?' The pilot's offline eval shows 89% correct recommendations, 9% incomplete and 2% misleading; all misleading cases were caught by clerks during review."
+  question="Which response is most appropriate?"
+  options={[
+    { text: "Explain that it uses a frontier model that leads public benchmarks, so accuracy will be excellent.", why: "General benchmarks say nothing about this task, and the CFO still doesn't know what happens when it's wrong." },
+    { text: "Say it's 89% accurate, and that the team will keep tuning the prompt to reach 100% before rollout.", why: "Promises an impossible target for a probabilistic system and hides the error types and their containment." },
+    { text: "Give results by outcome type on real cases, how errors were caught, and how rates will be monitored.", correct: true, why: "89 of 100 correct, 9 incomplete and finished by clerks, 2 misleading and all caught at review: error rates in business terms, with consequences, controls and ongoing measurement, give the CFO what's needed to decide." },
+    { text: "Offer to walk the CFO through how the model generates text, so they can judge accuracy themselves.", why: "Mechanism isn't the question. The CFO needs outcomes and risk, not architecture." },
+  ]}
+/>
+
+<Quiz
+  scenario="A bank's security review of a document-summarization assistant has stalled for five weeks. Reviewers keep sending new questions: which systems send data to the model, whether customer identifiers leave the bank's network, how long data is retained, and who can access outputs."
+  question="What's the most effective way to unblock it?"
+  options={[
+    { text: "A data-flow diagram with trust boundaries and the controls at each crossing, walked through live.", correct: true, why: "The questions are all about data flows. One artifact answering every crossing (data, identity, retention, contract, evidence) turns open-ended questioning into a checklist the reviewers can approve or challenge." },
+    { text: "Escalate to the executive sponsor, who can ask the security team to expedite the review.", why: "Pressure doesn't answer the questions and damages the relationship with the people who must approve." },
+    { text: "Send the full 70-page architecture document, which already answers every one of their questions in detail.", why: "The answers may be in there, but reviewers have to dig. A targeted artifact for this audience works better." },
+    { text: "Switch to a model provider whose security documentation the bank has already approved.", why: "A drastic change that doesn't address the bank's questions about your own system's data flows." },
+  ]}
+/>
+
+<Quiz
+  scenario="An architecture review is choosing between two options for a support assistant's knowledge base: (A) a managed retrieval service that can be swapped in a week, and (B) migrating all support content into a new proprietary content platform, a nine-month program. The review has stalled for a month over which retrieval approach will produce better answers."
+  question="How should the architect reframe the discussion?"
+  options={[
+    { text: "Insist on a full benchmark of both approaches, so the decision rests on evidence, not opinion.", why: "Proportionate evidence matters, but treating both decisions as equally weighty is the reason the review stalled." },
+    { text: "Frame both by cost, risk and reversibility: decide A now and measure; give B the careful review.", correct: true, why: "Reversibility tells the room how much certainty each decision needs. Two-way doors should be decided quickly and measured with evals; one-way doors deserve the slow review with explicit criteria." },
+    { text: "Recommend B, since one content platform is strategically cleaner than another point solution.", why: "It may be right eventually, but it commits to the least reversible option without evidence." },
+    { text: "Leave the decision to the engineering team, since retrieval quality is a technical question.", why: "B has major cost and organizational impact. Its decision owner isn't only engineering." },
+  ]}
+/>
+
+<Quiz
+  scenario="Six months after launch, a new engineering lead removes the 'evidence' field from an extraction assistant's output schema to reduce output tokens. Quality audits later find a rise in unsupported values. Nobody on the current team knew why the field had been required."
+  question="Which documentation practice would most directly have prevented this?"
+  options={[
+    { text: "More detailed code comments in the schema file, explaining what each output field is for and how it's used.", why: "Helpful, but comments rarely record the alternatives, the trade-off or the conditions for revisiting." },
+    { text: "A weekly status email to the sponsor summarizing design decisions as they're made.", why: "Sponsor communication doesn't reach the engineer changing the schema." },
+    { text: "A longer onboarding program that walks new engineers through the system's history.", why: "It might help, but nothing durable records why the decision was made." },
+    { text: "An ADR on why evidence is required, a handoff guide listing it, and an eval that guards it.", correct: true, why: "The ADR preserves the reasoning (risk controlled, alternatives, cost, revisit triggers), the handoff lists it as a non-negotiable, and the eval gate catches the regression even if someone misses the docs." },
+  ]}
+/>
+
+<Quiz
+  scenario="You're preparing a demo of a claims-intake assistant for an insurer's operations and risk leaders. The sales lead wants to use ten hand-picked, clean claims that always work."
+  question="What's the best approach?"
+  options={[
+    { text: "Use the clean claims: first impressions matter, and edge cases can be covered in follow-ups.", why: "It sets expectations production can't meet, and the risk leaders will ask about failures anyway." },
+    { text: "Use realistic, messy anonymized claims, show one it gets wrong and what catches it, cite eval rates.", correct: true, why: "A scenario-based demo with an honest failure (or escalation) makes success credible, sets the right expectations and shows the controls the risk audience cares about." },
+    { text: "Skip the live demo and walk through the architecture diagram, instead, which avoids any risk of failure.", why: "Operations leaders want to see their process working. A diagram doesn't build that belief." },
+    { text: "Use a broad generic chatbot demo, to show the model can handle almost any task they bring.", why: "Breadth on irrelevant tasks says nothing about the customer's scenario." },
+  ]}
+/>
+
+</QuizSet>

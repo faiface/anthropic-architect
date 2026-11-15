@@ -1,0 +1,444 @@
+Most enterprise Claude work doesn't end in a chat bubble. It ends in a database row, an API call, a ticket field or a payment instruction. Invoices become ledger entries, support emails become routed cases, contracts become obligation records. For that, the model's output has to be something a machine can consume: it must parse, it must fit the schema, and it must be *right*.
+
+Those are three different problems. Current Claude models solve the first two at the API level. The third (whether the values are true) is still yours, and confusing the layers is the most common mistake in extraction systems. This lesson covers the mechanisms, how to design schemas that don't pressure the model into inventing data, and the validation pipeline that turns "valid JSON" into "trustworthy data".
+
+<Callout type="mental">
+**Three layers of trust: syntax, semantics, truth.** Structured outputs guarantee *syntax*: the response parses and matches your schema. Your code checks *semantics*: totals add up, dates are plausible, IDs exist. Grounding and humans establish *truth*: the values actually came from the source. Each layer catches what the one before it can't.
+</Callout>
+
+## The old way and why it broke
+
+Before structured outputs, teams got JSON out of LLMs with a stack of workarounds:
+
+- "Return only valid JSON. Do not include any other text." in the prompt
+- Prefilling the assistant turn with `{` so the model had to continue a JSON object
+- Regex to strip markdown fences and preambles
+- `json.loads` inside a retry loop
+- Forcing a tool call and reading its input as the "output"
+
+This mostly worked, and failed in exactly the ways that hurt at volume: a preamble slips through on 0.5% of requests, a trailing comma breaks the parser, a field name drifts from `invoice_no` to `invoice_number`, an enum value comes back as "Medium-High". Each failure is rare. At a million documents a month, rare is a queue of exceptions.
+
+On current models, the workarounds are also obsolete at the API level: **assistant prefill returns a 400**, and forced `tool_choice` (`any` or a named tool) returns a 400 on Opus 5.5, Sonnet 5.5 and Fable 5.x. The replacement is built in.
+
+## The mechanisms
+
+### JSON outputs: `output_config.format`
+
+You pass a JSON schema; the response's text block is guaranteed to be JSON matching it. In Python, the easiest path is `client.messages.parse()` with a Pydantic model: the SDK converts the model to a schema, sends it as `output_config.format`, validates the response and hands you a typed object.
+
+```python title="parse_contact.py"
+from typing import Literal
+from pydantic import BaseModel, Field
+import anthropic
+
+class LeadInfo(BaseModel):
+    name: str
+    email: str | None = Field(description="Email exactly as written, or null if none is given.")
+    plan_interest: Literal["starter", "business", "enterprise", "unknown"]
+    demo_requested: bool
+
+client = anthropic.Anthropic()
+
+response = client.messages.parse(
+    model="claude-opus-5-5",
+    max_tokens=2000,
+    messages=[{"role": "user", "content": f"Extract the lead details from this email:\n<email>\n{email_body}\n</email>"}],
+    output_format=LeadInfo,
+)
+lead = response.parsed_output     # a validated LeadInfo instance
+```
+
+At the wire level, the same thing is a schema under `output_config`:
+
+```json title="request body (excerpt)"
+{
+  "model": "claude-opus-5-5",
+  "max_tokens": 2000,
+  "output_config": {
+    "format": {
+      "type": "json_schema",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "name": {"type": "string"},
+          "email": {"type": ["string", "null"]},
+          "plan_interest": {"type": "string", "enum": ["starter", "business", "enterprise", "unknown"]},
+          "demo_requested": {"type": "boolean"}
+        },
+        "required": ["name", "email", "plan_interest", "demo_requested"],
+        "additionalProperties": false
+      }
+    }
+  },
+  "messages": [...]
+}
+```
+
+Every object in the schema must set `additionalProperties: false`. With thinking on, the response may start with `thinking` blocks; find the `text` block by type, as always.
+
+### Strict tool use: `strict: true`
+
+When the structured data is the *input to an action* (create a case, book a slot, run a query), the natural place for the schema is the tool definition. Setting `strict: true` makes Claude's `tool_use` input match the tool's `input_schema` exactly, so your tool code never receives a missing required field or a wrong type.
+
+```python title="strict_tool.py"
+create_case = {
+    "name": "create_support_case",
+    "description": "Open a case in the support system for an issue the customer reported. "
+                   "Use when the customer describes a problem that needs follow-up by the support team.",
+    "strict": True,
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "product": {"type": "string", "enum": ["database", "storage", "networking", "billing", "other"]},
+            "severity": {"type": "string", "enum": ["sev1", "sev2", "sev3"]},
+            "summary": {"type": "string", "description": "One sentence, in the customer's terms."},
+        },
+        "required": ["product", "severity", "summary"],
+        "additionalProperties": False,
+    },
+}
+
+response = client.messages.create(
+    model="claude-opus-5-5",
+    max_tokens=4000,
+    tools=[create_case],
+    messages=[{"role": "user", "content": ticket_text + "\n\nOpen a support case for this ticket."}],
+)
+calls = [b for b in response.content if b.type == "tool_use" and b.name == "create_support_case"]
+if not calls:
+    ...  # tool_choice is auto: a call isn't guaranteed, so check and re-prompt or route
+```
+
+Note the last line. Because forced `tool_choice` is rejected on the newest models, you steer with the prompt ("Open a support case for this ticket") under the default `auto`, and **check that the call happened**. `strict: true` keeps the guarantee that *when* it happens, the input is schema-valid.
+
+### Tools as a schema (the legacy pattern)
+
+For a long time the standard extraction trick was to define a fake tool (`record_invoice`) whose input schema was the desired output, then force Claude to call it. On models that still accept forced tool use it works, but it's a workaround for a feature that now exists. **If the tool call only existed to get JSON back, use `output_config.format` instead.**
+
+| You want | Use |
+|---|---|
+| Claude's *answer* as data (extraction, classification, analysis results) | JSON outputs (`output_config.format`, or `messages.parse()`) |
+| Claude to *call your function* with valid arguments | Strict tools (`strict: true`) |
+| Both in one agent (tools along the way, a structured final report) | Both together: they compose in the same request |
+
+## How constrained decoding works
+
+Structured outputs aren't "the model tries harder to follow the schema". The API **compiles your schema into a grammar** and constrains generation with it. At each step, tokens that would make the output invalid under the grammar are excluded before sampling, so the model can only produce text the schema allows.
+
+<Deep title="Consequences of grammar-constrained generation">
+- **First-use latency.** A new schema has to be compiled. The first request with it is slower; compiled grammars are cached for 24 hours from last use. Changing the schema's structure invalidates that cache (changing only `name` or `description` fields doesn't).
+- **Prompt cache interaction.** The format adds a small system prompt describing the output, and changing `output_config.format` invalidates the prompt cache for that conversation. Keep schemas stable per route.
+- **The grammar applies only to Claude's direct output**, not to thinking. The model can reason freely, and the constraint applies to the final answer.
+- **Complexity has a cost.** Each optional property and each union type multiplies grammar states. The API enforces limits (below) and returns "Schema is too complex for compilation" when a combination of schemas blows up, even if each individual limit is satisfied.
+- **The data handling is distinct.** On zero-data-retention arrangements, prompts and outputs aren't stored, but the schema itself is cached for up to 24 hours. That's why Anthropic says not to put sensitive data such as PHI in schema property names, enum values or patterns.
+</Deep>
+
+### What is guaranteed, and what isn't
+
+| Guaranteed (when `stop_reason` is `end_turn`) | Not guaranteed |
+|---|---|
+| The output parses as JSON | That any value is **correct** or present in the source |
+| Required fields are present | That a value isn't a plausible invention |
+| Field types match | Cross-field consistency (line items sum to the total) |
+| No properties outside the schema | Numeric ranges and string lengths (not enforced by the grammar) |
+| Values come from your enums | Exact enum **capitalization**: compare case-insensitively |
+| | Anything at all when the response is a refusal or truncated |
+
+Constrained decoding makes it *impossible* for the model to return malformed output. It also makes it impossible for the model to refuse the format. **If your schema demands a value the source doesn't contain, the grammar ensures the model produces one anyway.** That's the most important schema design fact in this lesson.
+
+### Schema features and limits
+
+The API supports the common JSON Schema vocabulary: object, array, string, integer, number, boolean, null, `enum`, `const`, `anyOf`, `allOf`, `$ref`/`$defs`, and string formats such as `date`, `date-time`, `email`, `uri` and `uuid`. It does **not** support recursive schemas, numeric constraints (`minimum`, `maximum`), string length constraints, or `additionalProperties` other than `false`.
+
+The Python and TypeScript SDK helpers bridge the gap: they strip unsupported constraints from the schema they send, add them to the field description so Claude still sees them, and **validate the response against the original constraints client-side**. So a Pydantic field with `ge=0` still gets checked, just not by the grammar.
+
+Limits worth knowing, across all strict schemas in one request:
+
+| Limit | Value |
+|---|---|
+| Tools with `strict: true` | 20 |
+| Optional parameters (not in `required`) | 24 |
+| Parameters with union types (`anyOf`, or type arrays like `["string", "null"]`) | 16 |
+
+Two behaviors that surprise people:
+
+- **Property order:** output keeps schema order, except that **required properties come first**, then optional ones. Mark everything required if order matters downstream.
+- **Map/dict fields:** an object with no listed properties can only come back as `{}`. A Pydantic `dict[str, str]` field becomes exactly that. For unknown keys, use an array of `key`/`value` objects.
+
+## Designing schemas that don't force fabrication
+
+### Nullable fields for "not found"
+
+Suppose an invoice extraction schema has `po_number: string`, required. Many invoices have no PO number. The grammar requires a string, the model must produce one, and you get a plausible-looking PO number that doesn't exist, or an empty string, or "N/A", inconsistently. A downstream system matches it against real POs and something bad happens quietly.
+
+The fix is to give the model an honest option:
+
+```json
+"po_number": {
+  "type": ["string", "null"],
+  "description": "Purchase order number exactly as printed. null if the invoice shows no PO number. Never infer one."
+}
+```
+
+And say it in the instructions too: "If a field isn't stated in the document, return null. Don't infer or calculate values that aren't printed."
+
+**Required-but-nullable vs optional.** A required, nullable field forces an explicit decision for every key: the value or `null`. An optional field may simply be missing, which is ambiguous ("not found" or "forgot"?). For extraction, required-but-nullable is usually clearer. Keep the limits in mind: each nullable field counts as a union type (16 max), and each optional field counts toward the 24 optional parameters.
+
+### Enums with an escape hatch
+
+Closed enums are great for routing and analytics, but real data doesn't respect your list. Without an escape hatch, an unexpected document type is forced into the closest wrong bucket. Add `"other"` plus a free-text detail field:
+
+```json
+"document_type": {"type": "string", "enum": ["invoice", "credit_note", "receipt", "statement", "other"]},
+"document_type_other": {"type": ["string", "null"], "description": "What the document is when document_type is 'other', else null."}
+```
+
+Then monitor how often `other` appears and what the detail says. That's your signal for which category to add next.
+
+### Descriptions carry extraction rules
+
+Field `description`s are part of the prompt. Use them for the rules that are specific to one field: units ("in the invoice currency, not converted"), formats ("ISO 8601 date"), normalization ("strip spaces from IBANs"), and provenance ("as printed; do not compute from payment terms").
+
+### Evidence fields for high-stakes values
+
+For values that matter most (amounts, dates, account numbers), add a short verbatim quote field: `total_source_text: "the exact text on the document showing the total"`. When you have the document text, code can check that the quote really appears in it, which catches a class of invented values cheaply. Keep these as **quotes or short explanations**, not "reasoning" fields: asking the model to reproduce its internal reasoning in the output can be declined on current models as `reasoning_extraction`.
+
+### Keep schemas small and specific
+
+One schema per document type beats one giant schema with every possible field optional. A giant schema hits complexity limits, wastes tokens, and invites the model to fill fields that don't apply. Classify first (cheaply), then extract with the type-specific schema.
+
+<ExamTip>
+A frequently tested pattern: an extraction pipeline **returns plausible values for fields that aren't in the source document** (an invented PO number, a guessed date). The right answer is to make those fields nullable (or optional) and instruct the model to return null when the value isn't present. Distractors: "add 'do not hallucinate' to the prompt" (the schema still forces a value), "switch to a more capable model" (same pressure), and "lower the temperature" (not available, and irrelevant).
+</ExamTip>
+
+## Validation layers
+
+Schema validity is the floor. A production pipeline stacks checks, each catching what the previous can't:
+
+<Steps>
+  <Step title="Schema validity (the API)">Structured outputs guarantee parseable, schema-shaped output whenever `stop_reason` is `end_turn`. Check `stop_reason` before trusting anything.</Step>
+  <Step title="Semantic and business validation (your code)">Line items sum to the subtotal; subtotal plus tax equals total; the invoice date isn't in the future; the due date isn't before the invoice date; the vendor exists in the vendor master; the currency matches the vendor's country. These are deterministic checks: cheap, exact, and impossible to express in JSON Schema.</Step>
+  <Step title="Retry with error feedback">When validation fails, send the specific errors back to Claude in the same conversation and ask for a corrected extraction. Many errors are misreads (a 7 read as a 1, a row skipped) that a second look fixes. Cap the attempts.</Step>
+  <Step title="Human review queue">Whatever still fails, plus anything high-value or high-risk regardless of validation, goes to a person with the document, the extraction and the failed checks side by side. Their corrections become eval cases.</Step>
+</Steps>
+
+```python title="extract_invoice.py"
+import base64, json
+import anthropic
+
+client = anthropic.Anthropic()
+MAX_ATTEMPTS = 3
+
+INSTRUCTIONS = (
+    "Extract the invoice fields defined by the output schema from the document above. "
+    "Copy values as printed. If a field isn't stated on the document, return null; "
+    "don't infer or calculate values that aren't printed."
+)
+
+def extract_invoice(pdf_bytes: bytes) -> dict:
+    messages = [{"role": "user", "content": [
+        {"type": "document", "source": {"type": "base64", "media_type": "application/pdf",
+                                        "data": base64.standard_b64encode(pdf_bytes).decode()}},
+        {"type": "text", "text": INSTRUCTIONS},
+    ]}]
+    errors: list[str] = []
+    for _ in range(MAX_ATTEMPTS):
+        response = client.messages.create(
+            model="claude-sonnet-5-5",
+            max_tokens=8000,
+            output_config={
+                "effort": "low",
+                "format": {"type": "json_schema", "schema": INVOICE_SCHEMA},
+            },
+            messages=messages,
+        )
+        if response.stop_reason == "refusal":
+            return {"status": "review", "reason": "refusal"}
+        if response.stop_reason == "max_tokens":
+            return {"status": "review", "reason": "truncated"}   # never parse partial JSON
+
+        text = next(b.text for b in response.content if b.type == "text")
+        invoice = json.loads(text)            # safe: end_turn + structured outputs
+        errors = validate_invoice(invoice)
+        if not errors:
+            return {"status": "ok", "invoice": invoice}
+
+        # Retry with feedback: keep the model's answer, then point at what's wrong.
+        messages += [
+            {"role": "assistant", "content": response.content},
+            {"role": "user", "content": "These checks failed:\n- " + "\n- ".join(errors) +
+             "\nRe-read the document and return a corrected extraction. "
+             "If a value isn't on the document, use null rather than adjusting numbers to fit."},
+        ]
+    return {"status": "review", "reason": "validation", "errors": errors, "draft": invoice}
+
+
+def validate_invoice(inv: dict) -> list[str]:
+    errors = []
+    items = sum(round(li["quantity"] * li["unit_price"], 2) for li in inv["line_items"])
+    if abs(items - inv["subtotal"]) > 0.01:
+        errors.append(f"line items sum to {items:.2f} but subtotal is {inv['subtotal']:.2f}")
+    expected_total = inv["subtotal"] + (inv["tax"] or 0)
+    if abs(expected_total - inv["total"]) > 0.01:
+        errors.append(f"subtotal + tax = {expected_total:.2f} but total is {inv['total']:.2f}")
+    if inv["due_date"] and inv["due_date"] < inv["invoice_date"]:   # ISO dates compare as strings
+        errors.append("due_date is before invoice_date")
+    if not vendor_exists(inv["vendor_name"]):
+        errors.append(f"vendor '{inv['vendor_name']}' not found in vendor master")
+    return errors
+```
+
+Three details carry the design:
+
+- **`stop_reason` first.** A refusal or a truncated response isn't a schema-valid answer. Route it; don't parse it.
+- **The retry tells the model *what* failed**, not just "try again". Blind retries on the same prompt mostly reproduce the same answer.
+- **The feedback warns against fudging.** Without that line, a model told "totals don't add up" may adjust a number to make the arithmetic work. A null plus a human is better than a fabricated reconciliation.
+
+<ExamTip>
+Expect scenarios where the JSON is valid but wrong: totals that don't add up, an end date before a start date, an ID that doesn't exist. **Semantic validation in code catches what schemas can't.** Answers claiming structured outputs "guarantee correct data" are wrong; they guarantee shape. Also recognize the retry-with-feedback loop and the human review queue as the standard way to handle what validation rejects.
+</ExamTip>
+
+## An extraction pipeline end to end
+
+<Diagram
+  caption="A document-extraction pipeline. Claude reads and extracts; code validates and writes; humans handle exceptions; corrections feed the eval set."
+  chart={`
+flowchart LR
+  IN["Inbound PDFs and emails"] --> CL["Classify document type (cheap model)"]
+  CL --> EX["Extract with type-specific schema"]
+  EX --> VA{"Code: semantic validation"}
+  VA -->|"pass"| SR["System of record"]
+  VA -->|"fail"| RT["Retry with error feedback"]
+  RT --> VA
+  RT -->|"attempts exhausted"| HQ["Human review queue"]
+  HQ --> SR
+  HQ --> EV["Corrections become eval cases"]
+`}
+/>
+
+**Getting documents in.** PDFs go in as `document` content blocks, either base64-encoded inline or as a reference to a file uploaded once through the Files API (useful when the same document is queried repeatedly). Claude reads both the text and the visual layout of PDF pages, which matters for tables and forms. Put the document before the instructions.
+
+**Model and effort.** Extraction is mostly reading and copying, so it rarely needs the top tier. Start with a mid or low tier at low effort, and let evals tell you where that fails. Hard documents (dense tables, handwriting, multi-page reconciliation) can route to a stronger configuration.
+
+**Volume.** A backlog of 200,000 invoices that nobody needs back in seconds belongs on the **Message Batches API**: 50% of the price, results within 24 hours (usually much sooner), and structured outputs work in batches. Key each request with a `custom_id` so results, which arrive in any order, map back to documents.
+
+```python title="backlog_batch.py"
+batch = client.messages.batches.create(requests=[
+    {
+        "custom_id": f"invoice-{doc.id}",
+        "params": {
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 8000,
+            "output_config": {"effort": "low",
+                              "format": {"type": "json_schema", "schema": INVOICE_SCHEMA}},
+            "messages": build_messages(doc),
+        },
+    }
+    for doc in backlog
+])
+# Later: iterate client.messages.batches.results(batch.id), validate each by custom_id,
+# and send failures through the same retry/review path as the real-time pipeline.
+```
+
+### Traceability: citations vs structured outputs
+
+Auditors and reviewers often want to know *where* each extracted value came from. The Citations API does exactly that: enable `citations` on document blocks and Claude's answer comes back as text blocks carrying `cited_text` and precise locations (page ranges for PDFs, character ranges for text).
+
+But **citations and structured outputs are incompatible**: enabling citations on a document while setting `output_config.format` returns a 400. Citations interleave citation blocks with text, which can't coexist with a strict JSON grammar. You have to choose a design:
+
+<Compare>
+  <Option title="Line-per-field with citations" verdict="good">
+    Anthropic's documented pattern: ask for one line per field (`field: value`) with citations enabled, then parse the lines in code and attach each line's citations. You get API-verified source locations per value. You give up the schema guarantee, so your parser must check that every field has a value and at least one citation.
+  </Option>
+  <Option title="Two passes" verdict="neutral">
+    Pass 1 extracts with structured outputs (schema guarantee). Pass 2 sends the document with citations enabled plus the extracted values, asking Claude to locate the supporting passage for each. Strong traceability and a guaranteed shape, at roughly double the cost and latency. Good for high-value documents.
+  </Option>
+  <Option title="Quote fields in the schema" verdict="neutral">
+    Add verbatim source-quote fields to the schema and check them against the document text in code. Cheap and keeps one pass, but you only get text matches, not API-verified locations, and you need the document text locally to check.
+  </Option>
+</Compare>
+
+<ExamTip>
+If a design requires **both** a guaranteed JSON schema **and** per-field citations in the same request, it won't work: the API rejects the combination. The right answer splits the work (two passes, or line-per-field citations parsed in code). Likewise, if outputs drift in format ("sometimes there's a preamble", "field names vary"), the fix is structured outputs, not a stronger "return only JSON" instruction or a prefill (which current models reject).
+</ExamTip>
+
+## Truncation and refusals
+
+Two stop reasons break the schema guarantee, and an extraction pipeline must handle both explicitly:
+
+| `stop_reason` | What you get | What to do |
+|---|---|---|
+| `max_tokens` | Output cut off mid-object; it won't match the schema. | Never parse it. Raise `max_tokens` (stream if large) and retry, or route to review. Remember thinking counts toward `max_tokens`. For huge outputs (thousands of line items), extract in pages or sections instead. |
+| `refusal` | HTTP 200, but the content may not match the schema; `stop_details` may give a category. | Don't parse as data. Route to review or a fallback. A property that asks for step-by-step reasoning can trigger a `reasoning_extraction` refusal, so ask for short explanations instead. |
+| `end_turn` | Schema-valid output. | Parse, then run semantic validation. |
+
+A pipeline that only catches `json.JSONDecodeError` treats these as parse errors at best and silently stores partial data at worst. Branch on `stop_reason` first.
+
+<KeyTakeaways>
+- Structured outputs (`output_config.format`, or `messages.parse()` with Pydantic) guarantee syntax by grammar-constrained decoding. They don't guarantee correct values.
+- Use strict tools (`strict: true`) for valid action inputs; with `tool_choice: auto`, check that the call actually happened.
+- Forced-tool extraction and prefill are legacy patterns; on current models, forced tool choice and prefill return 400s.
+- Make fields nullable (or optional) for "not found" and say so in the instructions, or the schema forces the model to invent a value.
+- Add `other` plus a detail field to enums, put field-specific rules in descriptions, and keep schemas small and per document type.
+- Stack validation: schema → semantic checks in code → retry with specific error feedback → human review. Feed corrections back into evals.
+- Citations and structured outputs can't share a request. Use line-per-field citations, two passes, or quote fields, depending on cost and traceability needs.
+- Check `stop_reason` before parsing: `max_tokens` and `refusal` responses aren't schema-valid answers.
+</KeyTakeaways>
+
+<QuizSet>
+
+<Quiz
+  scenario="An accounts-payable pipeline uses structured outputs with a schema where every field, including purchase_order_number, is a required string. Auditors find that about 6% of invoices without a PO number were stored with realistic-looking PO numbers that don't exist."
+  question="What's the most appropriate fix?"
+  options={[
+    { text: "Add 'Never invent PO numbers; only copy one that is printed on the invoice' to the system prompt.", why: "The schema still requires a string, so the grammar forces the model to output one. The instruction fights the schema." },
+    { text: "Make purchase_order_number nullable, return null when no PO appears, and check non-null values against the PO system.", correct: true, why: "This removes the pressure to fabricate and adds a cheap deterministic check for the values that are returned." },
+    { text: "Move extraction from Sonnet 5.5 to Fable 5.2, whose stronger grounding makes it less likely to invent missing values.", why: "A more capable model faces the same constraint: the schema demands a string where none exists." },
+    { text: "Drop structured outputs and parse free text with a regex that only accepts well-formed PO numbers.", why: "A fabricated PO number is well-formed too. That reintroduces format failures without fixing the fabrication, which comes from the requirement to produce a value." },
+  ]}
+/>
+
+<Quiz
+  question="A team says: 'We use structured outputs now, so we can drop our post-extraction validation.' Which response is correct?"
+  options={[
+    { text: "Agreed: constrained decoding guarantees valid output, so the extracted values will match what the source document says.", why: "It guarantees the output matches the schema's shape and types, not that the values are correct or present in the source." },
+    { text: "Agreed, provided numeric fields carry minimum and maximum constraints so out-of-range values can't be generated.", why: "Numeric constraints aren't enforced by the grammar (SDK helpers validate them client-side), and ranges still don't catch wrong-but-plausible values." },
+    { text: "Disagree: switch back to forced tool use, whose input validation also rejects values that don't fit the source.", why: "Forced tool use gives the same shape-only guarantee, and returns a 400 on the newest models." },
+    { text: "Disagree: keep semantic checks (totals reconcile, dates plausible, IDs exist); schemas guarantee shape, not truth.", correct: true, why: "Syntax, semantics and truth are separate layers. Business validation in code is what catches valid-but-wrong data." },
+  ]}
+/>
+
+<Quiz
+  scenario="A compliance team requires that every value extracted from loan agreements be traceable to an exact location in the source PDF. The engineering team's design sends each PDF with citations enabled and a JSON schema in output_config.format."
+  question="What will happen, and what should they do?"
+  options={[
+    { text: "It works: with citations enabled, the API attaches a source location to each field of the JSON output.", why: "Citations and structured outputs are incompatible; the API rejects the combination." },
+    { text: "It returns a 400. Use citations with a line-per-field response parsed in code, or extract first, then locate values in a cited pass.", correct: true, why: "Both documented approaches give per-value source locations; the choice depends on whether the schema guarantee is worth a second call." },
+    { text: "It succeeds but citations are silently dropped, so add 'cite the page and clause for each value' to the prompt.", why: "The API returns an error rather than silently dropping citations, and prose 'citations' aren't verified locations." },
+    { text: "It returns a 400. Keep the schema and drop traceability, since a guaranteed shape matters more to downstream systems than page references.", why: "Traceability is a stated compliance requirement. Abandoning it isn't an option when workable designs exist." },
+  ]}
+/>
+
+<Quiz
+  scenario="An extraction service for long shipping manifests occasionally stores records with only half the line items. Logs show those responses have stop_reason max_tokens. The code catches JSON parse errors, but some truncated outputs were repaired by a 'JSON fixer' library before storage."
+  question="What's the best fix?"
+  options={[
+    { text: "Check stop_reason before parsing; retry max_tokens cases with a higher limit (streaming) or page by page, and drop the JSON fixer.", correct: true, why: "Truncated output isn't schema-valid data. Detect it via stop_reason and give the model room, or split the document; repairing partial JSON hides data loss." },
+    { text: "Add 'Always include every line item, however long the manifest' to the prompt, and keep the JSON fixer as a safety net for stragglers.", why: "The model isn't choosing to omit items; it's being cut off by the output cap, and the fixer still hides the loss." },
+    { text: "Enable strict: true on a tool, since grammar-constrained output is guaranteed to close every array and object.", why: "Strict tools have the same limitation: a response cut off by max_tokens may not match the schema." },
+    { text: "Lower effort so less of the output budget goes to thinking, leaving more room for line items in long manifests.", why: "This could reduce thinking tokens, but manifests whose item lists exceed the cap still truncate, and truncation stays undetected." },
+  ]}
+/>
+
+<Quiz
+  scenario="A document classifier returns document_type as an enum of invoice, receipt or credit_note. Operations notice that bank statements and purchase orders, which arrive occasionally, are being filed as invoices."
+  question="What's the best schema change?"
+  options={[
+    { text: "Remove the enum and let the model return a free-form type string, so any new document types are captured as soon as they appear.", why: "That loses the guarantees downstream routing depends on and reintroduces label drift." },
+    { text: "Add more invoice examples to the prompt, highlighting what distinguishes real invoices from other paperwork.", why: "The model still has no correct option for a bank statement; better invoice examples don't create one." },
+    { text: "Add 'other' to the enum with a nullable detail field, route 'other' to review, and monitor it to decide which types to add.", correct: true, why: "A closed enum forces unknown types into the nearest wrong bucket. An escape hatch plus monitoring keeps the guarantee and surfaces new categories." },
+    { text: "Make document_type optional so the model can leave it out when a document doesn't clearly fit any category.", why: "An omitted field is ambiguous and breaks routing; an explicit 'other' is clearer and still schema-guaranteed." },
+  ]}
+/>
+
+</QuizSet>

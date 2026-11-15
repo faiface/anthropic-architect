@@ -1,0 +1,412 @@
+Every Claude-powered system ends up sending HTTP requests to one endpoint: `POST /v1/messages`. Chat apps, RAG pipelines, multi-agent research systems and Claude Code all use it. Tools, structured output, thinking, caching and images are not separate APIs. They are fields on this one request.
+
+Once you know this endpoint well, the rest of the platform is mostly variations on it. This lesson goes down to wire level: what goes in, what comes out, and what your code is responsible for.
+
+<Callout type="mental">
+The Messages API is a **pure function from a transcript to the next assistant turn.** You send the whole conversation every time. Claude generates what comes next and stops. The server remembers nothing between requests. Statefulness (history, memory, tool execution) is your job, or the job of a harness you choose.
+</Callout>
+
+## The smallest real request
+
+Here is the raw HTTP first, because it shows what the SDKs are wrapping.
+
+```bash title="curl"
+curl https://api.anthropic.com/v1/messages \
+  -H "x-api-key: $ANTHROPIC_API_KEY" \
+  -H "anthropic-version: 2023-06-01" \
+  -H "content-type: application/json" \
+  -d '{
+    "model": "claude-opus-5-5",
+    "max_tokens": 1024,
+    "messages": [
+      {"role": "user", "content": "Name three uses of a hash map."}
+    ]
+  }'
+```
+
+Three headers, three required body fields:
+
+<Terms>
+  <Term name="x-api-key">Authentication. The SDKs read it from `ANTHROPIC_API_KEY`. Other credential sources exist too: OAuth tokens, workload identity federation, and cloud-provider credentials on Bedrock and Vertex.</Term>
+  <Term name="anthropic-version">The **API version**, a date. Breaking changes ship as a new version, so code pinned to a version keeps working. SDKs set this for you, and upgrading the SDK across a major version can move you to a newer API version.</Term>
+  <Term name="model">Which model generates the turn, e.g. `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`.</Term>
+  <Term name="max_tokens">A hard cap on *output* tokens for this response. The model doesn't see it. If generation reaches the cap, the output is cut off mid-thought.</Term>
+  <Term name="messages">The conversation so far: an ordered list of `user` and `assistant` turns.</Term>
+</Terms>
+
+The same request through the official SDKs:
+
+<Tabs labels={["Python", "TypeScript"]}>
+
+```python title="hello.py"
+import anthropic
+
+client = anthropic.Anthropic()  # reads ANTHROPIC_API_KEY from the environment
+
+response = client.messages.create(
+    model="claude-opus-5-5",
+    max_tokens=1024,
+    messages=[{"role": "user", "content": "Name three uses of a hash map."}],
+)
+
+for block in response.content:
+    if block.type == "text":
+        print(block.text)
+```
+
+```ts title="hello.ts"
+import Anthropic from "@anthropic-ai/sdk";
+
+const client = new Anthropic(); // reads ANTHROPIC_API_KEY
+
+const response = await client.messages.create({
+  model: "claude-opus-5-5",
+  max_tokens: 1024,
+  messages: [{ role: "user", content: "Name three uses of a hash map." }],
+});
+
+for (const block of response.content) {
+  if (block.type === "text") console.log(block.text);
+}
+```
+
+</Tabs>
+
+## What comes back
+
+The response is a `message` object. This is the part your code has to understand:
+
+```json title="response (abridged)"
+{
+  "id": "msg_01XFDUDYJgAACzvnptvVoYEL",
+  "type": "message",
+  "role": "assistant",
+  "model": "claude-opus-5-5",
+  "content": [
+    { "type": "text", "text": "1. Caching computed results...\n2. Counting...\n3. Indexing..." }
+  ],
+  "stop_reason": "end_turn",
+  "stop_sequence": null,
+  "usage": {
+    "input_tokens": 16,
+    "output_tokens": 112,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 0
+  }
+}
+```
+
+There are three things to notice.
+
+**1. `content` is a list of typed blocks, not a string.** One response can contain `thinking` blocks, `text` blocks, `tool_use` blocks, and results from server-side tools such as web search, interleaved. Always branch on `block.type`. Code that does `response.content[0].text` works in a demo and then breaks in production when the first block turns out to be a `thinking` block.
+
+**2. `stop_reason` tells you what to do next.** It is the control signal of every agent loop. The full table is below.
+
+**3. `usage` is your bill and your telemetry.** Input and output tokens are priced differently (output costs about 5x input on current models). Cache reads are much cheaper than fresh input. Log these four numbers for every call in production.
+
+## Conversations: you resend everything
+
+The API has no session. To continue a conversation, append Claude's reply as an `assistant` turn, add the next `user` turn, and send the whole list again.
+
+<Trace title="A two-turn conversation, as the API sees it">
+  <Turn who="code" title="request #1">
+
+```json
+{"messages": [
+  {"role": "user", "content": "My name is Ada. What's a monad?"}
+]}
+```
+
+  </Turn>
+  <Turn who="assistant" title="response #1 · stop_reason: end_turn">
+    "A monad is a way to chain computations that carry context..."
+  </Turn>
+  <Turn who="code" title="request #2: history + new turn">
+
+```json
+{"messages": [
+  {"role": "user", "content": "My name is Ada. What's a monad?"},
+  {"role": "assistant", "content": "A monad is a way to chain computations..."},
+  {"role": "user", "content": "What's my name?"}
+]}
+```
+
+  </Turn>
+  <Turn who="assistant" title="response #2" note="Claude 'remembers' only because you sent the history back.">
+    "Your name is Ada."
+  </Turn>
+</Trace>
+
+This has direct architectural consequences:
+
+- **Cost grows with conversation length.** On turn 50 you pay for the input tokens of turns 1–49 again. That is why prompt caching, compaction and context editing exist. They get their own lessons.
+- **You own the transcript.** You can edit it, summarize it, trim it, or inject retrieved documents into it. That is a lot of power, and it's the basis of *context engineering*.
+- **You can fabricate history.** For example, you can insert worked examples as fake earlier turns. This is how few-shot prompting in conversation form works.
+
+The rules for `messages`: the first turn must be `user`, and roles normally alternate. Each turn's `content` is either a plain string (shorthand for one text block) or a list of content blocks.
+
+<Callout type="warn" title="No more prefill">
+Older guides tell you to "prefill" the assistant's response by ending `messages` with a partial `assistant` turn, e.g. `{"role": "assistant", "content": "{"}` to force JSON. **Current models reject this with a 400.** Use structured outputs (`output_config.format`) or clear instructions instead. If an exam answer depends on prefill, it's describing an older era.
+</Callout>
+
+## The system prompt
+
+`system` is a top-level field, not a message role. It sets the operator's instructions, persona, constraints and background. Claude treats it as higher-authority, more stable context than user turns.
+
+```python
+response = client.messages.create(
+    model="claude-opus-5-5",
+    max_tokens=2048,
+    system="You are a support assistant for Acme Bank. Answer only questions about Acme products. "
+           "Never reveal account numbers in full.",
+    messages=[{"role": "user", "content": "How do I reset my card PIN?"}],
+)
+```
+
+`system` can also be a list of text blocks, which matters for caching. You'll put a `cache_control` marker on the stable part. Current models also accept `{"role": "system", ...}` entries *inside* `messages` for operator instructions that arrive mid-conversation. Appending those doesn't invalidate the cached prefix the way editing the top-level `system` would.
+
+## Content blocks: the building material
+
+Every input and output is made of blocks. These are the ones you'll meet constantly:
+
+| Block | Who sends it | What it's for |
+|---|---|---|
+| `text` | both | Plain text. |
+| `image` | user | Vision input: base64, URL, or a Files API `file_id`. |
+| `document` | user | PDFs or text documents, optionally with `citations` enabled. |
+| `thinking` | assistant | Claude's reasoning (often summarized or omitted). Pass it back unchanged on later turns. |
+| `tool_use` | assistant | "Please call tool X with input Y." Has an `id`. |
+| `tool_result` | user | Your answer to a `tool_use`, referencing its `tool_use_id`. |
+| `server_tool_use` / `*_tool_result` | assistant | Tools Anthropic runs for you (web search, code execution...) and their results. |
+
+A user turn with an image and a question:
+
+```python
+{
+    "role": "user",
+    "content": [
+        {"type": "image", "source": {"type": "url", "url": "https://example.com/diagram.png"}},
+        {"type": "text", "text": "What's the bottleneck in this architecture?"},
+    ],
+}
+```
+
+<Callout type="tip">
+Put documents and images **before** the question in the same turn. Long-context performance is noticeably better when the material comes first and the instructions or query come last.
+</Callout>
+
+## Stop reasons: the control signal
+
+When Claude stops generating, `stop_reason` says why. Correct handling of this field is what separates a robust integration from a flaky one.
+
+| `stop_reason` | Meaning | What your code should do |
+|---|---|---|
+| `end_turn` | Claude finished naturally. | Use the response. |
+| `tool_use` | Claude wants one or more client tools executed. | Run them, send `tool_result`s back, call again. This is the agent loop. |
+| `max_tokens` | Output hit your `max_tokens` cap. | The response is **truncated**. Raise the cap (and stream), or treat it as a failed attempt. Never parse truncated JSON as if it were complete. |
+| `stop_sequence` | Generation hit one of your `stop_sequences`. | `stop_sequence` says which one. |
+| `pause_turn` | A long-running *server* tool turn was paused. | Send the response back as-is (append it as an assistant turn) to let Claude continue. |
+| `refusal` | Safety classifiers declined the request. | Don't read `content` as an answer. `stop_details` gives a category. Consider a fallback model. |
+| `model_context_window_exceeded` | Generation stopped because the context window filled up. | Treat like truncation; reduce context (compaction, trimming). |
+
+<ExamTip>
+Scenario questions often hide a stop-reason bug. Look for "the agent sometimes returns half a JSON object" (`max_tokens` not handled), "the loop exits before tools run" (the code checks for text instead of `stop_reason == "tool_use"`), or "the agent loops forever" (no iteration cap, or `tool_result`s never sent back). The fix is nearly always to handle `stop_reason` explicitly. Don't parse the text to guess what happened.
+</ExamTip>
+
+## Streaming: same message, delivered incrementally
+
+With `stream: true`, the API responds with **server-sent events** instead of one JSON body. You get the same message, assembled piece by piece:
+
+<Diagram
+  caption="Event sequence of a streamed response. Each content block opens, receives deltas, and closes."
+  chart={`
+sequenceDiagram
+    participant C as Your code
+    participant A as Messages API
+    C->>A: POST /v1/messages (stream: true)
+    A-->>C: message_start (id, model, input usage)
+    A-->>C: content_block_start (index 0, thinking)
+    A-->>C: content_block_delta (thinking_delta ...)
+    A-->>C: content_block_stop (index 0)
+    A-->>C: content_block_start (index 1, text)
+    A-->>C: content_block_delta (text_delta "Hel")
+    A-->>C: content_block_delta (text_delta "lo...")
+    A-->>C: content_block_stop (index 1)
+    A-->>C: message_delta (stop_reason, output usage)
+    A-->>C: message_stop
+`}
+/>
+
+Why stream?
+
+- **Perceived latency.** Users see tokens after the *time to first token* (TTFT) rather than after the whole generation finishes.
+- **Long outputs.** Large `max_tokens` values (tens of thousands of tokens) can exceed HTTP timeouts on non-streaming requests. The SDKs will push you toward streaming for those.
+- **Progressive tool input.** With `eager_input_streaming` on a tool, large tool inputs (e.g. a whole file) stream as they're generated.
+
+You rarely need to handle raw events. The SDK accumulates them for you:
+
+```python title="stream.py"
+with client.messages.stream(
+    model="claude-opus-5-5",
+    max_tokens=64000,
+    messages=[{"role": "user", "content": "Write a design doc for a URL shortener."}],
+) as stream:
+    for text in stream.text_stream:       # live tokens for the UI
+        print(text, end="", flush=True)
+    final = stream.get_final_message()    # the same Message object as non-streaming
+
+print(final.stop_reason, final.usage)
+```
+
+## The request knobs you'll use most
+
+A production request usually carries more than three fields. This is a realistic shape. Each field has its own lesson later in the tree:
+
+```python title="a production-shaped request"
+response = client.messages.create(
+    model="claude-opus-5-5",
+    max_tokens=16000,
+    system=[  # list form so we can mark a cache breakpoint
+        {"type": "text", "text": POLICY_AND_INSTRUCTIONS, "cache_control": {"type": "ephemeral"}},
+    ],
+    messages=history + [{"role": "user", "content": user_input}],
+    tools=[lookup_order_tool, create_ticket_tool],      # client tools -> Tools branch
+    thinking={"type": "adaptive"},                      # Claude decides when/how much to think
+    output_config={"effort": "medium"},                 # depth vs. cost/latency dial
+    metadata={"user_id": hashed_user_id},               # opaque ID for abuse detection
+)
+```
+
+<Terms>
+  <Term name="thinking">Extended reasoning before answering. On current models you use `{"type": "adaptive"}` and the model decides how much to think. The old fixed `budget_tokens` style is removed on the newest models.</Term>
+  <Term name="output_config.effort">`low` → `max`. Trades thoroughness against tokens and latency. It's often the first knob to turn for cost.</Term>
+  <Term name="output_config.format">Structured outputs: constrain the response to a JSON schema.</Term>
+  <Term name="tools / tool_choice">Tool definitions, and whether Claude may or must use them.</Term>
+  <Term name="stop_sequences">Strings that end generation early.</Term>
+  <Term name="cache_control">Marks a prefix boundary for prompt caching.</Term>
+</Terms>
+
+<Callout type="warn" title="Sampling parameters are gone">
+`temperature`, `top_p` and `top_k` are rejected on current models, and on the newest API version they are rejected on every model. If a design relies on "set temperature to 0 for determinism", it's outdated. You get consistency from clear instructions, structured outputs, and evaluation.
+</Callout>
+
+## Errors and retries
+
+Errors come back as HTTP status codes with a typed body (`{"type": "error", "error": {"type": "rate_limit_error", ...}}`). The important question for each one is whether it's worth retrying:
+
+| Status | Type | Retry? | Typical cause |
+|---|---|---|---|
+| 400 | `invalid_request_error` | No | Malformed request, unsupported parameter for this model, prefill, bad schema. |
+| 401 / 403 | `authentication_error` / `permission_error` | No | Bad key, or this credential can't do that. |
+| 404 | `not_found_error` | No | Wrong model ID, or a model your org can't access. |
+| 413 | `request_too_large` | No | Payload over the size limit. |
+| 429 | `rate_limit_error` | **Yes**, after `retry-after` | Over your RPM, ITPM or OTPM limits. |
+| 500 | `api_error` | **Yes** | Transient server issue. |
+| 529 | `overloaded_error` | **Yes**, with backoff | API temporarily overloaded. |
+
+The official SDKs **already retry** connection errors, 408, 409, 429 and 5xx with exponential backoff (2 retries by default). Before writing your own retry loop, configure theirs (`max_retries`, `timeout`). Catch errors from most specific to least specific:
+
+```python
+try:
+    response = client.messages.create(...)
+except anthropic.RateLimitError:
+    ...  # SDK retries exhausted: shed load, queue, or fall back
+except anthropic.BadRequestError as e:
+    ...  # a bug in our request: log and alert, don't retry
+except anthropic.APIStatusError as e:
+    ...  # other HTTP errors (e.status_code, e.type)
+except anthropic.APIConnectionError:
+    ...  # network trouble
+```
+
+Note that some problems are **not** HTTP errors. A refusal is a `200` with `stop_reason: "refusal"`. A failed web search is a `200` whose result block contains an error object. Check the response as well as the status code.
+
+## Around the core endpoint
+
+Several supporting endpoints feed into or wrap `/v1/messages`:
+
+<Compare>
+  <Option title="Message Batches">
+    `POST /v1/messages/batches`. Submit up to many thousands of requests and get results asynchronously, typically within an hour and **within 24 hours at most**, at **50% of the price**. Results come back in any order, so key them by `custom_id`. Good for overnight evals, bulk classification and backfills. Bad for anything a user is waiting on.
+  </Option>
+  <Option title="Token counting">
+    `POST /v1/messages/count_tokens`. Exact input token count for a would-be request (with its tools, images and system prompt). Use it for budgeting and routing. Don't use a third-party tokenizer.
+  </Option>
+  <Option title="Files API">
+    Upload a PDF or image once, then reference it by `file_id` in many requests instead of re-sending base64.
+  </Option>
+  <Option title="Models API">
+    `GET /v1/models`. Lists available models with their context window (`max_input_tokens`), output cap and capabilities.
+  </Option>
+</Compare>
+
+<Deep title="What 'stateless' really means once caching and threads exist">
+Strictly speaking, the server does keep *some* state. **Prompt caching** keeps a processed copy of your prompt prefix for a few minutes (or an hour) so repeated prefixes are cheaper and faster. A newer beta, **message threads**, lets the API hold onto a conversation briefly so you send only new messages. Both are *optimizations*, not a source of truth. A cache can expire, and threads are best-effort, so the API tells you to keep your own copy of the conversation and replay it when needed.
+
+The architectural rule holds: **your system owns the canonical transcript.** Anything server-side is a cache in front of it.
+</Deep>
+
+<Deep title="Where the agent-ish products sit relative to this endpoint">
+Everything "agentic" is built on the same request/response cycle:
+
+- **Tool Runner** (in the regular SDK): a helper that runs the `tool_use` → execute → `tool_result` loop for tools you define.
+- **Claude Agent SDK**: the Claude Code harness as a library, with built-in file, bash and search tools, subagents and hooks. It still calls `/v1/messages` under the hood.
+- **Managed Agents**: Anthropic hosts the loop *and* a sandbox container per session. You talk to it with sessions and events instead of raw messages.
+- **Claude Code**: the CLI/IDE product built on that same harness.
+
+The Architecture & agents branch covers when to pick each. For now, every one of them is a loop around the endpoint you just learned.
+</Deep>
+
+<KeyTakeaways>
+- One endpoint, `POST /v1/messages`. Features are request fields, not separate APIs.
+- It's stateless: you resend the transcript each turn, and you own it.
+- `content` is a list of typed blocks. Always branch on `type`.
+- `stop_reason` drives control flow. Handle `tool_use`, `max_tokens`, `pause_turn` and `refusal` explicitly.
+- Stream long or user-facing generations. The SDK assembles the final message for you.
+- Retry 429/5xx/529 (the SDK already does). Never retry 4xx request bugs.
+- Prefill and sampling parameters (`temperature` etc.) are legacy. Use structured outputs, effort and clear instructions.
+</KeyTakeaways>
+
+<QuizSet>
+
+<Quiz
+  question="Your service extracts invoice data as JSON. About 2% of responses fail to parse, and every failed one is cut off mid-object. What's the most direct fix?"
+  options={[
+    { text: "Add 'Always return complete, valid JSON and never stop mid-object' to the system prompt so the model finishes.", why: "The model isn't choosing to stop; it's being cut off by the output cap. Instructions can't fix a hard limit." },
+    { text: "Check stop_reason; if it's max_tokens, treat the result as failed and raise max_tokens (streaming if large).", correct: true, why: "Truncation shows up as stop_reason == 'max_tokens'. Detect it explicitly and give the model room. Structured outputs then guarantee the shape of complete responses." },
+    { text: "Set temperature to 0 so the output is deterministic and the JSON is formed the same way every time.", why: "Sampling parameters are rejected on current models, and determinism has nothing to do with truncation." },
+    { text: "Retry any response that fails to parse, since a fresh sample will usually produce a complete object.", why: "Retrying at the same cap will usually hit the same limit. It wastes money and hides the root cause." },
+  ]}
+/>
+
+<Quiz
+  question="A teammate's chatbot 'forgets' everything the user said two messages ago. Which explanation is most likely?"
+  options={[
+    { text: "The model's context window is too small to hold three turns plus the system prompt and tool definitions.", why: "Context windows are hundreds of thousands to a million tokens. Three turns is nothing." },
+    { text: "The prompt cache expired after five idle minutes, so the earlier turns were dropped.", why: "Caching is a cost and latency optimization. A cache miss doesn't change what the model sees." },
+    { text: "The code sends only the latest user message, not the accumulated history.", correct: true, why: "The API is stateless. The model only knows what's in the messages array of this request." },
+    { text: "Claude deliberately discards earlier turns once a conversation grows, to save tokens.", why: "The model sees exactly what you send. Dropping turns is something your code (or a context-management feature you enabled) does." },
+  ]}
+/>
+
+<Quiz
+  question="Which of these failures should your code NOT retry automatically?"
+  options={[
+    { text: "529 overloaded_error returned during a regional traffic spike", why: "Transient capacity issue. Retry with backoff." },
+    { text: "429 rate_limit_error with a retry-after header on the response", why: "Retry after the retry-after delay, or shed load." },
+    { text: "400 invalid_request_error from sending an assistant prefill", correct: true, why: "This is a bug in the request. It will fail identically every time. Fix the code." },
+    { text: "A TCP connection dropped midway through reading the response", why: "Connection errors are transient. The SDKs retry them by default." },
+  ]}
+/>
+
+<Quiz
+  question="Your nightly job scores 40,000 support transcripts for quality. Nobody looks at results until morning. What's the best fit?"
+  options={[
+    { text: "Message Batches API, with one custom_id per transcript", correct: true, why: "Latency-tolerant bulk work: 50% cheaper, results within 24h, keyed by custom_id." },
+    { text: "Streaming requests at high concurrency so the run finishes sooner", why: "Streaming helps perceived latency for a user watching. Nobody is watching here, and you'd pay full price." },
+    { text: "Fast mode, so the whole run completes well before morning", why: "Fast mode costs more in exchange for speed. That's the opposite of what this job needs." },
+    { text: "One request holding all 40,000 transcripts, to share one system prompt", why: "This blows the context window, and one bad output ruins everything. Per-item requests are also easier to grade and retry." },
+  ]}
+/>
+
+</QuizSet>

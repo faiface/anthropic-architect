@@ -1,0 +1,455 @@
+You use Claude Code every day, so you already know what it can do. This lesson is about something else: how its configuration fits together. Claude Code has a dozen extension points (CLAUDE.md, rules, settings, permissions, hooks, skills, subagents, MCP servers, plugins, output styles, permission modes) and several scopes for each. Teams that treat these as a pile of features end up with 400-line CLAUDE.md files that Claude half-follows, "NEVER" in capital letters where a deny rule belongs, and secrets in committed config.
+
+The exam probes exactly this. Questions look like "the team wants X, where should it go?", and the distractors are mechanisms that would *mostly* work. This lesson gives you the model that makes those questions easy, then walks each mechanism with real config files. Everything here was checked against code.claude.com/docs in November 2026. Claude Code changes fast, so a few recent changes are flagged along the way.
+
+<Callout type="mental">
+Every piece of Claude Code configuration answers two questions. **Who reads it?** Either the *model* reads it as context and decides what to do (CLAUDE.md, rules, skills, output styles), or the *harness* applies it every time, whatever the model decides (permissions, hooks, managed settings, sandbox). **Who does it apply to?** The organization (managed), the team (files committed to the repo), or just you (user and local files). Pick the row by whether the thing must *always* hold, and pick the column by who should get it.
+</Callout>
+
+## Two kinds of configuration
+
+The docs draw this line explicitly. Some instructions are **non-deterministic**: you write them, the model reads them, and it usually complies, but nothing guarantees it. Others are **deterministic**: you configure them, and Claude Code enforces them on every matching event.
+
+| Concern | Model decides (advisory) | Harness enforces (deterministic) |
+|---|---|---|
+| What to do | Prompt, CLAUDE.md, rules, skills Claude picks up | Hooks, skills only you can trigger |
+| What it can touch | Auto mode's classifier (a model's judgment) | Deny rules, sandbox, managed settings |
+| When it's done | "Run the tests", `/goal`, `/code-review` | A `Stop` hook, CI, branch protection |
+| How much it spends | Effort level | `--max-turns`, `--max-budget-usd`, spend limits |
+
+Most of your configuration *should* be advisory. Current models are good at judging when a guideline applies, and a codebase full of hooks for mere preferences is brittle and annoying. The deterministic layer is for invariants: things that must never happen, or must always happen. The official guidance puts it bluntly: if you keep adding emphasis to a CLAUDE.md line and Claude still misses it, the line belongs in a hook. If you have hooks for things that are only preferences, delete them.
+
+<Diagram caption="The configuration layers. Context goes to the model; policy is applied by the harness around every tool call." chart={`
+flowchart LR
+  CTX["Context: CLAUDE.md, rules, skills"] --> MODEL(("Claude"))
+  MODEL -->|"tool call"| GATE{"Harness gate"}
+  POL["Policy: settings, hooks, managed"] --> GATE
+  GATE -->|"allowed"| TOOL["Tool runs"]
+  GATE -.->|"denied + reason"| MODEL
+`} />
+
+## The instruction hierarchy: CLAUDE.md, rules and memory
+
+### Where CLAUDE.md files live
+
+| Scope | Location | Shared with |
+|---|---|---|
+| Managed policy | macOS `/Library/Application Support/ClaudeCode/CLAUDE.md`, Linux/WSL `/etc/claude-code/CLAUDE.md`, Windows `C:\Program Files\ClaudeCode\CLAUDE.md` | Everyone on the machine |
+| User | `~/.claude/CLAUDE.md` | You, every project |
+| Project | `./CLAUDE.md` or `./.claude/CLAUDE.md` | The team, via git |
+| Local | `./CLAUDE.local.md` (add it to `.gitignore`) | You, this project |
+
+`CLAUDE.local.md` is still supported. It loads after `CLAUDE.md` at the same level, so your personal notes are the last thing Claude reads there.
+
+Three loading rules matter:
+
+- **Files are concatenated, not overridden.** Claude Code loads every `CLAUDE.md` and `CLAUDE.local.md` from the working directory up to the filesystem root at launch, ordered root first. If two files contradict each other, Claude may pick either one. There is no precedence among instructions, only an order in the context.
+- **Subdirectory files load on demand.** A `packages/billing/CLAUDE.md` below your working directory loads the first time Claude reads or edits a file in that directory, so it costs nothing until it's relevant.
+- **It's a user message, not the system prompt.** CLAUDE.md content is delivered after the system prompt as context. That's one reason it's advisory. If you need system-prompt-level instructions in a script, use `--append-system-prompt`.
+
+Imports pull other files in with `@path` syntax. Paths resolve relative to the importing file, imports can nest four hops deep, and imports in backticks or code blocks are ignored. Imports organize a long file but **don't reduce its context cost**: an imported file loads with the file that imports it. Imports that point outside the project trigger a one-time approval dialog, because they could pull in anything.
+
+```markdown title="CLAUDE.md"
+# Payments API
+
+## Commands
+- Test one package: `pnpm --filter <pkg> test`
+- Typecheck: `pnpm tsc --noEmit` (must pass before you say a task is done)
+
+## Conventions
+- Money is integer minor units (`amount_cents`), never floats.
+- New endpoints need an OpenAPI annotation; see @docs/api-conventions.md
+
+## Gotchas
+- `src/gen/` is generated from `openapi.yaml`. Change the spec and run `pnpm gen`.
+- Integration tests need the local stack: `docker compose up -d ledger`.
+```
+
+Keep it under about 200 lines. The doc's guidance is to write down only what Claude can't learn by reading the repo: commands, conventions that differ from defaults, gotchas and rationale. Directory layouts and architecture tours are now explicitly called out as wasted tokens, because Claude reads the code itself. Block-level HTML comments in CLAUDE.md are stripped before injection, so maintainers can leave notes that cost nothing. `/init` generates a starting file, and `/doctor` proposes trims.
+
+**AGENTS.md is now read natively** (v2.1.277+): when a repository has an `AGENTS.md` and no `CLAUDE.md` or `CLAUDE.local.md` in or above the working directory, Claude reads the `AGENTS.md` instead. When both exist, only the CLAUDE.md files load by default, and the usual pattern is a CLAUDE.md that starts with `@AGENTS.md`.
+
+### Path-scoped rules
+
+`.claude/rules/*.md` splits instructions into topic files (discovered recursively). A rule **without** frontmatter loads at launch like CLAUDE.md. A rule **with** a `paths:` field loads only when Claude reads or edits a matching file:
+
+```markdown title=".claude/rules/tests.md"
+---
+paths:
+  - "**/*.test.ts"
+  - "**/*.spec.ts"
+---
+
+# Test conventions
+- Use the `makeLedger()` fixture, never a real database connection.
+- One behavior per test; name tests "does X when Y".
+```
+
+This is the fix for conventions that cut *across* directories. A subdirectory CLAUDE.md covers one folder. A `paths` rule covers a file pattern wherever it appears. `paths` is the only frontmatter field rules support. Personal rules for every project go in `~/.claude/rules/`.
+
+### Auto memory
+
+Separately, Claude keeps its own notes in `~/.claude/projects/<project>/memory/`. That directory has a `MEMORY.md` index whose first 200 lines (or 25KB) load every session, plus topic files it reads on demand. Auto memory is machine-local, shared across worktrees of one repo, and toggled from `/memory` or `autoMemoryEnabled`. It holds what Claude learns from your corrections. CLAUDE.md holds what *you* decide the team should know.
+
+<ExamTip>
+Expect "where should this instruction go?" questions. Always-relevant project conventions → project **CLAUDE.md** (committed). Conventions for one file type spread across the repo → **`.claude/rules/` with `paths:`**. A long procedure or reference doc needed sometimes → a **skill** (loads on demand). Personal preferences → `~/.claude/CLAUDE.md` or `CLAUDE.local.md`. Organization-wide guidance → the **managed CLAUDE.md**. And anything that must hold every time is not an instruction at all; it goes in permissions or a hook.
+</ExamTip>
+
+## Settings: the files and their precedence
+
+Settings are JSON (strict: no comments, no trailing commas). Four files, plus managed delivery:
+
+| Scope | File | Applies to |
+|---|---|---|
+| User | `~/.claude/settings.json` | You, all projects |
+| Shared project | `.claude/settings.json` | Everyone in the repo (commit it) |
+| Project local | `.claude/settings.local.json` | You, this repo. Claude Code adds it to your global git excludes when it creates it |
+| Managed | `managed-settings.json`, MDM/registry policy, or server-managed settings | Everyone the org deploys to |
+
+A fifth file, `~/.claude.json`, is Claude Code's own state: account, trust decisions, and your local- and user-scoped MCP servers. You don't normally edit it.
+
+**Precedence, highest first: managed → command line (`--settings`) → project local → shared project → user.** A scalar key set at a higher level wins. Two refinements are what the exam likes:
+
+- **Lists merge.** `permissions.allow`, `permissions.deny` and similar arrays combine across files. Each scope can add entries without removing another scope's. A developer can extend the org's deny list but can't delete from it.
+- **Environment variables aren't a level.** Whether `ANTHROPIC_MODEL` beats the `model` key is decided per pair, not by the stack. An `env` block *inside* a settings file is an ordinary key and follows the stack.
+
+Some keys refuse to take effect from a repository file. `permissions.defaultMode: "auto"` and `"bypassPermissions"` are ignored in project and local settings, so a cloned repo can't silently turn off your prompts. A few security keys go the other way: a *stricter* value is honored even below managed settings (for example `disableClaudeAiConnectors: true` from any scope).
+
+**Workspace trust gates what a repo grants.** `permissions.allow` rules, `additionalDirectories` and most `env` values in a committed `.claude/settings.json` apply only after each developer accepts the trust dialog for that folder. `deny` and `ask` rules apply immediately, since they only restrict. Note the asymmetry in headless runs: `claude -p` shows no trust dialog, and the project's hooks and `.mcp.json` servers *do* run. That's covered in *Enabling teams & CI*.
+
+## Permissions: rules and modes
+
+### Rules
+
+A rule is `Tool` or `Tool(specifier)`, placed in `allow`, `ask` or `deny`:
+
+| Rule | Matches |
+|---|---|
+| `Bash(npm run test *)` | Commands starting `npm run test `. The space before `*` matters: `Bash(ls*)` also matches `lsof` |
+| `Read(./.env)`, `Read(./secrets/**)` | File reads by path, gitignore-style. A `Read` deny also blocks `Edit`/`Write` on that path and recognized shell readers like `cat` |
+| `Edit(src/gen/**)` | All built-in editing tools. `Write(path)` rules don't match anything, so use `Edit` |
+| `WebFetch(domain:docs.example.com)` | Fetches to that domain |
+| `mcp__jira__*` | Every tool from the `jira` MCP server |
+| `Agent(Explore)` | Use of a specific subagent |
+
+**Evaluation order is deny, then ask, then allow, and the first match wins.** Specificity doesn't matter, and neither does scope: a deny in any file blocks an allow in any other. An allow rule can't carve an exception out of a deny, and an `ask` rule still prompts even if a more specific allow matches. A bare-name deny like `"WebSearch"` removes the tool from Claude's context entirely.
+
+Know the edges, because scenario questions hide in them. Rules match tool calls, not intent. `Read(./.env)` catches `cat .env` but not a Python script that opens the file. A `WebFetch` domain deny doesn't stop `curl`. For an OS-level boundary on filesystem and network access, turn on the **sandbox** (`/sandbox`, or `sandbox.enabled` in settings), which confines shell commands and picks up your `Read` deny and `WebFetch` domain rules. And `.claudeignore` doesn't exist as a mechanism; the docs tell you to move its entries into `Read` deny rules.
+
+### Permission modes
+
+The mode sets the baseline for what runs without a prompt. Rules layer on top.
+
+| Mode | Runs without asking | Use for |
+|---|---|---|
+| `default` (labeled **Manual**; `manual` is an alias) | Reads and read-only commands | Sensitive work, unfamiliar code |
+| `acceptEdits` | Plus file edits and `mkdir`/`mv`/`cp`/`rm`… in the working dirs | Iterating while you review diffs afterward |
+| `plan` | Reads; no source edits until you approve a plan | Exploring and designing before changing |
+| `auto` | Everything, with a background classifier reviewing actions | Long tasks without prompt fatigue |
+| `dontAsk` | Only pre-approved tools; anything that would prompt is denied | Locked-down CI and scripts |
+| `bypassPermissions` | Everything (`--dangerously-skip-permissions`) | Isolated containers and VMs only |
+
+**Recent change: auto mode is now the built-in starting mode** for interactive terminal and VS Code sessions (v2.1.283+). `claude -p` and Agent SDK runs still start in Manual (`default`) and, with nobody to answer, **deny** anything that needs approval unless an allow rule, hook or callback approves it. Press `Shift+Tab` to cycle modes in a session. Deny rules hold in every mode, including `bypassPermissions`. Admins can remove the risky modes with `permissions.disableBypassPermissionsMode: "disable"` and `permissions.disableAutoMode: "disable"`, which belong in managed settings.
+
+<Deep title="What auto mode's classifier actually is">
+In auto mode, a separate classifier model (Sonnet 5 by default, or a server-side review on direct API connections) checks actions before they run. It blocks things that escalate beyond your request, target unrecognized infrastructure, or look driven by hostile content Claude read, such as a prompt-injected README. Explicit `ask` rules still force a prompt. If the classifier can't reach a verdict, the action is denied, not run unreviewed.
+
+It's a strong default and a real reduction in prompt fatigue, but it is a *judgment*, so it sits in the advisory column of the table above. The docs say plainly that your "never" rules belong in deny rules or hooks, because the classifier can be wrong and your org can turn it off. For the exam: auto mode is a convenience control, not an enforcement control.
+</Deep>
+
+## Hooks: deterministic control points
+
+Hooks run your code at fixed lifecycle events. The *Agent harnesses* lesson covers hooks as SDK callbacks. In Claude Code they live in settings files and nest three levels deep: **event → matcher group → handlers.**
+
+The events you'll use most:
+
+| Event | Fires | Typical use |
+|---|---|---|
+| `SessionStart` | Session begins, resumes, clears or compacts | Inject context (current branch, on-call notes) |
+| `UserPromptSubmit` | Before Claude sees a prompt | Add context, block prompts with secrets |
+| `PreToolUse` | Before a tool call; can block it | Policy: protect paths, forbid commands |
+| `PermissionRequest` | A call needs a permission decision | Auto-approve or deny specific prompts |
+| `PostToolUse` | After a tool succeeds | Format, lint, audit log |
+| `Stop` / `SubagentStop` | Claude (or a subagent) tries to finish | Enforce "done": typecheck must pass |
+| `PreCompact` / `PostCompact` | Around compaction | Steer the summary |
+| `InstructionsLoaded` | A CLAUDE.md or rule file loads | Debug which instructions loaded |
+| `SessionEnd` | Session terminates | Cleanup, notifications |
+
+There are many more (`Notification`, `SubagentStart`, `ConfigChange`, `CwdChanged`, `FileChanged`, `WorktreeCreate`, `PermissionDenied`, `Elicitation`…), but the ones above carry most real setups.
+
+Handlers come in five types: `command` (a shell command, input JSON on stdin), `http` (POST to a URL), `mcp_tool`, `prompt` (a one-shot model judgment) and `agent` (a subagent that can inspect files; experimental). The **matcher** filters by tool name for tool events: `"Bash"` is exact, `"Edit|Write"` is a list, and anything with other characters is a regex (`"mcp__github__.*"`). An optional `if` field narrows further with permission-rule syntax, such as `"if": "Bash(git push *)"`.
+
+**How a command hook talks back:**
+
+- **Exit 0**: success. Stdout may carry JSON with a decision. For a few events, such as `SessionStart` and `UserPromptSubmit`, plain stdout is added as context.
+- **Exit 2**: a blocking error. On `PreToolUse` it blocks the call, and **stderr goes to Claude as the reason**, so write it as an instruction ("Blocked: add a new migration instead").
+- **Any other exit code**: a non-blocking error. The action proceeds.
+
+For finer control, exit 0 and print JSON. A `PreToolUse` hook returns `hookSpecificOutput.permissionDecision` of `allow`, `deny`, `ask` or `defer`, optionally with `updatedInput` to rewrite the arguments. With several hooks, the most restrictive answer wins (`deny` > `defer` > `ask` > `allow`). A hook's `allow` does **not** bypass deny or ask rules. A hook's block **does** beat allow rules, which gives you the "allow all Bash, then hook-block the few dangerous commands" pattern.
+
+Here is a team's shared settings file with all three classic hooks:
+
+```json title=".claude/settings.json"
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "permissions": {
+    "allow": ["Bash(pnpm test *)", "Bash(pnpm lint)", "Bash(pnpm tsc --noEmit)", "Bash(git commit *)"],
+    "ask": ["Bash(git push *)"],
+    "deny": ["Read(./.env)", "Read(./.env.*)", "Read(./secrets/**)"]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [{
+          "type": "command",
+          "command": "${CLAUDE_PROJECT_DIR}/.claude/hooks/protect-paths.sh",
+          "args": [],
+          "onFailure": "block"
+        }]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [{
+          "type": "command",
+          "command": "f=$(jq -r '.tool_input.file_path') && npx prettier --write --ignore-unknown \"$f\""
+        }]
+      }
+    ],
+    "Stop": [
+      { "hooks": [{ "type": "command", "command": "pnpm tsc --noEmit 1>&2 || exit 2" }] }
+    ]
+  }
+}
+```
+
+```bash title=".claude/hooks/protect-paths.sh"
+#!/usr/bin/env bash
+# PreToolUse guard: generated code and applied migrations are never edited by hand.
+path=$(jq -r '.tool_input.file_path // empty')
+case "$path" in
+  */src/gen/*|*/db/migrations/*)
+    echo "Blocked: $path is generated or append-only. Edit openapi.yaml and run pnpm gen, or add a new migration." >&2
+    exit 2 ;;
+esac
+exit 0
+```
+
+The `Stop` hook is the "definition of done" pattern. When Claude tries to end its turn, `tsc` runs. If it fails, exit 2 sends the compiler errors back and Claude keeps working. A safety cap ends the turn after eight consecutive blocks with no tool call in between.
+
+**Hooks fail open by default.** If the script isn't found, crashes or times out, the action proceeds. For a security hook that's backwards, so set `"onFailure": "block"` (v2.1.295+) and watch for a hook-error notice the first time it runs. Other points to remember: hooks from every scope **merge** rather than override, `allowManagedHooksOnly` in managed settings blocks user, project and plugin hooks, and hooks run with your user's permissions, so review a repo's hooks before running it headless.
+
+<ExamTip>
+"Developers must never modify `.env` / the migrations folder / production config" → a **deny rule** (`Read(./.env)` also blocks edits to that path) or a **`PreToolUse` hook**. If it's org-wide, put it in **managed settings**. Distractors: stronger CLAUDE.md wording, a skill describing the policy, auto mode's classifier, or a `.claudeignore` file. "Code must always be formatted after edits" → a `PostToolUse` hook, not a CLAUDE.md reminder. "Claude says it's done but types don't check" → a `Stop` hook running the typecheck.
+</ExamTip>
+
+## Skills, and what happened to slash commands
+
+**Custom slash commands have been merged into skills.** A file at `.claude/commands/deploy.md` still works and still gives you `/deploy`, but a skill is now the preferred form: a directory `.claude/skills/deploy/` with a `SKILL.md` and optional supporting files (scripts, templates, references). The folder name becomes the command. If a skill and a command share a name, the skill wins. Skills follow the open Agent Skills standard, and *Prompt caching, modular prompts & Skills* covers how progressive disclosure works under the hood.
+
+Where skills load from:
+
+| Location | Path | Who gets it |
+|---|---|---|
+| Enterprise | `.claude/skills/<name>/SKILL.md` in the managed settings directory | Everyone on managed machines |
+| Personal | `~/.claude/skills/<name>/SKILL.md` | You, every project |
+| Project | `.claude/skills/<name>/SKILL.md` | The team, via git |
+| Plugin | `<plugin>/skills/<name>/SKILL.md` | Wherever the plugin is enabled, as `/plugin-name:skill-name` |
+
+On a name clash, enterprise beats personal, which beats project. Plugin skills are namespaced, so they never clash.
+
+The frontmatter is where the team-level decisions live:
+
+```markdown title=".claude/skills/release/SKILL.md"
+---
+name: release
+description: Cut a release of the payments API. Use when asked to release, tag or ship a version.
+disable-model-invocation: true
+allowed-tools: Bash(git tag *) Bash(pnpm changeset *) Bash(gh release create *)
+argument-hint: "[version]"
+---
+
+Release version $ARGUMENTS:
+
+1. Confirm `main` is green: !`gh run list --branch main --limit 1`
+2. Run `pnpm changeset version` and review the generated CHANGELOG entries.
+3. Tag `v$ARGUMENTS`, push the tag, and create the GitHub release from the changelog.
+4. Report the release URL and anything you skipped.
+```
+
+| Field | Effect |
+|---|---|
+| `description` | What Claude matches against to decide relevance. Put the key use case first; listings truncate long text |
+| `disable-model-invocation: true` | Only you can run it, and its description stays out of context. Use it for anything with side effects (deploy, release, send) |
+| `user-invocable: false` | Only Claude can load it: background knowledge, not a command |
+| `allowed-tools` | Pre-approves tools **for the turn that invokes the skill**. It grants; it doesn't restrict |
+| `context: fork` (+ `agent`) | Runs the skill in a subagent with its own context |
+| `paths` | Auto-activate only when working on matching files |
+| `` !`cmd` `` in the body | Runs before Claude sees the skill and injects the output |
+
+Two traps. First, `allowed-tools` in a committed skill is a capability grant that applies even in a `-p` run in an untrusted folder, so review it like code. Second, `context: fork` does *not* fork the conversation: the subagent sees only the skill text, so the skill must be a self-contained task.
+
+## Subagents
+
+A subagent is a separate agent loop with its own context window, system prompt, tool set and permissions. It returns only a summary to the main conversation. Claude Code ships built-ins: **Explore** (fast, read-only search), **Plan** (research during plan mode) and **general-purpose**. Custom ones are Markdown files with YAML frontmatter:
+
+```markdown title=".claude/agents/reviewer.md"
+---
+name: reviewer
+description: Reviews a diff against SPEC.md for correctness gaps. Use after implementing a feature.
+tools: Read, Grep, Glob
+model: sonnet
+---
+
+You review code you did not write. Compare the change to SPEC.md. Report only gaps that
+affect correctness: unmet requirements, missing edge-case tests, wrong error handling.
+Skip style. For each finding give file:line, the requirement, and why it fails.
+```
+
+Subagents resolve by name with priority **managed > `--agents` CLI flag > project `.claude/agents/` > user `~/.claude/agents/` > plugin**. Other useful frontmatter fields: `disallowedTools`, `permissionMode`, `maxTurns`, `skills` (preloaded in full), `mcpServers` (scoped to this subagent), `hooks`, `memory` (its own persistent memory), `isolation: worktree` (its own git checkout) and `effort`.
+
+What a subagent sees at startup is the part people get wrong. It starts **fresh**: its own system prompt, the task message Claude writes, the CLAUDE.md hierarchy (except Explore and Plan, which skip it for speed), and a git status snapshot. It does **not** see your conversation, the files already read, or your auto memory. If a rule must reach it, put the rule in the delegation prompt. A **fork** (`/subtask`, or Claude forking on its own) is the exception: it inherits the whole conversation.
+
+Use a subagent for **context isolation** (a log trawl that would flood your session), **enforced tool restriction** (the reviewer above *cannot* edit, because `tools` is enforced by the harness), **cost** (route grunt work to a cheaper model) and **independent review** (a reviewer that never saw the reasoning behind the code). Don't use one hoping for a "better answer". The docs list that as outdated advice: delegating the same task doesn't improve it, while an independent reviewer does.
+
+## MCP scopes
+
+The *Model Context Protocol in depth* lesson covers MCP in Claude Code. The config facts in short:
+
+| Scope | Stored in | Shared |
+|---|---|---|
+| `local` (default for `claude mcp add`) | `~/.claude.json`, under this project | No |
+| `project` | `.mcp.json` at the repo root | Yes, via git |
+| `user` | `~/.claude.json` | No, but available in all your projects |
+
+On a name clash the order is local, project, user, then plugin-provided servers, then claude.ai connectors, and the whole entry wins (no field merging). Use `${VAR}` expansion in `.mcp.json` so no secret is committed. Interactive sessions ask each developer to approve project servers once. Org control sits above all of this: `managedMcpServers` provides servers to everyone, `allowedMcpServers` / `deniedMcpServers` filter, and a deployed `managed-mcp.json` takes exclusive control.
+
+## Plugins: the packaging layer
+
+A plugin is a directory with a manifest at `.claude-plugin/plugin.json` and any mix of `skills/`, `agents/`, `hooks/hooks.json`, `.mcp.json` and other components, installed and versioned as one unit. Its skills are namespaced (`/payments-tools:release`). Plugins come from **marketplaces**: a git repo or directory with `.claude-plugin/marketplace.json` listing plugins and their sources. Plugins are how one setup reaches many repositories, and how an org ships blessed tooling. *Enabling teams & CI* covers distribution and lockdown.
+
+An enabled plugin is part of every session. The descriptions of its model-invocable skills and agents sit in context on every turn, and its MCP servers and hooks run. Install deliberately.
+
+## Working modes: plan, checkpoints and context
+
+**Plan mode** makes Claude research and propose before it touches source files. Enter it with `Shift+Tab`, `/plan <task>`, or `claude --permission-mode plan`. Claude reads, runs exploratory commands (with the Plan subagent keeping research out of your context) and presents a plan. You approve it into auto mode or manual edits, or keep planning. `Ctrl+G` opens the plan in your editor. The approved plan is re-injected after compaction. Use plan mode for multi-file or architectural changes, unfamiliar code, and anything where a wrong first step is expensive. For a one-line fix it's overhead.
+
+**Checkpoints** snapshot files before every prompt. `/rewind` (or `Esc Esc`) restores code, conversation or both, or summarizes part of the conversation. Checkpoints only track Claude's file-editing tools: changes made purely through Bash, edits from most subagents, and external edits aren't restorable. They are session-level undo, **not version control**. Commit often.
+
+**Context management.** `/context` shows what's occupying the window (memory files, skills, MCP tools, messages). `/compact [focus]` summarizes the conversation, keeping what you name. `/clear` starts fresh for unrelated work. `/btw` asks a side question without adding it to history. Auto-compaction runs before the window fills. After a compaction, the project-root CLAUDE.md, unscoped rules, auto memory and the plan are reloaded from disk, while path-scoped rules and nested CLAUDE.md files return only when a matching file is touched again. An instruction you gave only in chat may not survive, so if it matters, it belongs in a file.
+
+The rest is light configuration. **Output styles** (`/output-style`: Default, Proactive, Concise, Explanatory, Learning, or custom files in `.claude/output-styles/`) change *how* Claude responds, while CLAUDE.md says *what's true* about the project. The **status line** (`/statusline`, the `statusLine` setting) runs your command to render context usage, model or branch. **Model selection**: `/model` (saved as your default) or `--model` for a session. Orgs restrict choices with `availableModels`, since a managed `model` is only a starting default, not a lock.
+
+## Which mechanism for which need
+
+| I want… | Use | Because |
+|---|---|---|
+| Claude to know build commands and conventions | Project `CLAUDE.md` | Always-on context, shared via git |
+| Rules for `*.test.ts` everywhere | `.claude/rules/` with `paths:` | Loads only when matching files are touched |
+| A 3-page runbook used occasionally | A skill | Description is cheap; body loads on demand |
+| `/release` that only humans trigger | Skill with `disable-model-invocation: true` | Claude can't decide to ship on its own |
+| Claude to never read `.env` | `deny` rule (plus sandbox for shell) | Enforced in every mode; a prompt is a request |
+| Formatting after every edit | `PostToolUse` hook | Deterministic, zero context cost |
+| "Done" to mean "types check" | `Stop` hook | The turn can't end until the check passes |
+| A read-only reviewer | Subagent with `tools: Read, Grep, Glob` | Tool limit is enforced; fresh context is independent |
+| Noisy log analysis kept out of my session | Subagent (or `context: fork` skill) | Only the summary returns |
+| The team to share a Jira server | `.mcp.json` (project scope) + `${VAR}` | Committed config, no committed secrets |
+| The same setup in 30 repos | A plugin from a marketplace | One versioned unit, namespaced |
+| Org-wide policy nobody can override | Managed settings | Top of precedence; lists merge, locks hold |
+| Shorter, result-first answers | Output style (Concise) | It's about the response, not the project |
+| Personal tweaks in a shared repo | `.claude/settings.local.json`, `CLAUDE.local.md` | Yours only, kept out of git |
+
+## When configuration doesn't take effect
+
+Debugging config is part of the D7 blueprint. Work from "did it load?" to "is something overriding it?" to "is it advisory?":
+
+- **`/status`** shows which settings files loaded (and whether managed settings apply). **`claude doctor`** in the shell lists invalid entries Claude Code dropped.
+- **`/context`** (or `/context all`) lists memory files actually in context. A subdirectory CLAUDE.md won't appear until it loads on demand. **`/memory`** opens them.
+- **`/hooks`**, **`/permissions`**, **`/mcp`**, **`/skills`** show what's registered, the resolved rules and their source files, server status, and available skills.
+- **`/doctor`** runs a fuller checkup and proposes fixes. `/doctor prompt-audit` checks your instruction files for stale or conflicting guidance.
+- **`claude --debug`** (for example `--debug=mcp`) writes logs to `~/.claude/debug/`. An `InstructionsLoaded` hook logs which instruction files load and why.
+
+Typical causes: the file is in a location that doesn't load for this session, a higher scope sets the same key, a key isn't honored from that scope (`defaultMode: "auto"` in a project file), the folder isn't trusted yet (allow rules waiting), a hook matcher is misspelled (`"edit"` matches nothing), or the instruction loaded fine and is simply vague or contradicted. That last case is fixed by rewriting the instruction, or by moving it to the enforced column.
+
+<KeyTakeaways>
+- Split configuration by who reads it: the model (CLAUDE.md, rules, skills, output styles: advisory) or the harness (permissions, hooks, managed settings, sandbox: enforced). Invariants go in the enforced column.
+- CLAUDE.md files from managed, user, project and local scopes are concatenated, not overridden. Subdirectory files and `paths:` rules load on demand. Imports don't save context. Keep each file short and non-obvious.
+- Settings precedence: managed > `--settings` > local > project > user. List keys like `permissions.allow` merge, and deny beats allow across every scope.
+- Permission rules evaluate deny → ask → allow, first match wins. Read-deny rules don't stop arbitrary scripts or `curl`, so use the sandbox for an OS-level boundary.
+- Auto mode is now the default interactive starting mode, `-p` and the SDK start in Manual and deny what needs approval, and deny rules hold even in `bypassPermissions`.
+- Hooks: exit 2 blocks and feeds stderr to Claude, JSON gives allow/deny/ask/defer, hooks merge across scopes, and security hooks need `onFailure: "block"` because they fail open.
+- Custom commands are now skills. `disable-model-invocation` is for side effects, and `allowed-tools` grants rather than restricts.
+- Subagents start with fresh context and an enforced tool list: use them for isolation, restriction, cheaper models and independent review. Plugins package everything for distribution.
+</KeyTakeaways>
+
+<QuizSet>
+
+<Quiz
+  scenario="A platform team wants every engineer working in the payments repo to have a /release workflow: a 40-line checklist that tags a version, updates the changelog and publishes a GitHub release. It must never run unless an engineer explicitly asks for it."
+  question="What's the best way to provide it?"
+  options={[
+    { text: "Add the checklist to the root CLAUDE.md under a 'Releasing' heading.", why: "CLAUDE.md loads into every session even when nobody is releasing, and it can't stop Claude from starting a release on its own judgment." },
+    { text: "Each engineer creates ~/.claude/skills/release/SKILL.md from a wiki template.", why: "Personal skills aren't shared or reviewed, so copies drift and new hires miss it. Team workflows belong in the repo." },
+    { text: "Commit .claude/skills/release/SKILL.md with disable-model-invocation: true.", correct: true, why: "A project skill is versioned with the repo and available to everyone as /release. With disable-model-invocation, Claude can't trigger it on its own, and its description stays out of context until someone invokes it." },
+    { text: "Add a SessionStart hook that prints the checklist into every session.", why: "That injects the checklist into every session's context and still lets Claude decide when to act on it. Hooks are for deterministic actions, not invocable workflows." },
+  ]}
+/>
+
+<Quiz
+  scenario="A security review finds that Claude Code read a developer's .env file during a debugging session. The team lead proposes adding 'NEVER read .env files' in capitals to CLAUDE.md."
+  question="What should the team do instead?"
+  options={[
+    { text: "Add a .claudeignore file listing .env and .env.*, so Claude Code never sees those files at all.", why: ".claudeignore has no effect in Claude Code. The docs say to move such entries into Read deny rules." },
+    { text: "Add Read deny rules for .env and .env.* to the committed settings, and sandbox shell access.", correct: true, why: "Read(./.env) and Read(./.env.*) deny rules in .claude/settings.json are enforced by the harness in every permission mode, without workspace trust; they cover recognized shell readers like cat and also block edits. The sandbox closes the gap for scripts that rules can't see." },
+    { text: "Keep the CLAUDE.md line, and switch the team to auto mode so the classifier backs it up.", why: "Both are advisory. CLAUDE.md is context the model weighs, and auto mode is a classifier's judgment. Neither guarantees the invariant." },
+    { text: "Add Write(.env) to the committed deny list, so the harness blocks any access to the file.", why: "Write(path) rules don't match anything (use Edit for edits), and the incident was a read, not a write." },
+  ]}
+/>
+
+<Quiz
+  scenario="In a large monorepo, test files (*.test.ts and *.spec.ts) live next to source files in more than 300 packages. The team has test conventions it wants Claude to apply whenever it writes or edits tests, without paying their token cost in sessions that never touch tests."
+  question="Where should the conventions go?"
+  options={[
+    { text: "A section in the root CLAUDE.md, which every session loads and follows consistently.", why: "That loads in every session, which is exactly the cost the team wants to avoid, and it makes the root file longer, which lowers adherence." },
+    { text: "A CLAUDE.md in each package, which loads only when Claude works in that package.", why: "Subdirectory files do load on demand, but 300 copies of the same conventions will drift. The concern follows a file pattern, not a directory." },
+    { text: "A PostToolUse hook that echoes the conventions back to Claude after each file edit.", why: "That spends tokens after every edit, including non-test edits, and delivers guidance after the code is written." },
+    { text: "A .claude/rules/ file whose paths frontmatter matches **/*.test.ts and **/*.spec.ts.", correct: true, why: "Path-scoped rules load only when Claude reads or edits a matching file, wherever it lives. One file, one owner, no cost elsewhere." },
+  ]}
+/>
+
+<Quiz
+  scenario="A developer chose 'Yes, and don't ask again' for git push, which saved an allow rule for Bash(git push *) in their .claude/settings.local.json. They're still prompted on every push. The committed .claude/settings.json contains an ask rule for Bash(git push *)."
+  question="Why is the developer still prompted?"
+  options={[
+    { text: "Rules are evaluated deny, then ask, then allow, whatever file they're in, so the ask rule wins.", correct: true, why: "Rule type decides, not scope or specificity. An ask rule anywhere still prompts even if an allow rule in a higher-precedence file matches the same call." },
+    { text: "Shared project settings take precedence over local settings, so the committed ask rule overrides.", why: "It's the reverse: local is above shared project for scalar keys. But permission lists merge, and the order of evaluation is what matters here." },
+    { text: "Allow rules in settings.local.json don't apply until the workspace trust dialog is accepted.", why: "An untracked local file's allow rules apply without the trust step. And even trusted, the ask rule would still win." },
+    { text: "The rule must be Bash(git push*) without the space, or it won't match a push with arguments.", why: "The space form is correct and safer. The problem is precedence, not syntax." },
+  ]}
+/>
+
+<Quiz
+  scenario="A team's PreToolUse hook is supposed to block Bash commands that touch the production cluster. After a refactor, someone mistyped the script path in .claude/settings.json. For two weeks nobody noticed, and commands against production ran through the normal permission flow."
+  question="What change most directly prevents this class of failure?"
+  options={[
+    { text: "Move the hook from project settings into every engineer's user settings, where it's harder to break.", why: "That spreads the configuration across machines and makes the same typo harder to spot. Scope isn't the problem." },
+    { text: "Rewrite the policy as a prompt-type hook, so a model judges each command instead of a script.", why: "A model-judged hook adds non-determinism and can also fail. The issue is what happens when the hook can't run." },
+    { text: "Set onFailure: 'block' so a broken hook blocks the call, and test it with a known-bad command.", correct: true, why: "Hooks fail open by default: a missing, crashing or timed-out hook lets the action proceed. A security guard should fail closed, and a negative test after each change catches a broken path immediately." },
+    { text: "Add 'never run commands against production' to CLAUDE.md as a second line of defense.", why: "An advisory backup for an invariant still leaves the invariant unenforced. Fix the enforcement layer." },
+  ]}
+/>
+
+<Quiz
+  scenario="An engineer must migrate a service from a homegrown ORM to a standard one. The change touches about 60 files across four packages, and the team is unsure how the ORM's transaction semantics map to the new one."
+  question="What's the most appropriate way to start in Claude Code?"
+  options={[
+    { text: "Start in bypassPermissions mode so Claude can work through all 60 files without interruption.", why: "This removes oversight before anyone understands the change. bypassPermissions is for isolated containers, and speed isn't the risk here." },
+    { text: "Use plan mode: have Claude research and draft a migration plan, review and edit it, then approve.", correct: true, why: "Plan mode keeps Claude read-only while it researches the transaction semantics, which is where the uncertainty is. The reviewed plan becomes the spec and survives compaction, and approving it moves straight to implementation." },
+    { text: "Write one detailed prompt describing the migration, and let Claude edit directly in Manual mode.", why: "Claude would start editing before the semantic mismatch is understood, and you'd be approving edits file by file without a plan to judge them against." },
+    { text: "Spawn one subagent per file to migrate them in parallel, then review the combined diff.", why: "Parallelizing before there's a plan multiplies inconsistent decisions about transaction handling. Plan first, then fan out if useful." },
+  ]}
+/>
+
+</QuizSet>

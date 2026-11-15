@@ -1,0 +1,495 @@
+Every Claude system is some arrangement of calls to the Messages API. The architectural question is **who decides what happens next**: your code, or the model. A support bot that classifies a ticket and then runs one of three fixed procedures is controlled by code. A coding agent that reads files, runs tests and decides what to try next is controlled by the model. Both are useful. Choosing wrongly in either direction is one of the most common and expensive mistakes in AI system design, and blueprint objective 1.3 tests it directly.
+
+This lesson follows the taxonomy from Anthropic's engineering post "Building effective agents": the **augmented LLM** as the building block, five **workflow** patterns in which code controls the flow, and **agents**, in which the model does. For each pattern you'll see its shape, a code sketch, when it fits, what it costs, and how it fails.
+
+<Callout type="mental">
+**Control flow is a dial, not a switch.** At one end your code decides everything: a single call, then fixed workflows. At the other end the model decides: agents. Each step toward the model buys flexibility and costs predictability, latency, money and debuggability. **Move the dial only as far as the problem forces you to**, and only when an eval shows the extra autonomy pays for itself.
+</Callout>
+
+Anthropic's definitions are worth having precisely. **Workflows** are systems where LLMs and tools are orchestrated through predefined code paths. **Agents** are systems where the LLM dynamically directs its own process and tool use, keeping control over how it accomplishes the task. Both count as "agentic systems". The post's headline advice: find the simplest solution possible and add complexity only when needed, which for many applications means optimizing a single LLM call with retrieval and in-context examples.
+
+## The building block: the augmented LLM
+
+Every pattern below is built from one unit: a model enhanced with **retrieval** (search over your data), **tools** (actions and live lookups), and **memory** (state that persists beyond one context window). Current models use these actively: they write their own search queries, pick tools and decide what to remember.
+
+<Diagram
+  caption="The augmented LLM: one model call with access to retrieval, tools and memory."
+  chart={`
+flowchart LR
+  In[Input] --> M((LLM))
+  M --> Out[Output]
+  M <--> R[(Retrieval)]
+  M <--> T[Tools]
+  M <--> Mem[(Memory)]
+`}
+/>
+
+Two design points from the post matter here. First, tailor the augmentations to the use case. An augmented LLM with forty generic tools is worse than one with four precise ones (*Designing tools for agents*). Second, give each augmentation a **clear, well-documented interface**. MCP is one way to do that for tools and data sources (*Model Context Protocol in depth*).
+
+Many production features never need more than this: one well-built call, with retrieval done by code, good examples and a structured output. Before reaching for any pattern below, check that a single augmented call can't do the job.
+
+```python title="single_call.py"
+def triage(ticket: Ticket) -> Triage:
+    history = crm.recent_tickets(ticket.customer_id, limit=5)        # retrieval by code, not by the model
+    response = client.messages.parse(
+        model="claude-opus-5-5",
+        max_tokens=4000,
+        system=TRIAGE_POLICY,                                         # criteria + examples; stable, cached
+        messages=[{"role": "user", "content": render(ticket, history)}],
+        output_format=Triage,                                         # category, priority, summary, evidence
+    )
+    return response.parsed_output
+```
+
+## Workflows: your code holds the control flow
+
+### 1. Prompt chaining
+
+Break a task into a **fixed sequence** of steps, where each LLM call works on the output of the previous one. Between steps, add **gates**: programmatic checks that stop or redirect the chain when an intermediate result is bad.
+
+<Diagram
+  caption="Prompt chaining with a gate. Each call does one easier job; code checks the handoff."
+  chart={`
+flowchart TD
+  In[Input] --> C1["Call 1: outline"]
+  C1 --> G{"Gate (code)"}
+  G -->|pass| C2["Call 2: draft"]
+  G -->|fail| X[Stop or retry]
+  C2 --> C3["Call 3: translate"]
+  C3 --> Out[Output]
+`}
+/>
+
+**When to use it:** the task decomposes cleanly into fixed subtasks, and doing each one well is easier than doing the whole thing at once. You trade latency (sequential calls) for accuracy. Anthropic's examples: write marketing copy, then translate it; write an outline, check it against criteria, then write the document. An enterprise example: from a supplier contract, extract the key terms, then assess them against the procurement playbook, then draft an internal summary.
+
+```python title="chain.py"
+def contract_review(contract_text: str) -> str:
+    terms = client.messages.parse(                     # step 1: extraction, schema-guaranteed
+        model="claude-sonnet-5-5", max_tokens=8000,
+        messages=[{"role": "user", "content": f"<contract>\n{contract_text}\n</contract>\nExtract the key commercial terms."}],
+        output_format=ContractTerms,
+    ).parsed_output
+
+    # Gate: deterministic checks before spending more tokens.
+    if terms.governing_law is None or terms.liability_cap is None:
+        return route_to_paralegal(contract_text, reason="missing governing law or liability cap")
+
+    assessment = client.messages.parse(                # step 2: judgment against a playbook
+        model="claude-opus-5-5", max_tokens=8000,
+        system=PLAYBOOK,                               # long and stable: cached
+        messages=[{"role": "user", "content": f"<terms>\n{terms.model_dump_json()}\n</terms>\n"
+                                              f"<contract>\n{contract_text}\n</contract>\nAssess against the playbook."}],
+        output_format=RiskAssessment,
+    ).parsed_output
+
+    return draft_summary(terms, assessment)            # step 3: writing for the business audience
+```
+
+Notice two choices. Step 2 receives the **original contract as well as the extracted terms**, because a chain that passes only summaries forward loses information at every hop. And the steps use **different models**: extraction runs on a cheaper tier, judgment on the default workhorse.
+
+**Cost and latency:** the sum of the steps, sequentially. Each step can be cached, tiered and evaluated on its own, which makes chains very debuggable: when output is wrong, you can see which step went wrong.
+
+**Failure modes:**
+- **Error propagation.** A mistake in step 1 flows through every later step. Gates catch some of it, so put them where errors are cheap to detect.
+- **Lossy handoffs.** Later steps see only what earlier steps chose to pass on. Pass the source along when later steps need it.
+- **Gates that check form, not substance.** Schema validity tells you the JSON parsed, not that the values are right. Add semantic checks (totals add up, required clauses present).
+- **Over-chaining.** Splitting a task one call handles well just adds latency and handoff loss. Chains should exist because a single call measurably failed.
+
+### 2. Routing
+
+**Classify the input, then send it to a specialized handler**: a different prompt, a different toolset, a different model, or a different pipeline. Specialization lets each branch be optimized without hurting the others.
+
+<Diagram
+  caption="Routing: one cheap classification decides which specialized path runs."
+  chart={`
+flowchart LR
+  In[Input] --> R{"Router (Haiku)"}
+  R -->|billing| B["Billing workflow"]
+  R -->|technical| T["Technical agent"]
+  R -->|refund| F["Refund flow + human approval"]
+  R -->|other| H[Human queue]
+`}
+/>
+
+**When to use it:** inputs fall into **distinct categories that are better handled separately**, and the classification itself can be done accurately (by an LLM or by conventional code). Anthropic's examples: sending different types of customer-service queries to different processes, prompts and tools; and sending easy questions to a small model and hard ones to a more capable model to optimize cost and speed.
+
+```python title="router.py"
+class Route(BaseModel):
+    category: Literal["billing", "technical", "refund", "other"]
+    reason: str = Field(description="One sentence citing the words in the message that decided the category.")
+
+HANDLERS = {"billing": billing_workflow, "technical": technical_agent,
+            "refund": refund_flow, "other": human_queue}
+
+def handle(message: str, customer: Customer):
+    route = client.messages.parse(
+        model="claude-haiku-5-5",            # classification runs on every message: cheapest tier that passes evals
+        max_tokens=500,
+        system=ROUTER_PROMPT,                # category definitions + boundary examples; stable, cached
+        messages=[{"role": "user", "content": message}],
+        output_format=Route,
+    ).parsed_output
+    log_route(message, route)                # misroute rate is a metric you must watch
+    return HANDLERS[route.category](message, customer)
+```
+
+Haiku 5.5 suits the router: it runs on every request, the task is narrow, and latency adds directly to response time. Include an **"other" route** that goes somewhere safe, typically a human or a general handler.
+
+**Cost and latency:** one extra (cheap) call up front. Routing often *saves* money overall by keeping easy traffic off expensive paths.
+
+**Failure modes:**
+- **Misrouting compounds.** A billing question sent to the technical agent gets a confident answer to the wrong question. Evaluate the router on its own labeled set and monitor its distribution in production.
+- **No escape hatch.** Without "other", every odd input is forced into a category.
+- **Category drift.** New products and new kinds of complaints appear. Routes need owners and periodic review.
+- **Routing as a premature fix.** If an agent picks the wrong *tool*, better tool descriptions are the cheap first fix, not a classifier in front of the agent.
+- **Model cascades forfeit caching.** Caches are model-scoped, so a cascade that escalates from a small model to a large one pays for the prefix twice. Before building one, check whether the strongest model at lower effort is simply cheaper per completed task (*Cost & latency optimization*).
+
+### 3. Parallelization
+
+Run LLM calls **simultaneously** and **aggregate the results in code**. There are two variants:
+
+- **Sectioning:** split the task into **independent subtasks** that run in parallel.
+- **Voting:** run the **same task several times** to get diverse outputs, then combine them.
+
+<Diagram
+  caption="Parallelization. Sectioning splits the work; voting repeats it. Either way, code aggregates."
+  chart={`
+flowchart TD
+  In[Input] --> A["Call A"]
+  In --> B["Call B"]
+  In --> C["Call C"]
+  A --> Agg["Aggregate (code)"]
+  B --> Agg
+  C --> Agg
+  Agg --> Out[Output]
+`}
+/>
+
+**When to use it:** sectioning when subtasks are independent and running them separately is faster or gives each one focused attention; voting when you need **multiple perspectives or attempts** for higher confidence. Anthropic's examples for sectioning: one model instance handles the user's query while another screens it for inappropriate content (this tends to work better than one call doing both), and automated evals where each call grades one aspect of quality. For voting: several prompts reviewing code for vulnerabilities, flagging if any finds a problem; and judging whether content is inappropriate, with vote thresholds to balance false positives and negatives.
+
+```python title="parallel_review.py"
+import asyncio
+import anthropic
+
+aclient = anthropic.AsyncAnthropic()
+
+CHECKS = {   # sectioning: each reviewer gets one focused job
+    "injection": "Review this diff only for injection vulnerabilities (SQL, shell, template)...",
+    "authz":     "Review this diff only for missing or incorrect authorization checks...",
+    "secrets":   "Review this diff only for hard-coded secrets or credentials...",
+}
+
+async def review(diff: str) -> dict[str, Finding]:
+    async def one(name: str, instructions: str) -> tuple[str, Finding]:
+        resp = await aclient.messages.parse(
+            model="claude-sonnet-5-5", max_tokens=8000,
+            system=instructions,
+            messages=[{"role": "user", "content": f"<diff>\n{diff}\n</diff>"}],
+            output_format=Finding,              # found: bool, severity, locations, evidence
+        )
+        return name, resp.parsed_output
+
+    results = await asyncio.gather(*(one(n, i) for n, i in CHECKS.items()))
+    return dict(results)                        # aggregation rule in code: block merge if any severity >= high
+```
+
+**Cost and latency:** tokens scale with the number of calls, but wall-clock latency is roughly the **slowest** call rather than the sum. Parallelization buys latency or quality, never savings. Watch rate limits when fanning out.
+
+**Failure modes:**
+- **Correlated voters.** Five runs of the same prompt on the same model tend to make the same mistake. Diversify prompts or framing, or use a deterministic check as one of the "voters".
+- **Hidden dependencies.** If subtask B needs A's result, they aren't parallel. Forcing it produces inconsistencies that the aggregator can't reconcile.
+- **Weak aggregation logic.** "Majority wins" is wrong when one reviewer's finding should block on its own. The aggregation rule is a business decision, so write it down and put it in code.
+- **Cost blow-up.** Parallel fan-out multiplies spend quietly. Make the fan-out width a configured, monitored number.
+
+### 4. Orchestrator-workers
+
+A central LLM **dynamically breaks the task down**, delegates the pieces to worker LLMs, and **synthesizes** their results. The key difference from parallelization: **the subtasks aren't predefined**. The orchestrator decides them from the specific input.
+
+<Diagram
+  caption="Orchestrator-workers. The plan is made at runtime; code still runs the fan-out and enforces limits."
+  chart={`
+flowchart TD
+  In[Task] --> O["Orchestrator: plan subtasks"]
+  O --> W1["Worker 1"]
+  O --> W2["Worker 2"]
+  O --> W3["Worker N"]
+  W1 --> S["Orchestrator: synthesize"]
+  W2 --> S
+  W3 --> S
+  S --> Out[Result]
+`}
+/>
+
+**When to use it:** complex tasks where you **can't predict the subtasks** in advance. Anthropic's examples: coding products that make complex changes across several files, where the number and nature of the files depend on the task; and search tasks that gather and analyze information from several sources. An enterprise example: due diligence on an acquisition target, where the orchestrator decides which areas (litigation, IP, key contracts, regulatory filings) need investigation for this particular company.
+
+```python title="orchestrator.py"
+class Subtask(BaseModel):
+    objective: str = Field(description="What this worker must find out, specific enough to act on alone.")
+    sources: list[Literal["contracts", "litigation_db", "filings", "news"]]
+    output_spec: str = Field(description="Exactly what to return: fields, length, citation requirements.")
+
+class Plan(BaseModel):
+    subtasks: list[Subtask]
+    not_covered: list[str] = Field(description="Areas deliberately out of scope, so gaps are explicit.")
+
+MAX_WORKERS = 8
+
+async def due_diligence(target: str, brief: str) -> str:
+    plan = (await aclient.messages.parse(
+        model="claude-opus-5-5", max_tokens=8000,
+        system=PLANNER_PROMPT,
+        messages=[{"role": "user", "content": f"Target: {target}\nBrief: {brief}\nPlan the investigation."}],
+        output_format=Plan,
+    )).parsed_output
+
+    subtasks = plan.subtasks[:MAX_WORKERS]                    # code enforces the fan-out limit
+    findings = await asyncio.gather(*(run_worker(target, st) for st in subtasks))   # each worker: scoped tools, own context
+    return await synthesize(target, brief, plan, findings)    # sees findings and the plan, not raw worker transcripts
+```
+
+Workers don't share the orchestrator's context. Each one starts with only what you pass it, so the subtask must carry its own objective, sources, output format and boundaries. This pattern, scaled up with workers that are agents themselves, is the basis of multi-agent systems such as Anthropic's research system. *Multi-agent systems* covers delegation, result flow and error propagation in depth.
+
+**Cost and latency:** the most expensive workflow: a planning call, N workers (in parallel, so latency is roughly the slowest worker) and a synthesis call that reads all the findings.
+
+**Failure modes:**
+- **Bad decomposition.** A plan that's too narrow leaves whole areas uncovered, and the final report looks complete anyway. A plan with overlapping subtasks wastes work and produces contradictions. Making `not_covered` explicit helps reviewers spot gaps.
+- **Under-briefed workers.** "Research the litigation" without scope, sources or output format produces unusable findings.
+- **Synthesis overload.** Dumping every worker's raw output into the synthesis call recreates the context problem you were avoiding. Workers return condensed, structured findings with sources.
+- **Unbounded fan-out.** The orchestrator decides how many workers to spawn, so code must cap it.
+
+### 5. Evaluator-optimizer
+
+One LLM call **generates** a response, another **evaluates** it against criteria and gives feedback, and the loop repeats until the evaluator passes it or a round limit is hit.
+
+<Diagram
+  caption="Evaluator-optimizer. The loop needs explicit criteria and a hard round limit."
+  chart={`
+flowchart LR
+  In[Task] --> G["Generator"]
+  G --> E{"Evaluator"}
+  E -->|"pass"| Out[Output]
+  E -->|"fail + feedback"| G
+  E -->|"round limit"| H[Human review]
+`}
+/>
+
+**When to use it:** you have **clear evaluation criteria**, and **iterative refinement provides measurable value**. The tell-tale signs are that a human's feedback would clearly improve the output, and that the model can produce that kind of feedback. Anthropic's examples: literary translation, where an evaluator catches nuances the first translation missed; and complex search tasks that need several rounds of searching and analysis, where the evaluator decides whether more searching is warranted. Enterprise examples: drafting a response to a regulator against a compliance checklist; generating SQL where the "evaluator" actually executes the query against a test database.
+
+```python title="refine.py"
+class Verdict(BaseModel):
+    passed: bool
+    issues: list[str] = Field(description="Each unmet criterion, with the passage that fails it and a concrete fix.")
+
+MAX_ROUNDS = 3
+
+def draft_regulator_response(inquiry: str, facts: str) -> Draft:
+    draft = generate(inquiry, facts, feedback=None)
+    for _ in range(MAX_ROUNDS):
+        problems = deterministic_checks(draft)          # cheap and exact first: required sections, dates, figures match facts
+        if not problems:
+            verdict = client.messages.parse(
+                model="claude-opus-5-5", max_tokens=4000,
+                system=COMPLIANCE_RUBRIC,                # explicit, checkable criteria; no 'make it better'
+                messages=[{"role": "user", "content": f"<facts>\n{facts}\n</facts>\n<draft>\n{draft.text}\n</draft>"}],
+                output_format=Verdict,
+            ).parsed_output
+            if verdict.passed:
+                return draft
+            problems = verdict.issues
+        draft = generate(inquiry, facts, feedback=problems)
+    return escalate_to_human(draft, problems)            # the loop ends; it never silently ships a failing draft
+```
+
+Ask the evaluator for **a structured verdict with evidence** (which criterion failed, where, and what to change), not for a dump of its reasoning. On current models, prompts that ask Claude to reproduce its internal chain of thought can be refused, and a structured verdict is more useful to the generator anyway. Where a criterion can be checked by code (tests pass, totals match, required section present), check it in code: it's exact, cheap and impossible to talk around.
+
+**Cost and latency:** up to two calls per round, with a variable number of rounds, so both cost and latency vary between runs. Budget for the worst case (the round cap).
+
+**Failure modes:**
+- **Vague criteria.** "Is this good?" gives a rubber stamp or an endless loop. Criteria must be specific enough that two humans would agree.
+- **Shared blind spots.** An evaluator using the same model and similar framing as the generator tends to approve what the generator believes. Use a different framing, reference material, or deterministic checks.
+- **Oscillation.** Fixing issue A reintroduces issue B. Pass the full history of feedback, and cap the rounds.
+- **Goodhart's law.** The generator learns to satisfy the evaluator rather than the user. Spot-check passed outputs with humans and keep the rubric tied to real outcomes.
+
+## Agents: the model holds the control flow
+
+An agent is, in implementation terms, simple: **an LLM using tools in a loop, based on feedback from its environment.** It starts from a task (or a conversation with a human), plans, acts through tools, and observes real results: test output, query results, file contents. It decides what to do next, may pause to ask a human, and stops when the task is done or a stopping condition is hit.
+
+<Diagram
+  caption="An agent: the model chooses each action; the environment supplies ground truth; code enforces limits."
+  chart={`
+flowchart TD
+  H[Human task] --> M["LLM decides next action"]
+  M -->|"tool call"| Env["Environment: tools, files, APIs"]
+  Env -->|"result"| M
+  M -->|"needs input"| H
+  M -->|"done or limit reached"| Stop[Final answer]
+`}
+/>
+
+The loop itself is the one you built in *Tool use under the hood*, and *Agent harnesses: loop to managed* covers the harnesses that run it for you. At pattern level, the code looks like this:
+
+```python title="agent.py"
+runner = client.beta.messages.tool_runner(
+    model="claude-opus-5-5",
+    max_tokens=16000,
+    system=SUPPORT_AGENT_PROMPT,           # goals, policies, when to escalate, what 'done' means
+    tools=[lookup_order, check_warranty, create_return_label, escalate_to_human],
+    messages=[{"role": "user", "content": customer_message}],
+    max_iterations=20,                     # a stopping condition the model can't talk its way past
+)
+final = runner.until_done()
+```
+
+What makes this an agent rather than a workflow is that **nothing in the code says which tools run, in what order, or how many times.** That's its power and its risk.
+
+**When agents are warranted:** open-ended problems where you **can't predict the number of steps** or hard-code a path, where you can **trust the model's decisions** within a bounded scope, and where **errors are recoverable or detectable**. Anthropic highlights two areas where agents have proven especially useful. **Coding agents** fit because code is verifiable through automated tests, the agent can iterate using test results as feedback, and the problem space is well defined (human review still matters for fit with the wider system). **Customer support** fits because it combines a conversational flow with external data and actions, and success can be measured by resolution.
+
+### Should you build an agent?
+
+Four questions, and if any answer is "no", step back to a simpler pattern:
+
+| Question | Ask | If not |
+|---|---|---|
+| **Complexity** | Is the task genuinely hard to specify as fixed steps? | If you can draw the flowchart, build the workflow. |
+| **Value** | Does the outcome justify the extra cost, latency and variance? | High-volume, low-value tasks belong in a workflow or a single call. |
+| **Viability** | Can Claude actually do each part well? Check with evals on real cases. | Narrow the scope, or keep humans on the hard parts. |
+| **Cost of error** | Are mistakes caught or reversible before they hurt? | Add approval gates on irreversible actions, sandbox the environment, or don't automate it yet. |
+
+**Agent failure modes**, and what contains them:
+
+- **Compounding errors.** A wrong early assumption shapes every later step. Contain with environment feedback (tests, validations), checkpoints and the ability to backtrack.
+- **Runaway loops and cost.** Repeated retries, circular exploration. Contain with iteration caps, token or task budgets, timeouts and loop detection.
+- **Premature "done".** The agent declares success without verifying. Define completion criteria and, where possible, verify them in code.
+- **Unsafe actions.** Destructive or irreversible tool calls. Contain with least-privilege tools, approval for high-impact actions, and enforcement in code or hooks rather than in the prompt.
+- **Untrusted input steering the agent.** Tool results, web pages and documents can carry prompt injections (*Guardrails & prompt injection*).
+- **Low debuggability.** Different paths on each run. Log full transcripts, trace every tool call, and evaluate trajectories, not just final answers.
+
+Anthropic recommends **extensive testing in sandboxed environments** with appropriate guardrails before trusting an agent with real autonomy. The post's three principles for implementation apply to every agent you build: **keep the design simple**, **make the agent's planning steps transparent**, and **invest in the agent-computer interface** (tool documentation and testing). The post's team reported spending more time optimizing tools than the overall prompt. One example: the model made mistakes with relative file paths after changing directory, so they required absolute paths, a "poka-yoke" change that makes the mistake impossible rather than discouraged.
+
+## Combining patterns
+
+The patterns are building blocks, not exclusive choices. Real systems nest them:
+
+- A **router** at the front, sending billing questions to a **chain** and technical questions to an **agent**.
+- An **agent** whose tools are themselves **workflows**. A `generate_quarterly_report` tool may be a fixed chain inside.
+- An **orchestrator** whose workers are agents, with an **evaluator** checking the synthesis.
+- A **parallel** guardrail call (sectioning) running next to every user-facing generation.
+
+The guidance for combining is the same as for choosing: add a layer only when it **demonstrably improves outcomes** on your evals.
+
+## What each option costs
+
+| | Single augmented call | Workflow | Agent |
+|---|---|---|---|
+| **Model calls per task** | 1 | Fixed or bounded (2–N) | Variable, often 5–50+ |
+| **Tokens** | Lowest | Predictable multiple | High, and growing with each turn's context |
+| **Latency** | One call | Sum of the sequential steps (parallel steps count once) | Unpredictable; long tails |
+| **Variance between runs** | Low | Low to moderate; paths are fixed | High; different paths each run |
+| **Debuggability** | Read one prompt and response | Inspect each step's input and output | Read whole trajectories; needs tracing |
+| **Evaluation** | Input/output pairs | Per step plus end to end | End state plus trajectory; repeated runs |
+| **Best for** | Classification, extraction, Q&A, drafting | Known procedures with language-heavy steps | Open-ended, multi-step tasks with verifiable feedback |
+
+When you present a design to stakeholders, articulate the cost in these terms. "An agent will resolve 70% of these tickets at about 12 calls each, with a p95 of 40 seconds, versus a workflow that resolves 55% at 3 calls and 6 seconds" is a decision a business owner can make. "Agents are more powerful" is not.
+
+## Choosing a pattern
+
+<Diagram
+  caption="A decision guide from problem characteristics to pattern. Start at the top and stop at the first fit."
+  chart={`
+flowchart TD
+  S[New task] --> Q1{"Can one augmented call do it well?"}
+  Q1 -->|yes| P0["Single augmented call"]
+  Q1 -->|no| Q2{"Are the steps known in advance?"}
+  Q2 -->|yes| Q3{"What shape?"}
+  Q3 -->|"fixed sequence"| P1[Prompt chaining]
+  Q3 -->|"distinct inputs"| P2[Routing]
+  Q3 -->|"independent parts"| P3[Parallelization]
+  Q3 -->|"clear criteria"| P4[Evaluator-optimizer]
+  Q2 -->|no| Q4{"Subtasks unknown but bounded?"}
+  Q4 -->|yes| P5[Orchestrator-workers]
+  Q4 -->|no| Q5{"Passes the agent checklist?"}
+  Q5 -->|yes| P6["Agent, with caps and approvals"]
+  Q5 -->|no| P7["Narrow scope: workflow + human"]
+`}
+/>
+
+<ExamTip>
+The exam's pattern questions follow the post's logic. **Known, fixed steps** (a nightly reconciliation, an intake procedure, a document pipeline) → a **workflow**, not an agent. **Distinct request types** needing different handling → **routing**. **Open-ended research** across unknown sources → **orchestrator-workers** or an agent. **Quality that improves with feedback against clear criteria** → **evaluator-optimizer**. **Several independent checks**, or a need for confidence through multiple attempts → **parallelization**. Distractors usually add autonomy ("make it an agent so it can adapt") or layers ("add a supervisor agent") without a reason in the scenario.
+</ExamTip>
+
+<ExamTip>
+Watch for answers that confuse **orchestrator-workers** with **parallelization**. Both fan out. If the subtasks are known in advance (check these five aspects of every contract), it's parallelization (sectioning). If the model decides the subtasks per input (investigate whatever this company's risks turn out to be), it's orchestrator-workers.
+</ExamTip>
+
+## Frameworks or the API directly?
+
+Frameworks (the post mentions the Claude Agent SDK among others) make the standard pieces easy: calling models, defining and parsing tools, chaining calls. The risk is that extra abstraction **hides the actual prompts and responses**, which makes debugging harder and tempts you into complexity a simpler setup wouldn't need. Anthropic's advice is to start with the API directly, since many patterns take a few dozen lines, and if you use a framework, **make sure you understand the code underneath**. Incorrect assumptions about what a framework does are a common source of bugs. Every pattern in this lesson is a short program over `messages.create` and `messages.parse`. That's a feature: you can read it.
+
+<KeyTakeaways>
+- Workflows run LLMs through predefined code paths. Agents let the model direct its own process and tool use. Choose by how predictable the steps are, not by ambition.
+- The augmented LLM (model + retrieval + tools + memory) is the building block. Many features need nothing more than one well-built call.
+- Prompt chaining: fixed sequential steps with code gates. It trades latency for accuracy; watch error propagation and lossy handoffs.
+- Routing: classify, then specialize, with a cheap model as router and an "other" escape hatch. Measure the misroute rate.
+- Parallelization: sectioning for independent subtasks, voting for confidence. It buys latency or quality, never savings; voters must not be correlated.
+- Orchestrator-workers: the model plans the subtasks at runtime, and code caps the fan-out. Workers need complete briefs because they don't share context.
+- Evaluator-optimizer: needs explicit criteria, structured verdicts, deterministic checks where possible and a round cap.
+- Agents: tools in a loop with environment feedback. Use them only when complexity, value, viability and cost of error all check out, with iteration caps, sandboxing and approvals on irreversible actions.
+</KeyTakeaways>
+
+<QuizSet>
+
+<Quiz
+  scenario="An insurer processes new-policy applications in five fixed steps: extract applicant data from the PDF, validate it against the CRM, compute the premium with the rating engine, draft a welcome letter, and file everything in the document system. A team proposes an autonomous agent with tools for each system 'so it can handle variations'."
+  question="What's the most appropriate architecture?"
+  options={[
+    { text: "The proposed agent on a capable model, so it adapts when an application doesn't fit the mold.", why: "The steps are known and fixed. An agent adds cost, latency and variance, and could skip or reorder steps that must always happen." },
+    { text: "Orchestrator-workers, where an orchestrator assigns each of the five steps to a worker.", why: "Orchestrator-workers is for subtasks that can't be predicted. Here they are fully known." },
+    { text: "A prompt chain in code: LLM for extraction and the letter, code for the rest, with gates.", correct: true, why: "Fixed steps belong in code. Claude does the language work; the CRM, rating engine and filing system do the deterministic work; validation gates catch bad extractions before they propagate." },
+    { text: "A single call that performs all five steps in one well-structured prompt.", why: "The model can't run the rating engine or file documents by itself, and premium calculation must be deterministic." },
+  ]}
+/>
+
+<Quiz
+  scenario="A marketing team generates product descriptions that must meet a 12-point brand checklist (tone, banned claims, length, required disclaimers). First drafts typically fail 2–3 points, and editors can reliably say which points failed and why."
+  question="Which pattern fits best?"
+  options={[
+    { text: "Parallelization with voting: generate five drafts and keep the one most like the others.", why: "Voting gives confidence on a judgment. It doesn't fix specific checklist failures, and the most common draft can still fail the same points." },
+    { text: "Evaluator-optimizer: check each draft, feed the failures back, and repeat up to a cap.", correct: true, why: "Clear criteria plus measurable gains from feedback is exactly when this pattern fits. Code checks length, banned terms and disclaimers; a model evaluator judges tone." },
+    { text: "Routing: send each product category to a specialized prompt tuned to its typical failures.", why: "Might help a little, but it doesn't add the feedback loop that fixes the specific failures." },
+    { text: "An autonomous agent with web search that researches each product before writing.", why: "The problem is meeting known criteria, not gathering information. An agent adds cost without addressing it." },
+  ]}
+/>
+
+<Quiz
+  scenario="A consulting firm wants a system that, given a client question like 'Should we enter the Brazilian e-commerce market?', investigates whatever areas turn out to matter (regulation, competitors, logistics, payments...), using internal reports and approved web sources, and produces a sourced brief."
+  question="Which pattern best fits the core of this system?"
+  options={[
+    { text: "Prompt chaining with a fixed sequence of research steps that covers the usual areas.", why: "The relevant areas depend on the question. A fixed sequence either misses areas or wastes effort on irrelevant ones." },
+    { text: "Parallelization (sectioning) over a fixed list of ten standard research areas.", why: "Sectioning needs predefined subtasks. Here the decomposition depends on the input." },
+    { text: "Routing each question to one of several pre-written research templates by industry.", why: "Routing picks a path. It doesn't decompose an open-ended question into dynamic subtasks." },
+    { text: "Orchestrator-workers: plan subtasks per question, research them in workers, synthesize.", correct: true, why: "Subtasks that can't be predicted in advance are the defining condition for orchestrator-workers. Give workers scoped tools, cap the fan-out, and have them return condensed, sourced findings." },
+  ]}
+/>
+
+<Quiz
+  scenario="A support agent built with tools in a loop occasionally picks the 'order_status' tool when customers ask about refunds, giving irrelevant answers. An engineer proposes adding a Haiku router in front of the agent that classifies the message and restricts which tools the agent may use."
+  question="What should the team do first?"
+  options={[
+    { text: "Improve the tool descriptions, then re-run the tool-selection evals.", correct: true, why: "Misselection usually traces to ambiguous descriptions (what each tool is for, when not to use it). That's the cheapest root-cause fix; add routing only if evals still show a problem." },
+    { text: "Build the Haiku router as proposed, since it adds only one cheap classification call.", why: "It adds latency, a new failure mode (misrouting) and maintenance, before the cheap fix has been tried." },
+    { text: "Switch the agent to the most capable model, which tells similar tools apart better.", why: "A bigger model may help a little, but it doesn't fix the ambiguous tool interface, and it raises cost on every request." },
+    { text: "Add 'IMPORTANT: use the refund tool for refunds' to the system prompt.", why: "Emphasis is a weak patch. The tool descriptions are where the model decides between tools." },
+  ]}
+/>
+
+<Quiz
+  question="Which statement correctly distinguishes parallelization (voting) from evaluator-optimizer?"
+  options={[
+    { text: "Voting uses several different models; evaluator-optimizer always uses a single model.", why: "Either pattern can use one or several models. The difference is structural." },
+    { text: "Voting aggregates independent parallel runs; evaluator-optimizer loops on feedback.", correct: true, why: "Voting is parallel and independent, combined in code by a rule. Evaluator-optimizer is a sequential, feedback-driven loop bounded by a round cap." },
+    { text: "Voting is an agent pattern; evaluator-optimizer is a workflow pattern.", why: "Both are workflow patterns in Anthropic's taxonomy." },
+    { text: "Evaluator-optimizer is cheaper, because it stops as soon as an output passes.", why: "It can stop early, but in the worst case it uses two calls per round across all rounds. Neither pattern is inherently cheaper." },
+  ]}
+/>
+
+</QuizSet>

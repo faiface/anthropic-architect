@@ -1,0 +1,224 @@
+An offline eval tells you a change is safe and probably better on the cases you collected. It can't tell you whether real users resolve more tickets, escalate less, or abandon the chat sooner. For that you need an experiment on live traffic. Experiments have a failure mode that offline evals share and amplify: **noise that looks like signal.** LLM outputs vary run to run, users vary more, and a dashboard showing "+3%" invites a decision the data can't support.
+
+This lesson covers both halves of improvement: running experiments on live systems without fooling yourself, and the offline loop of error analysis and targeted changes that produces the candidates worth testing.
+
+<Callout type="mental">
+**Every comparison is a measurement with an error bar.** Your job is to answer two questions in order: is the difference bigger than the noise (statistical significance), and is it big enough to matter (practical significance)? A result that fails the first is "can't tell", not "no effect". A result that passes the first but fails the second isn't worth its cost.
+</Callout>
+
+## From offline to online: a ladder of exposure
+
+Changes climb a ladder, and each rung trades safety for realism:
+
+| Stage | What runs | What you learn | Risk to users |
+|---|---|---|---|
+| **Offline eval** | Candidate on a fixed dataset | Quality on known cases, regressions, cost and latency per task | None |
+| **Shadow mode** | Candidate on a copy of live traffic; outputs logged, never shown | Behavior on the real input distribution, crash rates, cost at production mix | None, but you pay for both systems while it runs |
+| **Canary** | Candidate serves a small slice (1–5%) of real traffic | Operational health under load, guardrail metrics, early complaints | Small and bounded; roll back automatically on guardrail breach |
+| **A/B test** | Randomized split between control and candidate | Causal effect on user outcomes | Controlled; sized to the decision |
+| **Full rollout** | Candidate becomes the default; keep monitoring | Long-run effects, drift | Mitigated by the rungs below |
+
+**Shadow mode** is particularly useful for LLM systems, because the input distribution is the thing your eval set most often gets wrong. Pair shadow outputs with the control's outputs and grade them with a pairwise judge: you get a win rate on real traffic without exposing anyone. Budget for it: a shadow run roughly doubles model spend for the traffic it covers, and it needs its own approval.
+
+**Interleaving** is a specialized design for ranking and retrieval. Instead of showing half the users ranker A and half ranker B, you merge both rankers' results into one list per query and see which ranker's items get clicked or cited. Because every user sees both, it needs far less traffic to detect a difference. It answers "which ranking is better?", not "what's the business impact?".
+
+<ExamTip>
+The exam frames these as matching problems. "Want realistic inputs without user risk" → **shadow mode**. "Need to catch operational problems before full rollout, with fast rollback" → **canary**. "Need the causal effect on resolution rate" → **randomized A/B test**. "Comparing two rerankers with limited traffic" → **interleaving**. A common distractor is "deploy to everyone and compare this week's metrics to last week's": that's a before/after comparison, confounded by everything else that changed.
+</ExamTip>
+
+## Designing an A/B test
+
+Write the design down **before** the test starts. Deciding the metric after seeing the data is the most common way to manufacture a win.
+
+### Hypothesis and metrics
+
+A usable hypothesis names the change, the mechanism and the expected effect: "Adding the returns-policy Skill will raise first-contact resolution for return-related tickets by at least 3 points, because the assistant currently escalates when it can't find the exchange rules."
+
+Then pick metrics in three roles:
+
+<Terms>
+  <Term name="Primary metric">The one number the decision rests on. Exactly one. For a support assistant: first-contact resolution rate. For a coding assistant: accepted suggestions per session. For a research agent: tasks completed without human rework.</Term>
+  <Term name="Guardrail metrics">Things that must not get worse beyond a stated tolerance: p95 latency, cost per resolved ticket, escalation rate, refusal rate, safety flags, complaint rate. A win on the primary metric with a guardrail breach is a loss.</Term>
+  <Term name="Diagnostic metrics">Help explain *why* the primary moved: tool-call counts, retrieval hit rate, reply length, the share of conversations where the new Skill loaded. They don't decide anything.</Term>
+</Terms>
+
+LLM systems give you an extra measurement tool: **run your offline judge on a sample of both arms.** User signals are sparse and noisy (most users never click thumbs up or down). A calibrated rubric judge on a few hundred sampled conversations per arm measures quality directly, and it catches regressions users don't report.
+
+### Randomization unit
+
+| Unit | Pros | Cons | Use for |
+|---|---|---|---|
+| **User** | Consistent experience; no contamination between arms; captures learning and return effects | Fewer units, so you need more time | Most user-facing assistants |
+| **Session / conversation** | More units than users | Same user may see both versions and notice inconsistency | Anonymous or one-off interactions |
+| **Request** | Most units, fastest | Mixes versions inside one conversation; requests in a conversation aren't independent | Stateless, single-call features (classification, extraction) |
+
+Whatever you randomize on, **analyze on that unit**. If you randomize by user and then count every message as an independent sample, your error bars will be far too narrow. Anthropic's statistics guidance for evals makes the same point: cluster standard errors on the unit of randomization.
+
+### Sample size and power
+
+You need enough units to detect the smallest effect you'd act on. For a rate metric, a good rule of thumb (80% power, 5% two-sided significance) is:
+
+> **n per arm ≈ 16 × p × (1 − p) ÷ δ²**
+
+where p is the baseline rate and δ is the absolute difference you want to detect. The 16 comes from 2 × (1.96 + 0.84)².
+
+Worked example: first-contact resolution is 60%, and you care about +3 points. n ≈ 16 × 0.6 × 0.4 ÷ 0.03² ≈ **4,300 users per arm**. If 600 eligible users arrive per day, split evenly, that's about two weeks. If you can only get 1,000 per arm, the smallest effect you can reliably detect is about 16 × 0.24 ÷ 1,000 = 0.0038, whose square root is roughly 6 points. Then you either accept that the test can only detect large effects, or you find a more sensitive metric.
+
+Run the power calculation **before** the test. It tells you whether the test is worth running at all.
+
+### Duration and timing effects
+
+- **Run whole weeks.** Support traffic on Monday morning looks nothing like Saturday night. A test that runs Tuesday to Thursday measures a weekday product.
+- **Novelty and learning effects.** Users poke at a visibly new assistant, inflating engagement early. Others take a while to trust it. Look at the effect over time, and be wary of a lift that decays.
+- **Don't peek-and-stop.** Checking daily and stopping on the first significant result inflates false positives far above 5%. Fix the duration in advance, or use a sequential testing method designed for repeated looks.
+
+## Reading results without overclaiming
+
+### Significance and the size of the effect
+
+Report a **confidence interval on the difference**, not two separate rates. Here is why "+3% on 200 sessions" is meaningless. With 100 sessions per arm and a 60% baseline, the standard error of the difference is √(2 × 0.6 × 0.4 ÷ 100) ≈ 0.069, so the 95% interval is about **±14 points**. A 3-point difference sits deep inside the noise. The honest summary is "we can't tell yet", plus how many sessions it would take to tell (about 4,300 per arm, from the formula above).
+
+Then judge **practical significance**. With 200,000 users per arm, a 0.4-point improvement may be statistically solid and still not worth a 30% cost increase. Put the effect, its interval and its cost on one line.
+
+### Multiple comparisons
+
+Test 20 metrics at the 5% level and you expect one "significant" result by pure chance; the probability of at least one false positive is 1 − 0.95²⁰ ≈ 64%. The same applies to segments: slice by region, plan, language, device and ticket type, and something will light up. Defenses: one pre-registered primary metric; guardrails with stated tolerances; segment analyses labeled as exploratory unless pre-registered; and, if you must test many hypotheses, a stricter threshold (Bonferroni: divide 0.05 by the number of tests).
+
+### Simpson's paradox
+
+Aggregates can reverse the direction of segment results. Suppose a new prompt (B) was rolled out by channel rather than randomly, and B ended up handling more hard tickets:
+
+| | Prompt A | Prompt B |
+|---|---|---|
+| Easy tickets | 800 / 1,000 resolved (80%) | 170 / 200 resolved (85%) |
+| Hard tickets | 50 / 200 resolved (25%) | 330 / 1,000 resolved (33%) |
+| **Overall** | **850 / 1,200 (71%)** | **500 / 1,200 (42%)** |
+
+B is better on easy tickets *and* on hard ones, yet worse overall, because its traffic mix was harder. Randomization prevents this by making the mix equal in expectation. When you analyze non-randomized data (a before/after, a rollout by team), stratify by the variables that drive difficulty.
+
+### LLM-specific sources of variance
+
+- **Output non-determinism.** The same input produces different outputs. Offline, run multiple trials per case. Online, it's one more source of noise that larger samples absorb.
+- **Paired designs are free precision.** Offline, both variants answer the *same* cases, so compare them case by case. The paired difference removes the variance that comes from case difficulty; Anthropic's statistics paper calls this a "free" variance reduction.
+- **Judge variance.** An LLM judge can grade the same output differently on two runs. Measure it and include it in your uncertainty.
+- **Drift in the service.** Latency can change from hour to hour for reasons unrelated to your change. Compare variants **in the same time window**, interleaved, never against last week's numbers.
+- **Cache asymmetry.** A new prompt starts with a cold cache, and a 5% canary arm has fewer requests to keep its cache warm than the 95% control. Its latency and cost guardrails will look worse for reasons that have nothing to do with the prompt's quality. Compare cache hit rates across arms before reading cost or latency deltas.
+
+<ExamTip>
+Two classic traps. "The new prompt improved satisfaction by 3% over 200 sessions; should we roll it out?" → the interval is roughly ±14 points, so the honest answer is **the result is inconclusive; state the uncertainty and extend the test** to a pre-computed sample size. And "the team changed the prompt and the model at the same time, and quality rose" → **you can't attribute the gain**; test the changes separately (or as a factorial design) before deciding which to keep.
+</ExamTip>
+
+## The iterative improvement loop
+
+Experiments test candidates. The offline loop produces them. Anthropic's guidance on hill-climbing against an eval is opinionated about discipline, because the loop itself is simple: run, read failures, change one thing, run again.
+
+<Steps>
+  <Step title="Prove the eval can see the win">Before round one, compute the noise floor on your primary metric and compare it with the smallest improvement you'd act on. If the noise is bigger, add cases or trials first. Rounds spent below the noise floor are kept or reverted by chance.</Step>
+  <Step title="Split dev and test">Draw the split **at random, stratified by tag**. Never pick the worst-scoring cases for the dev set: the fixes will target the tail, and those cases improve on re-run by chance alone (regression to the mean).</Step>
+  <Step title="Error analysis on dev">Read the failing transcripts. Group failures by behavior: "escalates refund questions it could answer", "invents fee amounts", "ignores the second question". Count how many cases each behavior costs.</Step>
+  <Step title="One targeted change">Fix the most costly behavior at its root: rewrite the section that causes it, add the missing rule, fix the tool description, change the effort level. One hypothesis per change, even if the patch touches several places.</Step>
+  <Step title="Run the full set">Every case, every round, so scores stay comparable. Read dev and test results side by side.</Step>
+  <Step title="Keep or revert">Keep only if the held-out test score improves beyond noise and guardrails hold. Record the change, its rationale and its numbers.</Step>
+</Steps>
+
+Three rules make the loop honest:
+
+- **The test-set delta is the result.** Improvement on the cases you read while iterating is the process, not the outcome. If dev went up and test stayed flat, the change overfit; revert it.
+- **Generalize the behavior, not the content.** A fix that pastes nouns from failing cases into the prompt ("if the customer mentions the Pro-X2 router...") helps those cases and nothing else. Describe the failure behavior and the rule that prevents it.
+- **De-fluff every round.** Prompts accumulate reasonable-sounding sentences that do nothing ("be careful", "think step by step"). Cut anything without operational content before each change lands.
+
+When two or three rounds in a row fail to move the test score beyond noise, stop changing the prompt and **categorize the remaining failures** instead:
+
+| Bucket | The tell | What to do instead of another prompt round |
+|---|---|---|
+| Artifact gap | The model never had the fact or rule it needed | Keep iterating on content |
+| Grader disagreement | The output looks right to you, but the grader marks it wrong | Fix the grader, then re-grade every variant from stored outputs |
+| Harness or infra | Timeouts, rate limits, empty outputs scored as failures | Fix the harness; exclude infra errors from the denominator |
+| Structural | The information is in the prompt but the model doesn't reach it; one segment fails regardless | Reorganize: split the monolith, fix routing, move content into a Skill or tool |
+| Variance | Pass/fail flips between identical runs are as large as your deltas | You're at the noise floor. Add trials or cases, or stop |
+
+And be suspicious of jumps. **If an LLM-judged score leaps further than the change could plausibly explain, assume the judge is being gamed** by a surface pattern the change introduced, and spot-check by hand before believing it.
+
+### Version everything
+
+Prompts, rubrics, tool descriptions and model settings are code. Keep them in the repository, review changes in pull requests with eval results attached, and log the prompt version with every production request. When a regression appears in week three of a rollout, you need to know exactly which version produced which conversation.
+
+## Communicating results
+
+Stakeholders need a decision, not a dashboard. A good results statement has five parts:
+
+1. **The effect with its uncertainty, in absolute terms first.** "First-contact resolution rose from 61.0% to 63.4% (+2.4 points, 95% CI +0.9 to +3.9), over 9,000 users per arm across two full weeks."
+2. **Guardrails.** "p95 latency unchanged (7.8 s vs 7.9 s); cost per resolved ticket up 4%; escalations down 1.1 points; no change in safety flags."
+3. **Segments, flagged as exploratory if they weren't pre-registered.** "The effect is concentrated in returns tickets, which is where the Skill applies."
+4. **The recommendation and what would change it.** "Roll out. Revisit if cost per ticket rises above $0.025."
+5. **What you couldn't tell.** "Too few Spanish-language users to measure that segment."
+
+When the answer is "can't tell", say so plainly and recommend not shipping on the evidence, with what it would take to find out. An honest null result protects your credibility for the next real win. *Communicating trade-offs & documenting* covers how to frame such results for executives.
+
+<KeyTakeaways>
+- Climb the ladder: offline eval → shadow mode → canary → A/B test → full rollout. Shadow mode gets real inputs at no user risk; interleaving is the sensitive design for rankers.
+- Pre-register one primary metric, guardrails with tolerances, the randomization unit and the sample size. Analyze on the unit you randomized.
+- n per arm ≈ 16·p(1−p)/δ². Small tests can only detect large effects; "+3% on 200 sessions" is noise.
+- Report intervals on differences, separate statistical from practical significance, and distrust segment wins, multiple metrics and peeking.
+- Change one thing at a time, iterate on a random dev split, and report the held-out test delta.
+- When progress stalls, categorize failures (content, grader, harness, structure, variance) before writing another prompt.
+- Compare variants in the same time window, and check cache hit rates before reading cost or latency differences.
+</KeyTakeaways>
+
+<QuizSet>
+
+<Quiz
+  scenario="A product manager reports that a new system prompt for the billing assistant raised CSAT from 4.1 to 4.3 over 150 conversations per arm, and wants to roll it out today. The test was planned to run for three weeks; it has run for four days."
+  question="What is the most appropriate response?"
+  options={[
+    { text: "Roll it out now: a gain in the predicted direction is enough evidence to ship a low-risk prompt change.", why: "Four days, a small sample and an early stop on a favorable result are exactly how false positives get shipped." },
+    { text: "Report the interval, note that stopping early inflates false positives, and finish the planned test.", correct: true, why: "The pre-registered design exists to prevent peek-and-stop decisions. State the uncertainty honestly and run to the planned duration and sample size, including full weekly cycles." },
+    { text: "Switch the primary metric to resolution rate, which is less noisy, and decide on that today.", why: "Changing the metric mid-test after seeing data is another way to manufacture a win." },
+    { text: "Decide from the offline eval instead, which is faster and free of the noise in live user mix.", why: "Offline evals are a prerequisite, not a substitute for the causal user-outcome question the A/B test answers." },
+  ]}
+/>
+
+<Quiz
+  scenario="Over six rounds of prompt iteration, the dev-set score of an extraction pipeline rose from 72% to 91%. The held-out test score moved from 71% to 73%."
+  question="What's the most likely explanation?"
+  options={[
+    { text: "The test set is harder than the dev set and should be replaced with cases that match it better.", why: "Replacing the test set to match the dev set destroys the only unbiased measurement you have." },
+    { text: "Natural variance between splits; rerun the test set a few times and average the results.", why: "Re-running until you like the number is a multiple-comparisons problem. A 19-point vs 2-point gap is systematic, not noise." },
+    { text: "The model has hit its capability ceiling on this task, so more prompt work has little left to give.", why: "The dev score rose to 91%, so the model can do these tasks. The question is whether the changes generalize." },
+    { text: "The changes overfit to the dev cases, fixing specific examples rather than general behaviors.", correct: true, why: "A healthy dev gain with a flat held-out score is the signature of overfitting. Revert to changes that address general behaviors, and check that the split was random." },
+  ]}
+/>
+
+<Quiz
+  question="You're A/B testing a new escalation policy in a multi-turn support chat. Which randomization unit is usually most appropriate?"
+  options={[
+    { text: "User, so each customer sees one version and outcomes like return visits are attributable.", correct: true, why: "User-level randomization avoids contamination and inconsistent experiences. Analyze at the user level to keep error bars honest." },
+    { text: "Request, because it maximizes the sample size and gives the tightest confidence intervals.", why: "Mixing versions inside one conversation contaminates both arms, and turns in a conversation aren't independent, so those intervals are falsely tight." },
+    { text: "Day of the week, alternating versions so each weekday gets equal exposure to both.", why: "That confounds the change with weekday traffic differences, and leaves very few independent units." },
+    { text: "Support team, since rollout is simpler and each team handles escalations consistently.", why: "With few teams, you have few units, and team differences confound the result. Fine for a pilot, weak for causal claims." },
+  ]}
+/>
+
+<Quiz
+  scenario="A 5% canary of a rewritten system prompt shows 22% higher cost per conversation and higher time to first token than the 95% control. Offline evals showed similar token counts for both prompts."
+  question="What should you check first?"
+  options={[
+    { text: "Whether the new prompt makes the model think longer, which would raise both cost and TTFT.", why: "Possible, but offline token counts were similar. Check the cheaper, more likely explanation first." },
+    { text: "Whether the online judge model is mis-scoring the canary's conversations as costlier.", why: "Cost and TTFT come from usage and timing, not from a judge." },
+    { text: "Cache hit rate per arm: the new prompt started cold, and a small arm keeps its prefix warm less often.", correct: true, why: "Cache asymmetry between arms inflates cost and TTFT for the newer, smaller arm. Compare cache_read_input_tokens across arms before attributing the difference to the prompt." },
+    { text: "Nothing: roll back immediately, since a 22% breach of the cost guardrail automatically ends the canary.", why: "If the breach is an artifact of the test setup, rolling back discards a possibly good change. Diagnose first, unless the breach is causing user harm." },
+  ]}
+/>
+
+<Quiz
+  scenario="A team changed the system prompt, switched from Sonnet 5.5 to Opus 5.5 and raised the retrieval top-k in one release. Answer quality on the eval rose 9 points, and cost doubled. Finance asks whether the cost increase is necessary."
+  question="What's the best next step?"
+  options={[
+    { text: "Keep everything: a 9-point quality gain on the eval is worth more than the added model spend.", why: "You can't tell finance which change bought the quality, so you can't say whether the doubled cost is necessary." },
+    { text: "Test the three changes separately (or as a small factorial), reporting quality and cost per task.", correct: true, why: "Bundled changes can't be attributed. Measuring each lever separately shows which ones earn their cost; the prompt change alone may deliver most of the gain." },
+    { text: "Keep the model change and revert the others, since bigger models usually drive the gains.", why: "That's an assumption, not a measurement. Prompt and retrieval changes often matter more." },
+    { text: "A/B test the full bundle against the old version on live traffic to show the cost is justified.", why: "An A/B test of the bundle answers 'is the bundle better?', which you already know. It doesn't attribute the cost." },
+  ]}
+/>
+
+</QuizSet>

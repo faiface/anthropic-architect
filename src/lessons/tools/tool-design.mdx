@@ -1,0 +1,314 @@
+*Tool use under the hood* showed the protocol. This lesson is about what goes *through* it: which tools to build, how to describe them, what they return, and what they refuse to do. That's where most of an agent's quality, cost and safety is decided.
+
+Anthropic's engineering post on writing tools for agents frames the core idea well. A normal function is a contract between deterministic systems: `get_weather("NYC")` behaves the same way every time it's called. A tool is a contract between deterministic code and a **non-deterministic caller**. The agent might call it, skip it, call the wrong one, pass a plausible but wrong argument, or misread the result. Tools designed as thin wrappers over your REST API inherit assumptions (a developer who reads docs, knows the IDs, paginates carefully) that an agent doesn't share.
+
+<Callout type="mental">
+A tool has three parts, and each is a different lever. **The description is a prompt**: it decides *whether and how* the tool gets called. **The response is context**: it decides what the agent knows next. **The code is the guardrail**: it decides what can actually happen, regardless of what the model intended. Use the first two for quality, and the third for anything that must hold.
+</Callout>
+
+## Descriptions: the highest-leverage text you'll write
+
+Claude chooses tools by reading their names, descriptions and parameter descriptions. Anthropic's docs call detailed descriptions "by far the most important factor in tool performance" and recommend at least three or four sentences per tool, more for complex ones. Write them the way you'd brief a capable new colleague who has never seen your systems.
+
+A good description covers:
+
+| Element | Example content |
+|---|---|
+| What it does | "Issues a refund to the customer's original payment method." |
+| When to use it | "Use after the customer's identity is verified and the order is confirmed eligible." |
+| When **not** to use it | "Not for store-credit requests (use `issue_store_credit`) or partial shipment issues (use `open_shipping_claim`)." |
+| What each parameter means, with formats | "`amount_cents`: integer, in the order's currency. `reason_code`: one of the listed enums." |
+| What it returns | "Returns the refund ID, status (`pending` or `completed`), and expected settlement date." |
+| Caveats and limits | "Refunds above 50,000 cents are rejected and must be escalated. Cannot be undone." |
+
+Here's the difference in practice:
+
+<Compare>
+  <Option title="Minimal" verdict="bad">
+
+```json
+{
+  "name": "refund",
+  "description": "Refund an order.",
+  "input_schema": {
+    "type": "object",
+    "properties": {"id": {"type": "string"}, "amt": {"type": "number"}},
+    "required": ["id", "amt"]
+  }
+}
+```
+
+Is `id` an order, a payment, or a customer? Is `amt` in dollars or cents? Full or partial? When should Claude prefer store credit? What comes back?
+  </Option>
+  <Option title="Agent-ready" verdict="good">
+
+```json
+{
+  "name": "billing_issue_refund",
+  "description": "Issues a refund for a delivered order to the customer's original payment method. Use only after the customer is verified and get_order shows refund_eligible: true. Do not use for store credit (use billing_issue_store_credit) or for missing items in a shipment (use shipping_open_claim). Refunds are irreversible and capped at 50,000 cents; larger amounts return an error asking you to escalate. Returns refund_id, status (pending or completed) and the expected settlement date.",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "order_id": {"type": "string", "description": "Order ID as shown to the customer, e.g. A-1001"},
+      "amount_cents": {"type": "integer", "description": "Amount in the order's currency, in cents. Must not exceed the order total."},
+      "reason_code": {"type": "string", "enum": ["damaged", "not_as_described", "late_delivery", "other"]}
+    },
+    "required": ["order_id", "amount_cents", "reason_code"],
+    "additionalProperties": false
+  },
+  "strict": true
+}
+```
+
+  </Option>
+</Compare>
+
+Some details that matter more than they look:
+
+- **Unambiguous parameter names.** `user_id` beats `user`; `amount_cents` beats `amt`. The name is part of the prompt.
+- **Enums for closed sets.** They constrain the model and document the options at the same time.
+- **`strict: true`** makes schema violations impossible, so you can stop handling missing or mistyped fields (see *Structured output & extraction*).
+- **Trigger conditions.** Current Opus models reach for tools somewhat conservatively, and the docs note that being prescriptive about *when* to call a tool measurably raises the call rate when it should be called.
+- **`input_examples`** help for tools with nested objects, many optional parameters or format-sensitive fields. Anthropic's advanced tool use post reported accuracy on complex parameter handling rising from 72% to 90% in internal testing. Each example must validate against the schema and costs some prompt tokens.
+- **Ask for justification, not reasoning.** If a tool has a field asking why Claude is making the call, ask for a short explanation or evidence. A field that asks Claude to dump its step-by-step reasoning can trigger a `reasoning_extraction` refusal on current models.
+
+<ExamTip>
+"The agent keeps calling `search_tickets` when it should call `search_knowledge_base`." The first fix is almost always **better descriptions**: what each searches, when to use one rather than the other, and an explicit "do not use this for X". The exam rewards fixing the root cause cheaply before adding infrastructure, so a routing classifier, a fine-tuned model, a bigger model, or merging everything into one mega-tool are distractors unless descriptions have already been tried.
+</ExamTip>
+
+## Granularity: design for tasks, not endpoints
+
+The instinct to expose your API one endpoint per tool produces agents that work hard and badly. Anthropic's post gives a clean example: an address-book agent with `list_contacts` has to read every contact, token by token, to find one person. A human would search. Give the agent `search_contacts` instead.
+
+The same reasoning generalizes:
+
+| Endpoint-shaped tools | Task-shaped tool | Why it's better |
+|---|---|---|
+| `list_users`, `list_events`, `create_event` | `schedule_event` (finds availability and books) | One call instead of three, and no availability data dumped into context |
+| `read_logs` (whole file) | `search_logs(query, time_range)` returning matching lines with context | Returns the relevant lines, not megabytes |
+| `get_customer`, `get_orders`, `get_tickets` | `get_customer_context(customer_id)` | Compiles what a support agent needs in one compact result |
+
+**Consolidating related operations** also reduces ambiguity. Rather than `create_pr`, `review_pr` and `merge_pr`, the docs suggest one tool with an `action` parameter when the operations are closely related. Fewer, more capable tools mean fewer near-duplicates for Claude to choose between.
+
+There's a tension here, and an architect should name it: **consolidate along task lines, but split along privilege lines.** Merging `read_account` and `close_account` into `manage_account(action=...)` reduces tool count but makes it impossible to give a read-only role read access without also granting closure. If two operations have different risk or different audiences, keep them as separate tools so you can grant them separately.
+
+### Bash or dedicated tools?
+
+A general `bash` (or `run_sql`) tool gives an agent enormous reach with one definition. That's why coding agents lean on it. But it gives your harness only an opaque command string, the same shape for every action. Anthropic's agent design guidance suggests starting with broad tools for breadth and **promoting an action to a dedicated tool** when you need to:
+
+- **gate it** (a `send_email` tool can require confirmation; `bash -c "curl -X POST ..."` can't be reliably recognized),
+- **audit or render it** (typed arguments you can log and show to a user),
+- **enforce invariants** (a dedicated `edit_file` can refuse to write if the file changed since it was read),
+- **schedule it safely** (read-only tools can be marked safe to run in parallel; through bash, a harmless `grep` and a dangerous `git push` look the same).
+
+### Namespacing
+
+When tools span services, prefix names by service and resource: `github_list_prs`, `slack_send_message`, `billing_issue_refund`. It removes ambiguity between similar verbs on different systems, and with tool search, one query matches a whole family. Anthropic found that prefix and suffix naming schemes performed noticeably differently in their evals, and that the effect varied by model, so choose a convention and test it.
+
+## Capability bloat
+
+More tools feel like more capability. Past a point, they are the opposite. This is blueprint objective 3.1, and the costs are concrete:
+
+1. **Tokens on every request.** Tool definitions are rendered into every request. Anthropic's docs cite a typical five-server MCP setup (GitHub, Slack, Sentry, Grafana, Splunk) at around 55K tokens of definitions before any work starts.
+2. **Selection accuracy drops.** The tool search docs put the degradation threshold at roughly 30–50 available tools. More options, more near-duplicates, more wrong picks.
+3. **Overlap breeds ambiguity.** If a human engineer can't say which of two tools applies, the agent can't either. Anthropic's context engineering guidance names bloated, overlapping tool sets as one of the most common failure modes.
+4. **Attack surface.** Every tool is something a confused or prompt-injected agent could call.
+
+### Audit the toolset per role
+
+The fix starts with an audit: for each agent role, list the tasks it performs and the tools those tasks require. Everything else comes out.
+
+| Tool | Tier-1 support agent | Billing specialist agent | Research subagent |
+|---|---|---|---|
+| `kb_search` | yes | yes | yes |
+| `orders_get` | yes | yes | no |
+| `support_draft_reply` | yes | yes | no |
+| `billing_issue_refund` | **no** | yes (with approval above a threshold) | no |
+| `accounts_delete` | **no** | **no** | no |
+| `web_search` | no | no | yes |
+
+Then apply the patterns that keep each context small:
+
+- **Scope subagents.** An orchestrator delegating to a research subagent gives it research tools, not the orchestrator's whole kit. Smaller toolsets per agent improve selection and reduce blast radius (*Multi-agent systems* goes further).
+- **Use tool search for large catalogs.** When a role genuinely needs access to hundreds of tools but uses a few per task, mark the long tail `defer_loading: true` and add a tool search tool. Claude searches the catalog (names, descriptions, argument names and argument descriptions) and only the matching definitions are loaded.
+
+```python title="tool_search.py"
+tools = [
+    {"type": "tool_search_tool_bm25_20251119", "name": "tool_search_tool_bm25"},
+    kb_search, orders_get, support_draft_reply,             # 3–5 most-used tools: always loaded
+    *[{**t, "defer_loading": True} for t in LONG_TAIL],     # hundreds more: discoverable on demand
+]
+```
+
+The docs suggest it once you have more than about 10 tools or more than about 10K tokens of definitions, recommend keeping the 3–5 most frequently used tools loaded, and note that at least one tool must stay non-deferred. Discovered definitions are appended to the conversation rather than swapped into the tool list, so the cached prefix survives. Anthropic's advanced tool use post reported an 85% reduction in definition tokens on its benchmark setup and higher selection accuracy on MCP evaluations. Good descriptions and consistent namespacing matter even more here, because search matches against them.
+
+- **Use Skills for procedures, not tools.** Many "tools" in bloated sets are really instructions ("how to file a chargeback"). Those belong in a Skill that loads on demand (*Prompt caching, modular prompts & Skills*).
+
+<ExamTip>
+"An agent has 60 tools across 6 MCP servers and selection accuracy is degrading" → **scope the toolset per agent or role** and/or **use tool search with deferred loading**. "Write a better system prompt explaining all 60 tools" adds tokens to the problem; "use a bigger model" doesn't remove ambiguity; "fine-tune on tool selection" is heavy machinery for a configuration problem. When the scenario mentions an agent that *never needs* certain tools, removing them is the least-privilege answer and usually the best one.
+</ExamTip>
+
+## Least privilege
+
+The official CCAR-P sample question is a tool-design question: a support agent has tools to read tickets, draft replies, issue refunds and delete accounts, but staff only need read and draft. The right answer is to **remove the refund and delete tools**. Not to add logging, not to add confirmations, not to use a smarter model. A tool that isn't there can't be misused, by a model mistake or by a prompt injection hidden in a customer email.
+
+Least privilege for tools has several layers:
+
+- **Remove what a role never needs.** The cheapest, strongest control.
+- **Separate read from write.** `orders_get` and `orders_update_address` as separate tools, so read-only roles get read-only tools.
+- **Scope tools narrowly.** A fact-checking subagent needs a `verify_claim(claim, sources)` tool over approved sources, not unrestricted web access. A reporting agent needs a parameterized `query_sales(region, period, metric)` tool, not `run_sql(query)` against production.
+- **Bind identity in code, not in arguments.** The tool knows who the current user and tenant are from the session context. It never takes `tenant_id` or `acting_user` as a parameter the model fills in. Otherwise a manipulated model can ask for someone else's data.
+- **Constrain parameters.** Enums, server-side bounds on amounts and limits, allowlists for destinations.
+
+MCP tool annotations such as "read-only" or "destructive" hints are useful signals for a host deciding when to ask for confirmation, but they're declared by the server and not enforced. They aren't a security boundary (*Model Context Protocol in depth*).
+
+## Designing responses
+
+The response is what the agent knows next, so design it as context.
+
+**Return high-signal, human-readable fields.** Anthropic found that replacing opaque UUIDs with semantic names (or even simple 0-based indexes) measurably reduced hallucinated identifiers. Return `name`, `status`, `file_type`; skip `mime_type`, internal flags and audit columns unless the next step needs them. Keep the stable ID too when later calls require it.
+
+**Offer a verbosity control.** A `response_format` parameter with `concise` and `detailed` options lets the agent choose. In Anthropic's Slack example, the detailed response took 206 tokens and the concise one 72. The detailed form still matters when the agent needs IDs for follow-up calls.
+
+**Bound and guide.** Paginate, filter, and truncate with sensible defaults, and when you truncate, say so and say how to narrow. Claude Code, for instance, caps tool responses at 25,000 tokens by default.
+
+```json title="a truncated search result that guides the next step"
+{
+  "results": [
+    {"ticket": "T-88123", "title": "EU card payments failing at checkout", "status": "open", "updated": "2026-11-14"},
+    {"ticket": "T-88097", "title": "Checkout timeout for EU customers", "status": "open", "updated": "2026-11-13"}
+  ],
+  "showing": 2,
+  "total_matches": 347,
+  "note": "Results truncated. Narrow with status, product or updated_after, or search a more specific phrase."
+}
+```
+
+**Make errors actionable.** The previous lesson's rule applies: `is_error: true`, what went wrong, what to do next, and whether retrying makes sense. "Invalid date" is weak. "`start_date` must be YYYY-MM-DD, e.g. 2026-11-15; got '15/11/2026'" lets the agent fix it in one step.
+
+## Deterministic guards inside tools
+
+Some requirements are invariants: a refund must never be issued to an unverified customer, an account must never be deleted without a supervisor's approval, a payment must never be submitted twice. A system prompt can make these *likely*. Only code can make them *certain*.
+
+```python title="refund_tool.py"
+def billing_issue_refund(args: RefundArgs, session: Session) -> dict:
+    # Preconditions are enforced here, not hoped for in the prompt.
+    if not session.customer_verified:
+        raise BusinessRuleError(
+            "Customer identity not verified. Call verify_customer first; do not retry this refund until it succeeds.")
+
+    order = orders.get(args.order_id, tenant=session.tenant_id)      # identity from session, not from the model
+    if order.customer_id != session.customer_id:
+        raise BusinessRuleError("Order does not belong to the verified customer.")
+    if not order.refund_eligible:
+        raise BusinessRuleError(f"Order {args.order_id} is not refund-eligible: {order.ineligibility_reason}.")
+    if args.amount_cents > min(order.total_cents, AGENT_REFUND_LIMIT_CENTS):
+        raise BusinessRuleError("Amount exceeds the agent limit. Offer escalation to a supervisor; do not retry.")
+
+    return payments.refund(order, args.amount_cents, args.reason_code,
+                           idempotency_key=f"refund:{session.case_id}:{args.order_id}")
+```
+
+What this buys you:
+
+- **Ordering guaranteed by state.** "Verify, then refund" is enforced by checking `session.customer_verified`, which only the `verify_customer` tool can set. Prompts can't guarantee the order of tool calls; code can.
+- **Errors that steer.** Each rejection tells Claude the next correct move, so the guard doesn't just block, it redirects.
+- **Idempotency.** If the agent or your loop retries after a timeout, the payment provider deduplicates. (*Production reliability patterns* covers idempotency in depth.)
+- **Approval for irreversible actions.** For actions above a risk threshold, the tool can create a pending request and return "awaiting supervisor approval" instead of executing. With the Tool Runner, you can gate inside the tool function the same way.
+
+<ExamTip>
+Whenever a scenario says something "must always" or "must never" happen ("the agent sometimes issues refunds before verifying identity"), prefer the **deterministic control**: a precondition in the tool, a state check, a hook or permission policy, a removed tool. "Add a stronger instruction to the system prompt", "add few-shot examples of the right order" and "ask the model to confirm it verified first" are probabilistic. They help, but they don't guarantee an invariant.
+</ExamTip>
+
+## Evaluating and improving tools
+
+Tool design is empirical. Descriptions that read well to you may not steer the model, and you won't know without running it. Anthropic's process:
+
+<Steps>
+  <Step title="Prototype quickly">Wrap the tools (a local MCP server works well) and try them in Claude Code or directly through the API. Watch a few runs by hand.</Step>
+  <Step title="Build realistic eval tasks">Use tasks grounded in real work that need several tool calls, such as "Customer says order A-1002 arrived damaged and wants a refund to a different card", not toy prompts that need one obvious call. Pair each with a verifiable outcome (the right tool calls, the right final state, or a rubric for an LLM judge).</Step>
+  <Step title="Run them programmatically">One simple agent loop per task. Collect accuracy plus tool-call counts, tool errors, tokens and runtime per task.</Step>
+  <Step title="Read the transcripts">Metrics tell you that something is wrong; transcripts tell you what. Look at what the agent did and what it didn't do.</Step>
+  <Step title="Iterate, with Claude's help">Paste failing transcripts into Claude and ask it to improve the descriptions, parameters or responses. Re-run. Keep a held-out set so you don't overfit the descriptions to the eval.</Step>
+</Steps>
+
+The metrics point at specific fixes:
+
+| Signal in the eval | Likely tool-design cause |
+|---|---|
+| Wrong tool chosen | Overlapping tools; descriptions missing "when to use / when not to use" |
+| Many invalid-parameter errors | Ambiguous parameter names or formats; add descriptions, enums, `input_examples`, `strict` |
+| Many redundant calls (paging, re-fetching) | Results too large or too small; poor pagination defaults; missing filters |
+| High tokens per task | Verbose responses; no concise mode; endpoint-shaped tools forcing many calls |
+| Agent proceeds on wrong data | Silent empty success; errors without `is_error` |
+
+Anthropic's post has a small, telling example: in transcripts, Claude kept appending the current year to web search queries, which biased the results. The fix was a sentence in the tool description. In the same post, Claude-optimized versions of internal Slack and Asana tools outperformed the human-written ones on held-out tests. Treat tool descriptions like prompts: version them, eval them, and let Claude help write them.
+
+<KeyTakeaways>
+- A tool is a contract with a non-deterministic caller. The description steers, the response informs, and the code enforces.
+- Descriptions are the biggest quality lever: what, when, when not, parameter formats, return shape and caveats. Use clear names, enums, `strict: true`, and `input_examples` for complex inputs. Fix misselection with descriptions first.
+- Design tools around tasks, not endpoints (`search_contacts`, `schedule_event`, `get_customer_context`). Consolidate along task lines; split along privilege lines. Namespace by service.
+- Capability bloat costs tokens, accuracy (degrading past roughly 30–50 tools), clarity and safety. Audit tools per role, scope subagents, use tool search with `defer_loading` for big catalogs, and move procedures into Skills.
+- Least privilege: remove tools a role doesn't need, separate read from write, scope narrowly, bind identity from the session, constrain parameters. Annotations are hints, not security.
+- Return high-signal, bounded results with guidance for narrowing, and actionable errors.
+- Enforce invariants (verification before refund, approvals, idempotency) in tool code. Prompts can't guarantee them.
+- Evaluate tools with realistic multi-step tasks, read transcripts, and iterate on descriptions with Claude's help against a held-out set.
+</KeyTakeaways>
+
+<QuizSet>
+
+<Quiz
+  scenario="A customer support agent has four tools: read_ticket, draft_reply, issue_refund and delete_account. Support staff use it only to read tickets and draft replies, which a human then sends. Security review flags the setup as risky."
+  question="What's the best change?"
+  options={[
+    { text: "Add audit logging to every tool call so any misuse can be detected and traced quickly.", why: "Logging detects after the fact. It doesn't prevent an erroneous or injected refund or deletion." },
+    { text: "Require a human confirmation step before issue_refund or delete_account can run.", why: "Better than nothing, but it keeps unneeded capabilities in place. The role never needs them." },
+    { text: "Remove issue_refund and delete_account from this agent's toolset.", correct: true, why: "Least privilege: the role only needs read and draft. A tool that isn't available can't be misused by mistake or by prompt injection. This mirrors the official sample question." },
+    { text: "Upgrade to a more capable model that's less likely to call destructive tools by mistake.", why: "A better model lowers the probability of misuse but doesn't remove the capability or the injection risk." },
+  ]}
+/>
+
+<Quiz
+  scenario="An internal IT copilot often calls search_tickets when users ask how-to questions that are answered in the knowledge base, which has its own search_kb tool. Both tools have one-line descriptions: 'Search tickets.' and 'Search the KB.'"
+  question="What should the team do first?"
+  options={[
+    { text: "Rewrite both descriptions: what each searches, when to use or avoid it, and what it returns.", correct: true, why: "Misselection between overlapping tools is primarily a description problem. It's the cheapest root-cause fix and should come before any new infrastructure." },
+    { text: "Put a small classifier model in front of the agent to route each question to the right tool.", why: "Over-engineered as a first step. Fix the descriptions, measure, and add routing only if that fails." },
+    { text: "Merge both into a single search tool that queries tickets and the KB together and ranks results.", why: "That can be a valid design, but it hides the distinction rather than clarifying it, mixes result types, and may cost more tokens. Better descriptions come first." },
+    { text: "Add 'IMPORTANT: prefer search_kb for how-to questions' to the system prompt in capitals.", why: "Prompt emphasis is a blunt, global nudge that leaks into queries that need tickets, and it leaves the vague descriptions in place. The tools' own descriptions should carry the distinction." },
+  ]}
+/>
+
+<Quiz
+  scenario="An agent must always verify a customer's identity before changing their shipping address. Despite system-prompt instructions and few-shot examples, transcripts show about 1 in 200 sessions where the address was changed first."
+  question="What's the most appropriate fix?"
+  options={[
+    { text: "Restate the rule in capitals and move it to the top of the system prompt so it carries more weight.", why: "Still probabilistic. A 0.5% failure rate on an invariant needs a guarantee, not more emphasis." },
+    { text: "Add more few-shot examples showing verification always happening before an address change.", why: "Examples improve the rate but can't guarantee ordering." },
+    { text: "Have the address tool reject calls with an actionable error unless verification set a flag.", correct: true, why: "Deterministic enforcement in code makes the invariant hold regardless of what the model does, and the error steers the agent to verify first." },
+    { text: "Run an LLM judge after each session to flag violations and alert the support team.", why: "Detection after the fact doesn't prevent the unauthorized change." },
+  ]}
+/>
+
+<Quiz
+  scenario="A platform team connects a company-wide assistant to eight MCP servers exposing 140 tools. Each request carries about 70K tokens of tool definitions. Selection errors have risen, but most requests use only three or four tools, and which ones varies a lot across users."
+  question="Which approach best fits?"
+  options={[
+    { text: "Defer-load the long tail behind tool search, keep the top few loaded, and tighten descriptions.", correct: true, why: "This keeps most definitions out of context until needed, restores selection accuracy, and preserves the cache because discovered tools are appended. Search quality depends on good names and descriptions." },
+    { text: "Move the full tool documentation into the system prompt so Claude understands each tool better.", why: "That adds tokens to an already bloated prefix and doesn't reduce choice overload." },
+    { text: "Switch to the 1M-context model tier so all 70K tokens of definitions fit with room to spare.", why: "They already fit. The problems are cost and selection accuracy, which a bigger window doesn't fix." },
+    { text: "Rebuild the tool list on each request from keywords in the user's message, sending only matches.", why: "This changes the front of the prompt on every request, which destroys caching, and keyword routing is brittle. Tool search does this properly." },
+  ]}
+/>
+
+<Quiz
+  question="A get_customer tool returns the full 40KB customer record, including internal UUIDs for every related object. Agents frequently reference the wrong order in follow-up calls. Which response redesign helps most?"
+  options={[
+    { text: "Return the same data as compact, unindented JSON so each record costs fewer tokens.", why: "It saves some bytes, but the agent still wades through irrelevant fields and opaque identifiers." },
+    { text: "Return labeled, task-relevant fields plus the IDs follow-ups need, with a verbosity option.", correct: true, why: "High-signal, semantic fields (order number, product, status, date) reduce confused identifiers, and a concise/detailed control lets the agent get detail when it needs it." },
+    { text: "Strip all identifiers from the response so the agent has no UUIDs it could mix up.", why: "Follow-up calls need identifiers. Keep the ones needed and make them meaningful." },
+    { text: "Tell the agent in the system prompt to double-check each UUID against the record before use.", why: "This asks the model to compensate for a poor response design. Fix the response." },
+  ]}
+/>
+
+</QuizSet>
