@@ -1,9 +1,9 @@
-"Add RAG" has become the default answer to "Claude needs our data". But the previous lesson built one specific kind of retrieval: chunk prose, embed it, search by similarity. That's the right tool for policy manuals and wikis. It's the wrong tool for "how many orders shipped late last month?", for "is SKU 88-1204 in stock in Rotterdam?", and for "where do we validate the JWT audience?" A vector store will return twenty plausible-looking chunks for each of those questions, and Claude will write a confident answer from them. It will be wrong, or stale, or both.
+"Add RAG" has become the default answer to "Claude needs our data". The previous lesson's retrieval (chunk prose, embed it, search by similarity) suits policy manuals and wikis. It fails on "how many orders shipped late last month?", "is SKU 88-1204 in stock in Rotterdam?" or "where do we validate the JWT audience?" A vector store returns twenty plausible chunks, and Claude writes a confident answer that is wrong, stale or both.
 
-The exam's Retrieval Architecture Selection skill asks you to **match the retrieval approach to the shape of the data and the pattern of the query**, and, when you index, to specify the contextual-retrieval and fallback configuration. *RAG pipelines: chunking & indexing* covers contextual retrieval. This lesson gives you a way to make that choice and the techniques for each branch: structured queries, live lookups, agentic search, query transformation, and grounding that users can check.
+The exam's Retrieval Architecture Selection skill asks you to **match the retrieval approach to the data's shape and the query's pattern**, and, when you index, to specify the contextual-retrieval (*RAG pipelines: chunking & indexing*) and fallback configuration.
 
 <Callout type="mental">
-**For each question, ask what a competent human expert would use to answer it, and give Claude that.** An analyst answers "how many" with SQL, not by skimming documents. An ops engineer checks stock in the inventory system, not in last night's export. A developer greps the codebase. A policy specialist searches the handbook. Retrieval strategy is choosing the right query language for the data, then exposing it to Claude as a tool or a pipeline step.
+**Give Claude whatever a competent human expert would use to answer the question.** An analyst answers "how many" with SQL. An ops engineer checks the inventory system, not last night's export. A developer greps the codebase. A policy specialist searches the handbook. Pick the query language that fits the data, and expose it as a tool or a pipeline step.
 </Callout>
 
 ## Matching retrieval to data shape
@@ -17,20 +17,18 @@ The exam's Retrieval Architecture Selection skill asks you to **match the retrie
 | **Code** | Repositories, configs, infrastructure as code | **Agentic search**: grep, glob, file reads, symbol and reference lookup | Identifiers are exact, structure matters, and code changes with every commit, so an index goes stale fast. |
 | **Live operational state** | Inventory, order status, balances, incident status, prices | **Call the system of record at query time** | An index is a snapshot. State that changes must be read live, or the answer is stale by design. |
 
-Most real assistants span several rows. A good design gives each data source the retrieval method that suits it, and then lets a workflow or an agent pick among them per question.
+Most assistants span several rows: give each source its own method, and let a workflow or an agent pick per question.
 
 ### Structured data: query it, don't embed it
 
-Consider "How many orders shipped late last month, by carrier?" over a vector store of order records. Retrieval returns the 20 records most similar to the question. Claude counts late shipments among those 20 and reports a number. The real answer involves 3,412 rows. **Similarity search returns examples, not populations**, and LLMs shouldn't do arithmetic over thousands of rows anyway (see the division of labor in *How Claude sees the world*). Let the database count.
-
-You have two ways to expose a database:
+Ask a vector store of orders "How many shipped late last month, by carrier?" and Claude counts the late ones among the 20 most similar records. The real answer spans 3,412 rows. **Similarity search returns examples, not populations**, and LLMs shouldn't do arithmetic over thousands of rows anyway (the division of labor in *How Claude sees the world*). Let the database count.
 
 <Compare>
   <Option title="Typed query tools" verdict="good">
-    Tools such as `shipment_stats(start_date, end_date, group_by, late_only)` that run **parameterized queries you wrote**. Claude fills in parameters, your code runs SQL you've reviewed. Accurate, safe, fast, and easy to test. The cost is coverage: every new question type needs a new tool or parameter. Best for the high-volume questions you can predict.
+    Tools like `shipment_stats(start_date, end_date, group_by, late_only)` run **parameterized queries you wrote**: Claude fills in parameters, your code runs reviewed SQL. Accurate, safe, fast and testable, but each new question type needs a new tool or parameter. Best for predictable, high-volume questions.
   </Option>
   <Option title="Text-to-SQL" verdict="neutral">
-    Claude writes SQL against a documented schema. It covers the long tail of ad-hoc questions. It needs stronger guardrails: a read-only role, allowlisted views, row-level security, timeouts and row limits. Accuracy depends heavily on how well the schema is described (column meanings, join keys, business definitions such as what counts as "late"). Best for analysts' exploratory questions.
+    Claude writes SQL against a documented schema, covering the long tail of ad-hoc questions. Needs stronger guardrails (below). Accuracy depends on the schema docs: column meanings, join keys, business definitions such as what counts as "late". Best for analysts' exploratory questions.
   </Option>
 </Compare>
 
@@ -75,44 +73,46 @@ def run_shipment_stats(args: dict, user) -> dict:
     return {"rows": rows, "query_ran_at": utc_now_iso(), "source": "analytics.shipments_v"}
 ```
 
-Three things make that tool trustworthy. **Definitions live in the tool**, so "late" means what the business says it means rather than what the model guesses. **The SQL is fixed**: the model chooses parameters from enums and dates, so it can't write a query you haven't reviewed. And **identity comes from the session**, never from a tool argument the model fills in. If the model could pass `user_id`, a prompt injection could pass someone else's.
+**Definitions live in the tool**, so "late" means what the business says, not what the model guesses. The SQL is fixed: the model picks only enums and dates. Identity comes from the session, never a model-filled argument, because if the model could pass `user_id`, a prompt injection could pass someone else's.
 
-For text-to-SQL, the deterministic controls do the real work: a database role that can only `SELECT` from allowlisted views, row-level security, a statement timeout, a row cap, and a parse check that rejects anything that isn't a single read query. A prompt saying "only write SELECT statements" is guidance. The database role is the guarantee.
+For text-to-SQL, deterministic controls do the work: a database role that can only `SELECT` from allowlisted views, row-level security, a statement timeout, a row cap, and a parse check that rejects anything but a single read query. "Only write SELECT statements" in the prompt is guidance. The database role is the guarantee.
 
 <ExamTip>
-"Users ask aggregate questions (counts, totals, trends, comparisons) and the RAG assistant gives wrong numbers" → the answer is a **structured query path** (a SQL or analytics tool), not a better embedding model, a larger top-k, or "ask Claude to count carefully". Embeddings retrieve examples. Databases compute over populations.
+Trigger: "users ask aggregate questions (counts, totals, trends, comparisons) and the RAG assistant gives wrong numbers". Right move: **a structured query path** (a SQL or analytics tool). Distractors: "a better embedding model", "a larger top-k", "ask Claude to count carefully".
 </ExamTip>
 
 ### Live state: don't index what changes
 
-A retail chain indexes its inventory nightly into the same vector store as its product docs. At 3 p.m. a customer asks whether a jacket is in stock at the city-center store. The index says 4 units. The store sold out at 11 a.m. The answer is fluent, grounded in a retrieved chunk, cites its source, and is wrong.
+A retailer indexes inventory nightly alongside its product docs. At 3 p.m. a customer asks whether a jacket is in stock at the city-center store. The index says 4 units; the store sold out at 11 a.m. The answer is fluent, cited from a retrieved chunk, and wrong.
 
-**State that changes faster than your index refreshes must be read from the system of record at query time.** Inventory, order status, account balances, ticket status, prices, on-call rotas, feature flags. The fix isn't "re-index hourly" (still stale, and costly). It's a `check_inventory(sku, store_id)` tool, or a workflow step that calls the inventory API before Claude answers, plus an answer format that states **as of when** the value was read.
+**Read state that changes faster than your index refreshes from the system of record at query time**: inventory, order status, balances, ticket status, prices, on-call rotas, feature flags. Hourly re-indexing is still stale, and costly. Use a `check_inventory(sku, store_id)` tool or a workflow step that calls the inventory API before Claude answers, and state **as of when** the value was read.
 
-The rule of thumb: **index content, query state.** Documents about how returns work belong in an index. Whether *this* return has been processed belongs in a live call.
+Rule of thumb: **index content, query state.** How returns work goes in an index. Whether *this* return was processed is a live call.
 
 <ExamTip>
-"Answers about stock levels, order status or prices are sometimes out of date; the data is indexed nightly" → **query the live system at request time** through a tool or API call. Distractors: "re-index more often", "add the index timestamp to the prompt and tell Claude to warn users", "use a model with a later knowledge cutoff". Only the live query fixes staleness at the source.
+Trigger: "answers about stock levels, order status or prices are sometimes out of date; the data is indexed nightly". Right move: **query the live system at request time** through a tool or API call; only that fixes staleness at the source. Distractors: "re-index more often", "add the index timestamp to the prompt and tell Claude to warn users", "use a model with a later knowledge cutoff".
 </ExamTip>
 
 ### Code: agentic search beats embeddings (usually)
 
-Claude Code doesn't build a vector index of your repository. It searches the way a developer does: `glob` for file names, `grep` for identifiers and strings, read the files that matter, follow imports and references, run the tests. *Context engineering* described this as just-in-time retrieval with lightweight identifiers. The reasons it fits code so well:
+Claude Code doesn't build a vector index of your repository. It searches like a developer: `glob` for file names, `grep` for identifiers and strings, read the files that matter, follow imports and references, run the tests. This is just-in-time retrieval with lightweight identifiers (*Context engineering*), and it suits code:
 
-- **Exactness.** `validate_audience` either appears or it doesn't. Grep is perfect recall for exact symbols, and embeddings are fuzzy precisely where code needs precision.
-- **Structure.** Answers depend on call graphs, imports and types. An agent can follow a reference chain one hop at a time. A single similarity search can't.
-- **Freshness.** Code changes with every commit, and grep always reads the current tree. No re-indexing, no stale vectors.
-- **Verification.** The agent can read the code it found and check its claim against it, or run it.
+- **Exactness.** `validate_audience` either appears or it doesn't. Grep has perfect recall for exact symbols; embeddings are fuzzy.
+- **Structure.** Answers depend on call graphs, imports and types, which an agent follows one hop at a time. One similarity search can't.
+- **Freshness.** Grep reads the current tree, so nothing goes stale between commits.
+- **Verification.** The agent can read or run the code it found to check its claim.
 
-Embeddings still help for fuzzy "where do we handle X?" questions in very large, unfamiliar codebases (Voyage's `voyage-code-4` targets exactly that), and some tools combine a semantic index for finding a starting point with grep and reads for precision. As a default for code Q&A, though, agentic search with good tools is the stronger baseline.
+Embeddings still help with fuzzy "where do we handle X?" questions in very large, unfamiliar codebases (Voyage's `voyage-code-4` targets this), sometimes as a starting point before grep and reads. As the default for code Q&A, agentic search is the stronger baseline.
 
 ### Graphs and GraphRAG
 
-When questions are about connections ("which of our top-selling products depend on suppliers in a region under new export controls?"), the data is a graph whether or not you store it as one. With a graph database, give Claude a typed traversal tool or a query language tool, the same way you would for SQL. When the relationships live in unstructured text, **GraphRAG**-style pipelines use an LLM to extract entities and relationships at indexing time, build a graph, and pre-summarize clusters of related entities. That helps with **global** questions ("what are the main themes across these 5,000 incident reports?") that no top-20 chunk set can answer. The cost is a heavy indexing pipeline and many LLM calls. Reach for it when evals show plain retrieval failing on relationship or corpus-wide questions, not by default.
+Questions about connections ("which of our top-selling products depend on suppliers in a region under new export controls?") are graph queries, however the data is stored. Over a graph database, give Claude a typed traversal or query-language tool, as for SQL.
+
+When relationships live in unstructured text, **GraphRAG**-style pipelines use an LLM at indexing time to extract entities and relationships into a graph and pre-summarize clusters of related entities. That answers **global** questions ("what are the main themes across these 5,000 incident reports?") that no top-20 chunk set can. The indexing is heavy, with many LLM calls, so adopt it only when evals show plain retrieval failing on relationship or corpus-wide questions.
 
 ## Matching retrieval to the query pattern
 
-The same corpus gets very different kinds of questions:
+One corpus gets very different questions:
 
 | Query pattern | Example | Strategy |
 |---|---|---|
@@ -122,11 +122,11 @@ The same corpus gets very different kinds of questions:
 | **Multi-hop** | "Does the warranty for the product in ticket 4411 cover water damage?" | Iterative retrieval: look up the ticket, find the product, then search its warranty. The second query depends on the first answer, which suits agentic retrieval. |
 | **Conversational follow-up** | "And for part-timers?" | Rewrite the query with history into a standalone question before retrieving. |
 
-Two consequences. First, a single fixed pipeline handles some patterns badly. A one-shot top-20 pipeline does lookups well, multi-hop poorly and aggregates not at all. Second, you often need a **routing** decision: either a cheap classification step in a workflow, or an agent choosing among retrieval tools (see *Augmented LLMs, workflows & agents*).
+A one-shot top-20 pipeline does lookups well, multi-hop poorly and aggregates not at all. So you often need **routing**: a cheap classification step in a workflow, or an agent choosing among retrieval tools (*Augmented LLMs, workflows & agents*).
 
 ## Query transformation
 
-The user's words are often a poor search query. Conversational questions depend on context ("what about the second one?"), short questions match long documents poorly, and complex questions combine several needs. Transform the query before retrieving:
+User questions often make poor search queries. Follow-ups depend on context ("what about the second one?"), short questions match long documents poorly, and complex ones bundle several needs. Transform the query before retrieving:
 
 | Technique | What it does | Helps with | Costs and risks |
 |---|---|---|---|
@@ -135,7 +135,7 @@ The user's words are often a poor search query. Conversational questions depend 
 | **Decomposition** | Splits a complex question into sub-questions, retrieves for each | Comparative and multi-part questions | More calls; sub-questions may still need sequencing (multi-hop) |
 | **HyDE** (hypothetical document embeddings) | Has the model write a hypothetical answer, then embeds *that* for vector search | Short queries against long, formal documents | The hypothetical can contain invented specifics that pull retrieval off course; no help for exact-term lookups |
 
-Query planning is another good job for Claude Haiku 5.5: it runs on every request, so latency and cost matter, and the task is narrow. Structured output makes the plan safe to consume in code:
+Query planning suits Claude Haiku 5.5: the task is narrow and runs on every request, so latency and cost matter. Structured output makes the plan safe to consume in code:
 
 ```python title="plan_query.py"
 from typing import Literal
@@ -162,13 +162,11 @@ def plan(history: list[dict], question: str) -> QueryPlan:
     return response.parsed_output
 ```
 
-Measure whether it helps. Every transformation adds latency and a model call, and multi-query or HyDE can lower precision on simple lookups. Rewriting for conversational follow-ups is almost always worth it. The rest are worth it only where your retrieval evals show a gain.
+Each transformation adds latency and a model call, and multi-query or HyDE can lower precision on simple lookups. Rewriting follow-ups almost always pays. Adopt the rest only where retrieval evals show a gain.
 
 ## Agentic retrieval
 
-In a fixed pipeline, your code decides when and what to retrieve, once. In **agentic retrieval**, Claude gets search tools and decides: it issues a query, reads the results, refines the query, follows a reference, switches to a different source, and stops when it has enough. This is the augmented LLM from *Augmented LLMs, workflows & agents* with retrieval as its tool, running the agent loop from *Tool use under the hood*.
-
-The retrieval tool can return `search_result` blocks, so Claude's final answer still carries citations back to your sources:
+In a fixed pipeline, your code decides once what to retrieve. In **agentic retrieval**, Claude does: it queries, reads the results, refines, follows a reference, switches sources, and stops when it has enough. It's the augmented LLM (*Augmented LLMs, workflows & agents*) with retrieval tools, running the agent loop from *Tool use under the hood*. Returning `search_result` blocks keeps citations in the final answer:
 
 ```python title="kb_tool.py"
 search_policies = {
@@ -208,32 +206,30 @@ def execute_search(block, user) -> dict:
     return {"type": "tool_result", "tool_use_id": block.id, "content": content}
 ```
 
-Two API rules from that code: if a `tool_result` contains any `search_result` block, **all** of its blocks must be search results (so the "no results" case returns plain text instead), and citations must be enabled on all search results in a request or on none.
+Two API rules apply. If a `tool_result` contains any `search_result` block, **all** its blocks must be search results, which is why "no results" returns plain text. And citations must be enabled on all search results in a request, or on none.
 
 ### Pipeline or agent?
 
 <Compare>
   <Option title="Single-shot pipeline" verdict="neutral">
-    Retrieve once, then answer. **Predictable latency** (one retrieval, one generation), low cost, easy to evaluate and debug, and cache-friendly. Struggles with multi-hop and broad synthesis questions, and with questions the first query phrased badly. The right default for high-volume lookup Q&A with an SLA.
+    Retrieve once, then answer. **Predictable latency** (one retrieval, one generation), low cost, easy to evaluate and debug, cache-friendly. Struggles with multi-hop, broad synthesis, and questions the first query phrased badly. The default for high-volume lookup Q&A with an SLA.
   </Option>
   <Option title="Agentic retrieval" verdict="neutral">
-    Claude iterates over one or more search tools. **Higher recall on hard questions**: it reformulates, follows references and combines sources. Costs several model round trips, with variable latency and cost per question, and needs an iteration cap and good tool descriptions. The right choice for research-style questions, code, and assistants spanning several sources.
+    Claude iterates over one or more search tools. **Higher recall on hard questions**: it reformulates, follows references and combines sources. Costs several round trips with variable latency and cost, and needs an iteration cap and good tool descriptions. Suits research-style questions, code, and assistants spanning several sources.
   </Option>
 </Compare>
 
-A common hybrid: run the single-shot pipeline first and include its results in the initial prompt, while also giving Claude the search tool for follow-up queries. Easy questions finish in one call, and hard ones can dig deeper. For public information, Anthropic's web search server tool is agentic retrieval you don't host. Its results come back with citations too.
+A common hybrid puts single-shot results in the initial prompt and also gives Claude the search tool, so easy questions finish in one call and hard ones dig deeper. For public information, Anthropic's web search server tool is agentic retrieval you don't host, with citations too.
 
 <ExamTip>
-"A Q&A assistant over a large, fast-changing codebase gives outdated or vague answers from its embedding index" → **agentic search** (grep, glob, file reads, symbol lookup), as Claude Code does. "Questions require chaining facts across documents" → **iterative/agentic retrieval**. "High-volume FAQ lookups with a tight latency SLA" → a **single-shot pipeline**, not an agent.
+Trigger → right move: "a Q&A assistant over a large, fast-changing codebase gives outdated or vague answers from its embedding index" → **agentic search** (grep, glob, file reads, symbol lookup), as Claude Code does. "Questions require chaining facts across documents" → **iterative/agentic retrieval**. "High-volume FAQ lookups with a tight latency SLA" → **a single-shot pipeline**. Distractor: an agent for that FAQ workload.
 </ExamTip>
 
 ### Retrieval fallback: when the search comes back weak
 
-Every retrieval path eventually returns nothing useful: zero hits, or five chunks that are only loosely related. Without a configured next step, the model fills the gap from training knowledge, and the answer looks as grounded as any other. Decide the fallback in the design.
+Every retrieval path eventually returns nothing useful: zero hits, or five loosely related chunks. Without a designed next step, the model fills the gap from training knowledge, and the answer looks just as grounded.
 
-**Detect weak retrieval with a signal you calibrate.** Useful signals: no results; a top reranker score below a threshold; low, flat scores with no clear winner; results only from out-of-scope sources. Set the threshold on your retrieval eval set, by looking at the scores of relevant versus irrelevant results. Raw similarity scores aren't comparable across embedding models, so re-calibrate whenever the embedding model or reranker changes.
-
-**Then climb a short ladder**, cheapest step first:
+**Detect weak retrieval with a calibrated signal**: no results, a top reranker score below a threshold, low flat scores with no clear winner, or only out-of-scope sources. Set the threshold on your retrieval eval set from the scores of relevant versus irrelevant results. Raw similarity scores aren't comparable across embedding models, so re-calibrate whenever the embedding model or reranker changes. Then climb a short ladder, cheapest step first:
 
 ```yaml title="retrieval.yaml (illustrative)"
 retrieval:
@@ -255,10 +251,10 @@ retrieval:
 | Agentic search | Multi-hop questions, phrasing the first query missed | Latency and cost; only on routes whose SLA allows it |
 | Abstain | Questions the corpus can't answer | Say what was searched; route to a human or a content backlog |
 
-**Log the fallback rate per stage.** A rising rate is an early signal of a stale index, a content gap or a broken embedding job, often before answer-quality metrics move. Track answer quality on the fallback paths separately, since those are your hardest questions.
+**Log the fallback rate per stage.** A rising rate flags a stale index, a content gap or a broken embedding job, often before answer-quality metrics move. Track quality on fallback paths separately, since they carry your hardest questions.
 
 <ExamTip>
-"When retrieval finds nothing relevant, the assistant answers from general knowledge" → a **score threshold plus a fallback ladder that ends in abstention**. Distractors: raise top-k to 50 (more noise, same gap), a bigger model (it fabricates more fluently), or "answer only from the context" in the prompt alone, which helps but gives the system no signal to act on. An option that relaxes permission filters to find something is always wrong.
+Trigger: "when retrieval finds nothing relevant, the assistant answers from general knowledge". Right move: **a score threshold plus a fallback ladder that ends in abstention**. Distractors: "raise top-k to 50" (more noise, same gap), "a bigger model" (it fabricates more fluently), "answer only from the context" in the prompt alone (helps, but gives the system no signal to act on). Any option that relaxes permission filters to find something is wrong.
 </ExamTip>
 
 ## Long context, retrieval, or live query?
@@ -273,35 +269,35 @@ retrieval:
 | Cost per query | Low on cache hits; high on misses | Low and stable | One API call |
 | Main failure mode | Context rot on very large prompts; cache misses | Relevant chunk not retrieved; stale index | System unavailable; needs fallback |
 
-Mixed answers are common. A claims assistant might put the policy wording for *this* customer's product into a cached prompt, search a large precedent library with hybrid retrieval, and read the claim's status live.
+Mixing is common. A claims assistant might cache the policy wording for *this* customer's product, search a large precedent library with hybrid retrieval, and read the claim's status live.
 
 ## Grounding users can trust
 
 Retrieval makes grounding *possible*. These techniques make it *visible*:
 
-- **Citations from the API.** With `document` or `search_result` blocks and citations enabled, every claim can carry a pointer to the exact passage. `cited_text` comes from the source, not from the model's paraphrase, so the UI can show the quote next to the claim. (Mechanics are in *RAG pipelines: chunking & indexing*.)
-- **An explicit answer policy.** "Answer only from the provided sources. If they don't contain the answer, say so and suggest who to ask." Tell Claude *why* ("policies differ between companies, so general knowledge is likely wrong here"). The current models follow reasons well.
-- **Quote-then-answer** for long documents: ask Claude to pull the relevant passages first and answer from them. It's a grounding and traceability technique, not a required step, and API citations often do the job better.
-- **Check in code.** Flag answers that make factual claims with no citations. Show "not found" as a legitimate outcome, and test it: include unanswerable questions in your eval set.
-- **Ground live and structured answers too.** When the answer comes from SQL or an API, return the source and timestamp in the tool result and ask Claude to state them ("Per the orders warehouse, as of 09:00 UTC…"). A number with provenance is checkable. A bare number isn't.
+- **API citations.** With `document` or `search_result` blocks and citations enabled, each claim points to the exact passage. `cited_text` comes from the source, not the model's paraphrase, so the UI can show the quote beside the claim (mechanics in *RAG pipelines: chunking & indexing*).
+- **An explicit answer policy.** "Answer only from the provided sources. If they don't contain the answer, say so and suggest who to ask." Give the reason ("policies differ between companies, so general knowledge is likely wrong here"); current models follow reasons well.
+- **Quote-then-answer** for long documents: pull the relevant passages, then answer from them. A grounding and traceability technique, not a required step; API citations often do it better.
+- **Check in code.** Flag factual answers with no citations. Treat "not found" as a legitimate outcome, and test it with unanswerable questions in the eval set.
+- **Ground live and structured answers.** Return source and timestamp in the SQL or API tool result and have Claude state them ("Per the orders warehouse, as of 09:00 UTC…"). A number with provenance is checkable; a bare one isn't.
 
 ## Permission-aware retrieval
 
-Every retrieval path must return only what the **current user** may see, and the check must happen **in the retrieval layer**, not in the prompt:
+Every retrieval path returns only what the **current user** may see, enforced in the retrieval layer, not the prompt:
 
 - **Indexes:** pre-filter by ACL metadata (groups, tenant, classification) inside the search query. Sync ACL changes quickly.
-- **Databases:** run queries under the user's identity or with row-level security keyed to it, not as an all-seeing service account.
-- **Live APIs:** call them with the user's delegated credentials (OAuth on-behalf-of), so the system of record applies its own authorization.
-- **Agent tools:** the handler takes identity from the authenticated session. Never accept `user_id` or `tenant_id` as a model-filled tool argument.
+- **Databases:** query under the user's identity or with row-level security keyed to it, not as an all-seeing service account.
+- **Live APIs:** call with the user's delegated credentials (OAuth on-behalf-of), so the system of record applies its own authorization.
+- **Agent tools:** take identity from the authenticated session. Never accept `user_id` or `tenant_id` as a model-filled argument.
 
-*Auth & security of integrations* covers the identity side in depth, including the confused-deputy problem that appears when an agent retrieves with broader rights than its user.
+*Auth & security of integrations* covers the identity side, including the confused-deputy problem when an agent retrieves with broader rights than its user.
 
 ## Worked example: one copilot, four retrieval paths
 
 An operations copilot for an e-commerce company gets these questions in one afternoon:
 
 1. "What's our return policy for opened electronics in Germany?" → **Hybrid RAG** over policy documents, filtered to country DE, with citations.
-2. "How many orders shipped late last week, by carrier?" → **`shipment_stats` tool** (typed SQL over a curated view). Claude explains the numbers. The database computes them.
+2. "How many orders shipped late last week, by carrier?" → **`shipment_stats` tool** (typed SQL over a curated view). The database computes the numbers; Claude explains them.
 3. "Is SKU 88-1204 in stock in Rotterdam?" → **Live `check_inventory` call.** Never the index.
 4. "Why did checkout errors spike yesterday?" → **Agentic search** over logs and runbooks: query the log tool for the spike window, grep for the error signature, open the runbook it points to, check the deploy history.
 
@@ -321,18 +317,16 @@ flowchart TD
 `}
 />
 
-The copilot is an augmented LLM with four tools, each with a precise description that says when to use it. A team that built "the RAG copilot" by indexing everything into one vector store would get question 1 right, question 2 wrong (counting retrieved examples), question 3 stale, and question 4 shallow.
+The copilot is an augmented LLM with four tools whose descriptions say when to use each. A "RAG copilot" that indexes everything into one vector store gets question 1 right, question 2 wrong (counting retrieved examples), question 3 stale and question 4 shallow.
 
 <KeyTakeaways>
-- Pick retrieval by asking what a human expert would use: search for prose, filters for semi-structured data, SQL for relational data, traversals for graphs, grep for code, live calls for state.
-- Embeddings retrieve examples, not populations. Aggregates and comparisons need a structured query, and the arithmetic belongs in code or the database.
-- Index content, query state. Anything that changes faster than your index refreshes must be read live, with an "as of" timestamp.
-- Typed query tools with fixed SQL are safer and more accurate than free text-to-SQL. When you do allow text-to-SQL, the database role, views, RLS and timeouts are the controls.
-- Match the query pattern too: lookups suit one-shot retrieval; multi-hop and synthesis suit agentic retrieval; follow-ups need query rewriting.
-- Agentic retrieval improves recall on hard questions at the cost of latency, cost and variance. Code Q&A is its strongest case.
-- Configure retrieval fallback: a calibrated score threshold, then widen the query, switch method, search agentically where the SLA allows, and abstain. Never relax permission filters, and log the fallback rate.
-- Make grounding visible with citations, an explicit answer-only-from-sources policy, uncited-answer checks and provenance for live data.
-- Enforce permissions in every retrieval path, with identity taken from the session, never from model-filled arguments.
+- Retrieve as an expert would: search for prose, filters for semi-structured data, SQL for tables, traversals for graphs, grep for code, live calls for state.
+- Embeddings retrieve examples, not populations. Aggregates need a structured query; the database does the math.
+- Index content, query state. Read fast-changing state live, with an "as of" timestamp.
+- Prefer typed query tools with fixed SQL; for text-to-SQL, the DB role, views, RLS and timeouts are the controls.
+- One-shot for lookups, agentic for multi-hop, synthesis and code, rewriting for follow-ups.
+- Fallback: calibrated threshold, widen, switch method, agentic if the SLA allows, abstain. Never relax permission filters.
+- Make grounding visible with citations and provenance, and take identity from the session in every retrieval path.
 </KeyTakeaways>
 
 <QuizSet>
