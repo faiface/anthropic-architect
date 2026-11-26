@@ -107,7 +107,7 @@ When tools span services, prefix names by service and resource: `github_list_prs
 
 ## Capability bloat
 
-More tools feel like more capability. Past a point, they are the opposite. This is blueprint objective 3.1, and the costs are concrete:
+More tools feel like more capability. Past a point, they are the opposite. This is the exam's Least-Privilege Tool Configuration skill, and the costs are concrete:
 
 1. **Tokens on every request.** Tool definitions are rendered into every request. Anthropic's docs cite a typical five-server MCP setup (GitHub, Slack, Sentry, Grafana, Splunk) at around 55K tokens of definitions before any work starts.
 2. **Selection accuracy drops.** The tool search docs put the degradation threshold at roughly 30–50 available tools. More options, more near-duplicates, more wrong picks.
@@ -150,7 +150,7 @@ The docs suggest it once you have more than about 10 tools or more than about 10
 
 ## Least privilege
 
-The official CCAR-P sample question is a tool-design question: a support agent has tools to read tickets, draft replies, issue refunds and delete accounts, but staff only need read and draft. The right answer is to **remove the refund and delete tools**. Not to add logging, not to add confirmations, not to use a smarter model. A tool that isn't there can't be misused, by a model mistake or by a prompt injection hidden in a customer email.
+One of the v1.0 exam guide's sample questions (dropped from the Dec 2026 guide, but still the canonical example) is a tool-design question: a support agent has tools to read tickets, draft replies, issue refunds and delete accounts, but staff only need read and draft. The right answer is to **remove the refund and delete tools**. Not to add logging, not to add confirmations, not to use a smarter model. A tool that isn't there can't be misused, by a model mistake or by a prompt injection hidden in a customer email.
 
 Least privilege for tools has several layers:
 
@@ -159,6 +159,19 @@ Least privilege for tools has several layers:
 - **Scope tools narrowly.** A fact-checking subagent needs a `verify_claim(claim, sources)` tool over approved sources, not unrestricted web access. A reporting agent needs a parameterized `query_sales(region, period, metric)` tool, not `run_sql(query)` against production.
 - **Bind identity in code, not in arguments.** The tool knows who the current user and tenant are from the session context. It never takes `tenant_id` or `acting_user` as a parameter the model fills in. Otherwise a manipulated model can ask for someone else's data.
 - **Constrain parameters.** Enums, server-side bounds on amounts and limits, allowlists for destinations.
+
+### Minimal footprint and context-efficient access
+
+The exam pairs least privilege with **minimal footprint**: the same principle applied to everything the agent holds. Fewest tools, narrowest scopes and credentials, shortest-lived access, and the least data loaded into context. The skill asks which connections to **remove**, which to **scope down**, and which to **replace with a context-efficient access pattern**. The last verb matters when a role genuinely needs breadth:
+
+| Need | Context-efficient pattern | Instead of |
+|---|---|---|
+| A large catalog, a few tools per task | Tool search with deferred loading | Every definition on every request |
+| Many dependent calls or large intermediate data | Code execution or programmatic tool calling: only the final output enters context | Dozens of round trips with full results in context |
+| A mature CLI the model already knows (git, gh, kubectl) | One sandboxed bash tool with deny rules or hooks for dangerous commands | A wrapper tool per subcommand |
+| Procedures and reference material | A Skill loaded on demand | Long instructions in the system prompt, or "tools" that only return text |
+
+Each pattern has a cost. Tool search depends on good descriptions, code execution needs a real sandbox, and bash is hard to gate per action (*Choosing integration mechanisms*). Breadth of *read* access is where these patterns shine. Write access still gets dedicated, scoped tools.
 
 MCP tool annotations such as "read-only" or "destructive" hints are useful signals for a host deciding when to ask for confirmation, but they're declared by the server and not enforced. They aren't a security boundary (*Model Context Protocol in depth*).
 
@@ -250,6 +263,7 @@ Anthropic's post has a small, telling example: in transcripts, Claude kept appen
 - Design tools around tasks, not endpoints (`search_contacts`, `schedule_event`, `get_customer_context`). Consolidate along task lines; split along privilege lines. Namespace by service.
 - Capability bloat costs tokens, accuracy (degrading past roughly 30–50 tools), clarity and safety. Audit tools per role, scope subagents, use tool search with `defer_loading` for big catalogs, and move procedures into Skills.
 - Least privilege: remove tools a role doesn't need, separate read from write, scope narrowly, bind identity from the session, constrain parameters. Annotations are hints, not security.
+- Minimal footprint: the fewest tools, narrowest credentials and least context. Remove, scope down, or replace breadth with a context-efficient pattern (tool search, code execution, a sandboxed CLI, Skills).
 - Return high-signal, bounded results with guidance for narrowing, and actionable errors.
 - Enforce invariants (verification before refund, approvals, idempotency) in tool code. Prompts can't guarantee them.
 - Evaluate tools with realistic multi-step tasks, read transcripts, and iterate on descriptions with Claude's help against a held-out set.
@@ -263,7 +277,7 @@ Anthropic's post has a small, telling example: in transcripts, Claude kept appen
   options={[
     { text: "Add audit logging to every tool call so any misuse can be detected and traced quickly.", why: "Logging detects after the fact. It doesn't prevent an erroneous or injected refund or deletion." },
     { text: "Require a human confirmation step before issue_refund or delete_account can run.", why: "Better than nothing, but it keeps unneeded capabilities in place. The role never needs them." },
-    { text: "Remove issue_refund and delete_account from this agent's toolset.", correct: true, why: "Least privilege: the role only needs read and draft. A tool that isn't available can't be misused by mistake or by prompt injection. This mirrors the official sample question." },
+    { text: "Remove issue_refund and delete_account from this agent's toolset.", correct: true, why: "Least privilege: the role only needs read and draft. A tool that isn't available can't be misused by mistake or by prompt injection. This mirrors a v1.0 sample question." },
     { text: "Upgrade to a more capable model that's less likely to call destructive tools by mistake.", why: "A better model lowers the probability of misuse but doesn't remove the capability or the injection risk." },
   ]}
 />

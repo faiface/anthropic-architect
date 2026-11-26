@@ -1,7 +1,7 @@
 import type { ExamQuestion } from '../types'
 
 export const d2: ExamQuestion[] = [
-  // 2.1 Model selection
+  // 2.1 Model Tier Selection
   {
     id: 'd2-01',
     domain: 'D2',
@@ -79,7 +79,7 @@ export const d2: ExamQuestion[] = [
       },
     ],
   },
-  // 2.2 System prompts, templates, guardrails
+  // 2.2 System Prompt Diagnosis and Revision
   {
     id: 'd2-04',
     domain: 'D2',
@@ -136,7 +136,7 @@ export const d2: ExamQuestion[] = [
       },
     ],
   },
-  // 2.3 Prompting techniques
+  // 2.3 Prompting Technique Selection
   {
     id: 'd2-06',
     domain: 'D2',
@@ -213,7 +213,7 @@ export const d2: ExamQuestion[] = [
       },
     ],
   },
-  // 2.4 Context windows and token usage
+  // 2.4 Context Composition and Token Economics
   {
     id: 'd2-09',
     domain: 'D2',
@@ -270,7 +270,7 @@ export const d2: ExamQuestion[] = [
       },
     ],
   },
-  // 2.5 Prompt reuse: caching, modular prompts, Skills
+  // 2.5 Cache Breakpoints and Reusable Packaging
   {
     id: 'd2-11',
     domain: 'D2',
@@ -319,6 +319,191 @@ export const d2: ExamQuestion[] = [
       {
         text: "Move the whole workload from Vertex AI to the first-party Claude API so that Agent Skills, and the progressive disclosure they provide, become available.",
         why: "Re-routing a regulated workload away from the identity, billing and data platform it was placed on, for one convenience feature, ignores the decisive constraint. A tool achieves the same disclosure.",
+      },
+    ],
+  },
+  // 2.6 Reasoning Effort and Context Lifecycle (new in v1.1)
+  {
+    id: 'd2-13',
+    domain: 'D2',
+    objective: '2.6',
+    artifact: {
+      kind: 'log',
+      title: 'session 2026-11-20-a: contract-review agent, Opus 5.5, effort max on every turn',
+      body: `
+hour  turns  avg input  p95 turn latency  events
+1     38     64K        41 s
+2     41     118K       58 s
+3     40     152K       83 s              compaction at 150K (+27 s, turn 109)
+4     36     71K        49 s              2 findings cite wrong clause numbers
+
+targets: p95 turn latency <= 30 s; findings quote exact clause numbers
+mix:     ~80% routine clause extraction, ~20% flagged non-standard clauses`,
+    },
+    question: 'A contract-review agent runs six-hour sessions. Based on the session telemetry, which plan best sustains it within its latency and accuracy requirements?',
+    options: [
+      {
+        text: "Keep max effort and raise the compaction trigger to 400K, so the summary pass runs once per session instead of mid-contract.",
+        why: "Max effort on routine turns is the main latency cost, larger contexts slow every turn, and a summary still loses exact clause numbers.",
+      },
+      {
+        text: "Medium effort by default, high only on flagged clauses via per-message changes; clear old tool results; save findings to memory.",
+        correct: true,
+        why: "Effort goes where accuracy is at risk without restarting the cache, clearing stale results keeps turns fast, and memory holds the exact clause numbers a summary would lose.",
+      },
+      {
+        text: "Set top-level effort to low for the whole session and give compaction a custom prompt that keeps every clause number verbatim.",
+        why: "Low effort on the flagged 20% risks accuracy where it matters, and a custom summary prompt still relies on a lossy summary for exact values.",
+      },
+      {
+        text: "Have a classifier set top-level effort each turn, low for routine and max for flagged clauses, and compact after every contract.",
+        why: "Each top-level effort change restarts the prompt cache, so switching turn by turn pays for cache writes all session; a per-message change avoids that.",
+      },
+    ],
+  },
+  {
+    id: 'd2-14',
+    domain: 'D2',
+    scenario: 'market-research',
+    objective: '2.6',
+    artifact: {
+      kind: 'config',
+      title: 'research harness config and last eval (40 reports)',
+      body: `
+orchestrator    claude-opus-5-5  effort: medium  plans, merges, resolves
+                                                 conflicts between sources
+subagents (x8)  claude-opus-5-5  effort: high    search + summarize one
+                                                 source type each
+
+token share per report   orchestrator 14%   subagents 86%
+errors in eval           synthesis (missed conflicts between sources)   6
+                         subagent extraction                            1`,
+    },
+    question: 'Partners say cost per report is too high, and analysts report synthesis mistakes. Given the configuration and eval shown, what is the best reallocation of effort?',
+    options: [
+      {
+        text: "Raise every agent to xhigh, since both the cost and the quality complaints come from a system that isn't reasoning carefully enough.",
+        why: "It multiplies the 86% of tokens that already work well and makes cost worse.",
+      },
+      {
+        text: "Lower the orchestrator to low effort to offset the subagents' cost, since planning and merging are lighter work than reading sources.",
+        why: "Errors concentrate in synthesis, the orchestrator's job. Lowering its effort trims the cheap part and weakens the weak part.",
+      },
+      {
+        text: "Replace the orchestrator's model with Fable 5.2 and keep the subagents as they are, so synthesis gets the most capable model.",
+        why: "It may help synthesis at a higher price, but leaves 86% of spend untouched, and a model change is a bigger step than an effort change.",
+      },
+      {
+        text: "Raise the orchestrator to high and run the subagents at low effort on a cheaper model, then confirm both on the eval.",
+        correct: true,
+        why: "Spend sits in the subagents, whose narrow work is nearly error-free; errors sit in synthesis. Move effort to where accuracy is at risk and measure the result.",
+      },
+    ],
+  },
+  {
+    id: 'd2-15',
+    domain: 'D2',
+    objective: '2.6',
+    question:
+      'An IT-operations agent investigates incidents in sessions of three to six hours, each with 100 or more log-search tool calls, and the next shift resumes the same incident the following morning. Which TWO context lifecycle mechanisms fit?',
+    options: [
+      {
+        text: "Context editing that clears old log-search results above a threshold, in large batches, while keeping the most recent ones.",
+        correct: true,
+        why: "Raw log results are rarely needed again once used. Clearing them is the lightest-touch way to keep a long session inside the window, and large batches limit cache writes.",
+      },
+      {
+        text: "Threshold compaction at 50K tokens, so the history stays small and every turn remains fast for the whole session.",
+        why: "Frequent summarization passes each cost a model call and latency, and summaries drop the exact hostnames, timestamps and commands the next shift needs.",
+      },
+      {
+        text: "Message threads, so the API holds the conversation overnight and the next shift continues exactly where the last one stopped.",
+        why: "Threads expire five minutes after the last request and are a transport optimization, not memory.",
+      },
+      {
+        text: "The memory tool, with findings, ruled-out causes and next steps written per incident, so the next shift's session starts from them.",
+        correct: true,
+        why: "Work that spans sessions needs state outside the context window. Memory files you store survive the overnight gap.",
+      },
+      {
+        text: "Max effort for the whole session, so the agent keeps the details of earlier tool calls in mind across hundreds of turns.",
+        why: "Effort sets how much work the model does per turn, not what stays in context; it adds latency and cost without touching context growth.",
+      },
+    ],
+  },
+  // 2.3 Prompting Technique Selection (v1.1 additions: structured output)
+  {
+    id: 'd2-16',
+    domain: 'D2',
+    objective: '2.3',
+    artifact: {
+      kind: 'log',
+      title: 'extraction run 2026-11-24: Sonnet 5.5, 12,000 invoices',
+      body: `
+field-level accuracy, audited sample of 300           97.8%
+parse failures                                        312 (2.6%)
+  prose around the JSON ("Here is the data: ...")     141
+  required field "currency" missing                    97
+  invalid JSON (trailing comma, unterminated string)   74
+prompt: "Return ONLY valid JSON matching this schema" + 3 worked examples`,
+    },
+    question: 'Downstream parsing fails on part of a nightly invoice-extraction run. Based on the run report, which technique fixes the failure at the lowest token cost?',
+    options: [
+      {
+        text: "Structured outputs: pass the schema in output_config.format, so every response is valid JSON with all required fields.",
+        correct: true,
+        why: "Content is already accurate; every failure is format. Schema enforcement at decoding removes all three failure types, and the worked examples can go.",
+      },
+      {
+        text: "Add worked examples for invoices without a currency symbol, and repeat the JSON-only rule in capitals at the end of the prompt.",
+        why: "More examples and emphasis lower the drift rate but can't guarantee valid JSON, and they add tokens to every request.",
+      },
+      {
+        text: "Enable adaptive thinking at high effort, so the model reasons about the schema before writing the JSON for each invoice.",
+        why: "Reasoning doesn't fix a formatting problem, and higher effort costs output tokens on 12,000 invoices.",
+      },
+      {
+        text: "Wrap the call in a retry loop that resends any invoice whose response fails to parse, with the parser error appended.",
+        why: "A reasonable backstop, but as the primary fix it pays for failed calls and still can't guarantee validity.",
+      },
+    ],
+  },
+  // 2.2 System Prompt Diagnosis and Revision (v1.1 additions)
+  {
+    id: 'd2-17',
+    domain: 'D2',
+    scenario: 'bank-support',
+    objective: '2.2',
+    artifact: {
+      kind: 'doc',
+      title: 'card-services handler: system prompt (complete)',
+      body: `
+You are the card-services assistant for the bank.
+Help customers with their card questions. Be friendly and concise.
+You can freeze and unfreeze cards and order replacements with your tools.
+If a customer seems upset, offer to help further.
+Always follow bank policy.
+Format: plain text, at most 120 words.`,
+    },
+    question:
+      "Transcripts show the card-services handler treating fee-reversal requests and mortgage questions inconsistently: sometimes it answers, sometimes it refuses, and sometimes it promises that 'a supervisor will call you'. Which revision fixes the cause without over-constraining the handler?",
+    options: [
+      {
+        text: "Replace the prompt with approved scripts for the 40 most common requests, and tell the model to reply only with the closest script.",
+        why: "Over-constrained: it fails on everything the scripts don't anticipate and removes the judgment the handler needs.",
+      },
+      {
+        text: "Add capitalized rules (NEVER discuss mortgages, NEVER reverse fees, NEVER promise callbacks) at both the start and the end.",
+        why: "Emphasis without reasons or an alternative path leaves the model refusing customers with nowhere to send them.",
+      },
+      {
+        text: "Replace 'Always follow bank policy' with the scope, the handoffs for fee reversals and mortgages, and escalation criteria, with reasons.",
+        correct: true,
+        why: "'Bank policy' is never defined, so behavior varies on every out-of-scope request. Scope, handoffs and escalation criteria with reasons constrain behavior without scripting replies.",
+      },
+      {
+        text: "Add three example conversations that show a warmer tone for upset customers, and raise the word limit so answers can explain more.",
+        why: "Tone and length aren't the failure; the prompt never says what the policy is or what to do outside card services.",
       },
     ],
   },

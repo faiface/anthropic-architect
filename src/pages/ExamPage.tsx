@@ -3,9 +3,14 @@ import { examDomains } from '../course'
 import { progress, useProgress } from '../course/progress'
 import { questions, scenarios } from '../exam/questions'
 import type { ExamQuestion } from '../exam/types'
+import { Artifact } from '../components/Artifact'
 
 type Answers = Record<string, number[]>
-type Mode = { kind: 'menu' } | { kind: 'run'; qs: ExamQuestion[]; instant: boolean; started: number } | { kind: 'result'; qs: ExamQuestion[]; answers: Answers }
+/** `unscored` holds ids of pretest items: answered like any other, never counted (as on the real exam). */
+type Mode =
+  | { kind: 'menu' }
+  | { kind: 'run'; qs: ExamQuestion[]; instant: boolean; started: number; unscored: string[] }
+  | { kind: 'result'; qs: ExamQuestion[]; answers: Answers; unscored: string[] }
 
 const nCorrect = (q: ExamQuestion) => q.options.filter((o) => o.correct).length
 /** All-or-nothing scoring, like the real exam: the selected set must equal the correct set. */
@@ -53,31 +58,52 @@ function draw(n: number, domain?: string): ExamQuestion[] {
   return groupByScenario(shuffle(pool).slice(0, n))
 }
 
-/** Exam-shaped draw: n questions split across domains by blueprint weight. */
-function drawWeighted(n: number): ExamQuestion[] {
-  const picked: ExamQuestion[] = []
-  for (const d of examDomains) {
-    const k = Math.round((n * d.weight) / 100)
-    picked.push(...shuffle(questions.filter((q) => q.domain === d.id)).slice(0, k))
+/**
+ * Split n items across domains by blueprint weight with largest-remainder
+ * apportionment, so the counts always sum to exactly n (independent rounding
+ * can overshoot, e.g. 70 × v1.1 weights rounds to 71).
+ */
+function apportion(n: number): Record<string, number> {
+  const total = examDomains.reduce((a, d) => a + d.weight, 0)
+  const raw = examDomains.map((d) => ({ id: d.id, exact: (n * d.weight) / total }))
+  const out: Record<string, number> = Object.fromEntries(raw.map((r) => [r.id, Math.floor(r.exact)]))
+  let left = n - Object.values(out).reduce((a, b) => a + b, 0)
+  for (const r of [...raw].sort((a, b) => (b.exact % 1) - (a.exact % 1))) {
+    if (left-- <= 0) break
+    out[r.id]++
   }
-  return groupByScenario(picked.slice(0, n))
+  return out
 }
 
-const FULL = 63
+/** Exam-shaped draw: n questions split across domains by blueprint weight. */
+function drawWeighted(n: number): ExamQuestion[] {
+  const counts = apportion(n)
+  const picked = examDomains.flatMap((d) => shuffle(questions.filter((q) => q.domain === d.id)).slice(0, counts[d.id]))
+  return groupByScenario(picked)
+}
+
+/** The v1.1 exam: 70 items, of which 60 are scored and 10 are unscored pretest items you can't identify. */
+const FULL = 70
+const UNSCORED = 10
 
 export function ExamPage() {
   const [mode, setMode] = useState<Mode>({ kind: 'menu' })
   const p = useProgress()
 
   if (mode.kind === 'run') return <Runner {...mode} onFinish={(answers) => {
-    const { correct, byDomain } = score_(mode.qs, answers)
-    progress.recordExam({ at: Date.now(), score: correct, total: mode.qs.length, byDomain })
-    setMode({ kind: 'result', qs: mode.qs, answers })
+    const scored = mode.qs.filter((q) => !mode.unscored.includes(q.id))
+    const { correct, byDomain } = score_(scored, answers)
+    progress.recordExam({ at: Date.now(), score: correct, total: scored.length, byDomain })
+    setMode({ kind: 'result', qs: mode.qs, answers, unscored: mode.unscored })
   }} onQuit={() => setMode({ kind: 'menu' })} />
-  if (mode.kind === 'result') return <Result qs={mode.qs} answers={mode.answers} onBack={() => setMode({ kind: 'menu' })} />
+  if (mode.kind === 'result') return <Result qs={mode.qs} answers={mode.answers} unscored={mode.unscored} onBack={() => setMode({ kind: 'menu' })} />
 
-  const start = (n: number, instant: boolean, domain?: string) => setMode({ kind: 'run', qs: draw(n, domain), instant, started: Date.now() })
-  const startFull = () => setMode({ kind: 'run', qs: drawWeighted(FULL), instant: false, started: Date.now() })
+  const start = (n: number, instant: boolean, domain?: string) => setMode({ kind: 'run', qs: draw(n, domain), instant, started: Date.now(), unscored: [] })
+  const startFull = () => {
+    const qs = drawWeighted(FULL)
+    const unscored = shuffle(qs).slice(0, UNSCORED).map((q) => q.id)
+    setMode({ kind: 'run', qs, instant: false, started: Date.now(), unscored })
+  }
 
   return (
     <div className="exam">
@@ -89,7 +115,7 @@ export function ExamPage() {
       <div className="exam-modes">
         <button className="mode-card" onClick={startFull} disabled={!questions.length}>
           <b>Full simulation</b>
-          <span>{FULL} questions weighted by exam domain, no feedback until the end, 120-minute pace. The real exam's pass mark is 720/1000 (scaled), so aim for 75%+ here.</span>
+          <span>{FULL} items weighted by the v1.1 blueprint, like the real exam: {FULL - UNSCORED} scored plus {UNSCORED} hidden unscored ones. No feedback until the end; 120 minutes is about 1.7 min per item. The pass mark is 720/1000 (scaled), so aim for 75%+ here.</span>
         </button>
         <button className="mode-card" onClick={() => start(15, true)} disabled={!questions.length}>
           <b>Quick practice</b>
@@ -170,6 +196,7 @@ function Runner({ qs, instant, started, onFinish, onQuit }: { qs: ExamQuestion[]
           <p>{scen.description}</p>
         </div>
       )}
+      {q.artifact && <Artifact artifact={q.artifact} />}
       <div className="quiz-q big">{q.question}{need > 1 && <span className="select-n"> (Select {need}.)</span>}</div>
       <div className="quiz-options">
         {q.options.map((o, k) => {
@@ -206,13 +233,15 @@ function useElapsed(start: number) {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`
 }
 
-function Result({ qs, answers, onBack }: { qs: ExamQuestion[]; answers: Answers; onBack: () => void }) {
-  const { correct: score, byDomain } = score_(qs, answers)
-  const pct = Math.round((score / qs.length) * 100)
+function Result({ qs, answers, unscored, onBack }: { qs: ExamQuestion[]; answers: Answers; unscored: string[]; onBack: () => void }) {
+  const scored = qs.filter((q) => !unscored.includes(q.id))
+  const { correct: score, byDomain } = score_(scored, answers)
+  const pct = Math.round((score / scored.length) * 100)
 
   return (
     <div className="exam">
-      <h1>{pct}% <small>({score}/{qs.length})</small></h1>
+      <h1>{pct}% <small>({score}/{scored.length})</small></h1>
+      {unscored.length > 0 && <p className="unscored-note">{unscored.length} of the {qs.length} items were unscored pretest items. They're marked in the review below and excluded from the score.</p>}
       <p className="lede">{pct >= 75 ? 'Solid. Review the misses below.' : 'Below the comfort zone. Review the misses and revisit the weakest domain.'}</p>
       <div className="domain-grid">
         {Object.entries(byDomain).sort(([a], [b]) => a.localeCompare(b)).map(([d, [ok, n]]) => (
@@ -229,7 +258,8 @@ function Result({ qs, answers, onBack }: { qs: ExamQuestion[]; answers: Answers;
         const ok = isRight(q, pick)
         return (
           <details key={q.id} className={`review ${ok ? 'ok' : 'bad'}`} open={!ok}>
-            <summary><span>{ok ? '✓' : '✗'}</span> {i + 1}. {q.question}</summary>
+            <summary><span>{ok ? '✓' : '✗'}</span> {i + 1}. {unscored.includes(q.id) && <em className="unscored-note">[unscored] </em>}{q.question}</summary>
+            {q.artifact && <Artifact artifact={q.artifact} />}
             <div className="quiz-options">
               {q.options.map((o, k) => (
                 <div key={k} className={`quiz-option static ${o.correct ? 'correct' : pick.includes(k) ? 'wrong' : 'dim'}`}>

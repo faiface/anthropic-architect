@@ -1,6 +1,6 @@
 "The AI gave a wrong answer" is a symptom, not a diagnosis. The cause might be a retrieval index that missed last night's update, a prompt with two conflicting rules, a tool that returned an empty list instead of an error, a summary that dropped the one number that mattered, or a loop that parsed a truncated response. Each needs a different fix, and the wrong fix is expensive: teams routinely upgrade to a bigger model to fix what was a stale index.
 
-This lesson gives you a method for finding the real cause, a map from symptoms to layers, and the habits that let a team diagnose these problems without calling in the person who built the system.
+This lesson gives you a method for finding the real cause, a map from symptoms to layers, and the habits that let a team diagnose these problems without calling in the person who built the system. It's the home of the exam's Root-Cause Isolation from Logs and Traces skill, which names five causes to tell apart from a trace: **prompt failure, retrieval failure, hallucination, tool or subagent error, and model mismatch**.
 
 <Callout type="mental">
 **The model only knows what was in its context window.** So split every failure in two: **was the right information in the context?** If not, the problem is upstream (retrieval, tools, context management, the template). If it was, the problem is in what the model did with it (the prompt, the model's capability, the effort level), or in what your code did with the output (orchestration). You answer that question by reading the exact request the model received, not the code you think built it.
@@ -136,7 +136,7 @@ Rate limits and overload show up as latency spikes and errors under load, not as
 | Hard reasoning cases fail; easy ones fine | Model tier or effort too low for that slice | Replay failing cases at higher effort |
 
 <ExamTip>
-This is the official D4 sample question: after a document refresh, a RAG assistant gives **confident wrong answers, while latency and the model are unchanged**. Look first at **retrieval and indexing**: a broken or partial re-index, duplicate stale versions, an embedding-model mismatch. The clues are in the stem: the trigger was a data change, and nothing about the model or prompt changed. Distractors: switch to a bigger model, rewrite the prompt to "only use the latest information", raise the temperature (doesn't exist on current models), or add a fact-checking agent. The pattern generalizes: **the timing of the change points at the layer**.
+This was the v1.0 guide's D4 sample question (it's not in the Dec 2026 guide, but the pattern is still tested): after a document refresh, a RAG assistant gives **confident wrong answers, while latency and the model are unchanged**. Look first at **retrieval and indexing**: a broken or partial re-index, duplicate stale versions, an embedding-model mismatch. The clues are in the stem: the trigger was a data change, and nothing about the model or prompt changed. Distractors: switch to a bigger model, rewrite the prompt to "only use the latest information", raise the temperature (doesn't exist on current models), or add a fact-checking agent. The pattern generalizes: **the timing of the change points at the layer**.
 </ExamTip>
 
 ## Reading transcripts well
@@ -154,9 +154,54 @@ Transcripts are the primary debugging tool, and reading them is a skill. When yo
 "Answers were fine in testing, but in production the assistant gives wrong answers about products launched this quarter." Look at **retrieval and index coverage** (were the new product docs ingested and indexed?) and at the **eval set's age** (it predates the products, so it couldn't catch this). Not: a stronger model, a prompt instruction to "be careful with new products", or a lower effort setting. And when "the agent follows the formatting rule early in a session but ignores it after many turns", the answer is **context management** (trimming, clearing stale tool results, restating via a mid-conversation system message), not a bigger model.
 </ExamTip>
 
+## Worked exercise: one multi-agent trace, three root causes
+
+Multi-agent traces are where diagnosis gets hard, because the orchestrator's final answer blends several subagents' results, and one bad result looks like any other. Read this trace before the annotations below. The final report contains three wrong claims. Find the first divergence for each and name its cause.
+
+```text title="research run r-5521 (orchestrator: claude-opus-5-5)"
+question: "EU market for industrial IoT gateways: size, top competitors, list prices"
+
+ 1  orch    plan: sub_A market size (EU, 2025-26, cite sources)
+                  sub_B top 5 competitors with EU presence
+                  sub_C list prices
+ 2  sub_A   tool_use     search_reports(q="IoT gateway market")
+ 3  sub_A   tool_result  5 hits: 1 global industrial report (2023, p.12: "Europe 31% of $11.8B"),
+                         4 consumer smart-home reports
+ 4  sub_A   returns      "EU market about $3.7B (31% of $11.8B; 2023 report, p.12)"
+ 5  sub_B   tool_use     crm_competitors(region="EU", segment="iot-gateway")
+ 6  sub_B   tool_result  {"competitors": []}
+ 7  sub_B   returns      "No competitors with EU presence found."
+ 8  sub_C   tool_use     search_reports(q="IoT gateway list price EUR")
+ 9  sub_C   tool_result  0 hits
+10  sub_C   returns      "Typical list prices are EUR 450-900 per unit."
+11  orch    final:       "EU market of about $3.7B with no established competitors, a greenfield
+                          opportunity. Units sell for EUR 450-900."
+
+crm-api log 14:03:12  GET /competitors?region=EU  503 Service Unavailable
+                      (client wrapper: on error, return default {"competitors": []})
+```
+
+<Deep title="The annotated answer">
+
+| Claim in the report | First divergence | Cause | Evidence | Fix |
+|---|---|---|---|---|
+| "No established competitors" | Step 6 | **Tool or subagent error**, masked as empty success | The CRM log shows a 503 at that timestamp. The wrapper turned it into an empty list, and sub_B honestly reported what it saw | Return `is_error: true` with a retryable message. Give subagent results a status field (`ok`, `error`, `partial`) so the orchestrator can't read a failure as "none exist" |
+| "$3.7B" | Step 3 | **Retrieval failure** | The only relevant hit is a 2023 global report. The other four are off-segment. Nothing covers the EU in 2025–26. The figure is derived correctly from what was retrieved | Segment and date filters, query rewriting, and the fallback ladder from *Retrieval strategies for real data*. Have the subagent flag a source older than the requested period |
+| "EUR 450–900" | Step 10 | **Hallucination** | Step 9 returned nothing, yet sub_C produced specific figures with no source | Handle empty retrieval in code (abstain or fall back), and require a citation for every figure. A grounding check would have rejected this claim |
+
+Step 11 adds a fourth problem on top: **result synthesis**. The orchestrator turned "none found" into "greenfield opportunity", an inference no subagent made. That's an orchestrator prompt issue. Tell it to keep "not found" distinct from "doesn't exist", and to carry each subagent's status and sources into the report.
+
+What's **not** here matters too. Every subagent except sub_C behaved sensibly given its context, so neither prompt failure nor model mismatch explains anything, and a bigger model would have produced the same report. Each claim had its own root cause and needs its own fix.
+
+</Deep>
+
+<ExamTip>
+Root-cause items give you a trace and five candidate causes. Match the evidence, not the symptom. **Tool or subagent error:** a backend log shows a failure at the moment the tool result looked like success. **Retrieval failure:** the needed fact never appears in any tool result, and the results are adjacent or stale. **Hallucination:** a claim has no support anywhere in the context. **Prompt failure:** the context had what was needed, and the model consistently did something else, even at higher effort. **Model mismatch:** the same context passes with more effort or a stronger model. Find the first step that diverges, and fix that layer.
+</ExamTip>
+
 ## Making teams self-sufficient
 
-An architect who is the only person able to debug the system has built a bottleneck. Blueprint objective 7.3 asks you to support debugging and operational issue resolution, which in practice means making diagnosis a team capability:
+An architect who is the only person able to debug the system has built a bottleneck. The exam tests root-cause isolation as an individual skill; in a real deployment it also has to work without you, which means making diagnosis a team capability:
 
 - **Write the symptom map down.** The table above, adapted to your system's layers, is a runbook. Put it where on-call engineers look first, with links to the dashboards and queries for each "first check".
 - **Make traces one click away.** Every user report should carry an ID that leads to the full trace: rendered context, tool calls, model, prompt version. If reproducing a failure takes a day of log archaeology, nobody will do it.
@@ -171,6 +216,7 @@ An architect who is the only person able to debug the system has built a bottlen
 - Replay logged requests with counterfactual edits: repeat runs (variance), insert the missing fact (context), raise effort or the model (capability).
 - The timing of a regression points at the layer: data change → index; deploy → prompt or code; every route at once → model or platform.
 - Silent tool errors, truncation and unhandled stop reasons masquerade as model failures. Check the ending of the transcript first.
+- In multi-agent traces, find the first divergence per wrong claim. Tell subagent tool errors (a backend failure behind an empty success), retrieval failures (the fact never retrieved) and hallucinations (a claim with no support) apart by evidence, and give each its own fix.
 - Make diagnosis a team skill: symptom maps, one-click traces, replay tools, runbooks as Skills, and incidents turned into eval cases.
 </KeyTakeaways>
 
@@ -227,6 +273,23 @@ An architect who is the only person able to debug the system has built a bottlen
     { text: "Upgrading every route to the most capable model, so there are far fewer incidents left to diagnose.", why: "Expensive, and most incidents (retrieval, tools, orchestration) aren't capability problems." },
     { text: "A system-prompt instruction to explain its reasoning, so engineers can read why it failed.", why: "Self-reports aren't diagnostic evidence of retrieval or tool failures, and requests to dump reasoning can be refused on current models." },
     { text: "One-click traces, a replay tool, a symptom-to-cause runbook, and each incident kept as an eval.", correct: true, why: "This makes diagnosis a repeatable team process: evidence is at hand, the standard experiments are scripted (the runbook can be packaged as a Skill), and the suite learns from each incident." },
+  ]}
+/>
+
+<Quiz
+  artifact={{ kind: "trace", title: "HR assistant, run 9032", body: `4  sub_policy  tool_use     kb_search(q="parental leave Germany 2026")
+5  sub_policy  tool_result  3 hits: "Parental leave (US)", "Leave policy FAQ (2023)", "Holiday calendar DE"
+6  sub_policy  returns      "Germany: 12 weeks paid leave (Leave policy FAQ, 2023)"
+9  orch        answer       "Employees in Germany get 12 weeks of paid parental leave."
+
+source wiki: "Parental leave (Germany) v2026" exists, published 5 days ago
+index:       0 chunks from that page; ingest job failed 3 days ago, no alert` }}
+  question="What is the root cause, and the fix?"
+  options={[
+    { text: "Hallucination: the subagent invented the 12-week figure, so require a citation on every claim.", why: "The figure comes from a retrieved document and is cited. The model reported its context faithfully." },
+    { text: "Retrieval failure: the new page was never indexed; fix the ingest job and alert on ingest counts.", correct: true, why: "The right document exists but never reached the index, so retrieval returned the stale FAQ. Fix the pipeline, alert on failed or short ingests, and add this question as a regression case." },
+    { text: "Subagent tool error: kb_search failed silently, so it should return is_error instead of old hits.", why: "kb_search worked correctly over the index it had. The failure is upstream, in the ingest job that should have filled the index." },
+    { text: "Prompt failure: tell the subagent to prefer documents published in the current year over older ones.", why: "There was no current document in the results to prefer. A prompt patch hides an index bug until the next refresh." },
   ]}
 />
 

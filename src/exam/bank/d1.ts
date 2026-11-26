@@ -1,7 +1,7 @@
 import type { ExamQuestion } from '../types'
 
 export const d1: ExamQuestion[] = [
-  // 1.1 Translate business problems into Claude-based solutions
+  // 1.1 Task Delegation Between Claude and Humans
   {
     id: 'd1-01',
     domain: 'D1',
@@ -53,7 +53,7 @@ export const d1: ExamQuestion[] = [
       },
     ],
   },
-  // 1.2 End-to-end architectures and feedback loops
+  // 1.2 End-to-End Architecture Evaluation
   {
     id: 'd1-03',
     domain: 'D1',
@@ -132,7 +132,7 @@ export const d1: ExamQuestion[] = [
       },
     ],
   },
-  // 1.3 Architectural patterns
+  // 1.3 Architectural Pattern Selection
   {
     id: 'd1-06',
     domain: 'D1',
@@ -210,7 +210,7 @@ export const d1: ExamQuestion[] = [
       },
     ],
   },
-  // 1.4 Multi-agent systems and orchestration
+  // 1.4 Orchestrator and Subagent Decomposition
   {
     id: 'd1-09',
     domain: 'D1',
@@ -294,7 +294,7 @@ export const d1: ExamQuestion[] = [
       },
     ],
   },
-  // 1.5 Decomposition techniques
+  // 1.4 Orchestrator and Subagent Decomposition (decomposition techniques)
   {
     id: 'd1-12',
     domain: 'D1',
@@ -351,7 +351,7 @@ export const d1: ExamQuestion[] = [
       },
     ],
   },
-  // 1.6 Business value pillars and SLAs
+  // 1.5 Value-Based Architectural Decisions
   {
     id: 'd1-14',
     domain: 'D1',
@@ -406,6 +406,348 @@ export const d1: ExamQuestion[] = [
       {
         text: "A guarantee that the agent always respects the $50 fee-reversal limit, backed by stating the limit prominently in the system prompt.",
         why: "The invariant belongs in the SLA, but a prompt can't guarantee it. The fee-reversal tool must enforce the limit in code.",
+      },
+    ],
+  },
+  // 1.6 Deployment Surface and Agent Runtime Selection (new in v1.1)
+  {
+    id: 'd1-16',
+    domain: 'D1',
+    scenario: 'foundry-manufacturer',
+    objective: '1.6',
+    artifact: {
+      kind: 'doc',
+      title: 'maintenance analyst: proposed design (draft 2)',
+      body: `
+Surface    Microsoft Foundry: Opus 5.5, Hosted on Azure, US Data Zone Standard
+Runtime    Claude Managed Agents, cloud environment, scheduled weekly
+Tools      server-side code execution (for the sensor exports)
+           read_maintenance_logs (MCP server in Azure)
+Identity   Entra ID; spend on the Azure bill
+Ops note   "No servers for the platform team to run."`,
+    },
+    question: 'Operations circulates the design shown for review. Which revision makes it deployable while keeping every hard constraint?',
+    options: [
+      {
+        text: "Switch the deployment to Hosted on Anthropic, where Managed Agents and server-side code execution are both available to Foundry customers.",
+        why: "Anthropic hosting restores server-side code execution, but it offers only Global Standard, which breaks the US-only contracts. Managed Agents isn't on Foundry under either hosting option.",
+      },
+      {
+        text: "Keep Foundry for inference but run the Managed Agents sessions on the Claude API, which can accept Entra ID tokens through federation.",
+        why: "The Claude API is billed by Anthropic, not through Azure Marketplace, so it breaks the Azure-only procurement rule even if identity federates.",
+      },
+      {
+        text: "Run the Agent SDK in Azure Container Apps with a SessionStore, and run the Python in the team's own sandbox, not server-side.",
+        correct: true,
+        why: "Managed Agents isn't offered on Foundry, and Azure-hosted deployments reject server-side code execution with a 400. Self-hosting the loop on infrastructure the team already runs fixes both; the lost hosted loop is the trade-off to record.",
+      },
+      {
+        text: "Keep the design and set the model parameter to the Foundry deployment name, the usual cause of failed Managed Agents calls on Foundry.",
+        why: "The deployment-name rule is real, but it can't make a runtime available that Foundry doesn't offer, or enable code execution on Azure hosting.",
+      },
+    ],
+  },
+  {
+    id: 'd1-17',
+    domain: 'D1',
+    scenario: 'plugin-rollout',
+    objective: '1.6',
+    artifact: {
+      kind: 'log',
+      title: 'ci/nightly.sh and incident note',
+      body: `
+ci/nightly.sh (each team's CI runner, 02:00)
+  claude --bare -p "$(cat prompts/nightly.md)"
+    --settings ci/settings.json    (defines the change-freeze PreToolUse hook)
+    --mcp-config ci/mcp.json
+    --permission-mode dontAsk
+    --allowedTools "Read,Edit,Bash(git *),Bash(pnpm *)"
+    --max-turns 40 --output-format json
+
+incident 2026-11-19 02:14
+  Bash: git push origin release/4.2       (executed during a change freeze)
+  hook log, check_freeze_window: no entries for this run`,
+    },
+    question: 'During a change freeze, the nightly job pushed a release branch. Which change makes the freeze check reliable for the unattended run?',
+    options: [
+      {
+        text: "Run the job on the Agent SDK with the freeze check as an in-process PreToolUse hook that fails closed; bare mode never runs hooks.",
+        correct: true,
+        why: "Hooks don't run under --bare, even from --settings, which is why the hook log is empty. A runtime where hooks run, with the check failing closed, enforces the freeze on every shell call.",
+      },
+      {
+        text: "Set onFailure to block on the hook in ci/settings.json, so an unreachable freeze calendar stops the push instead of allowing it.",
+        why: "Failing closed matters for a hook that runs. This one never ran: the hook log has no entries for the run.",
+      },
+      {
+        text: "Ship the hook inside the team plugin and install that plugin on every CI runner, so it loads alongside the plugin's skills.",
+        why: "Under --bare, plugin hooks don't run either. Moving the hook changes where it's defined, not whether it executes.",
+      },
+      {
+        text: "Move the job to Managed Agents and set the push tool's permission policy to require confirmation during freeze windows.",
+        why: "Nobody is there to confirm an unattended nightly run, and Managed Agents' permission policies are set per tool, not as code that can consult a calendar.",
+      },
+    ],
+  },
+  {
+    id: 'd1-18',
+    domain: 'D1',
+    scenario: 'expense-payments',
+    objective: '1.6',
+    artifact: {
+      kind: 'doc',
+      title: 'Records policy FIN-7, section 4 (expense-agent working data)',
+      body: `
+4.1  Receipt images, extracted fields and agent transcripts are personal data.
+4.2  Delete them within 90 days of claim closure. The payout record itself is
+     kept for 7 years in the ERP, the system of record.
+4.3  Deletion must be evidenced per claim for internal audit.
+4.4  No restriction on processing or storage location beyond the approved-vendor
+     list (Anthropic is on it).`,
+    },
+    question: 'Internal audit adds the records policy shown for the expense agent. What does it require of the runtime design?',
+    options: [
+      {
+        text: "Enable zero data retention for the organization, so Anthropic keeps none of the sessions, receipts or transcripts after each request.",
+        why: "ZDR governs retention of inference data. Managed Agents' server-side sessions with a cloud environment are outside it, so it doesn't delete them.",
+      },
+      {
+        text: "Keep Managed Agents and add a job that deletes each claim's sessions and memory stores through the API at 90 days, logging each deletion.",
+        correct: true,
+        why: "Session history and memory stores persist on Anthropic's side until you delete them. 4.4 sets no location rule, so scheduled deletion with per-claim evidence meets 4.2 and 4.3 without changing runtimes.",
+      },
+      {
+        text: "Move the agent to a self-hosted Agent SDK in the company's cloud, so transcripts and receipts never sit on infrastructure it doesn't control.",
+        why: "It would work, but 4.4 imposes no location rule. It takes on a runtime to operate in order to meet a deletion requirement the current runtime can meet.",
+      },
+      {
+        text: "Nothing beyond the defaults: Managed Agents sessions are cleaned up automatically once they go idle, well inside the 90-day window.",
+        why: "Managed Agents keeps session history, containers and memory stores until you delete them. Assuming automatic cleanup leaves 4.2 and 4.3 unmet.",
+      },
+    ],
+  },
+  {
+    id: 'd1-19',
+    domain: 'D1',
+    objective: '1.6',
+    artifact: {
+      kind: 'table',
+      title: 'claims-correspondence agent: requirements (EU insurer)',
+      body: `
+ID  Requirement                                              Owner     Type
+R1  Process client data only in the EU, under our existing   DPO       MUST
+    Google Cloud agreements
+R2  Google Cloud IAM for all access; spend on the Google     Security  MUST
+    Cloud bill
+R3  Anthropic hosts the agent loop and session state         Platform  SHOULD
+R4  Agent runs Python against spreadsheets attached to       Product   MUST
+    claims`,
+    },
+    question: 'An EU insurer is choosing a surface and a runtime for a claims-correspondence agent. Which TWO decisions follow from the requirements?',
+    options: [
+      {
+        text: "Claude on Google Cloud (Anthropic managed), with inference_geo set to keep processing in the EU, which satisfies R1 and R2 together.",
+        why: "inference_geo takes only us or global, and on that surface Anthropic processes the data under its own terms, not the insurer's Google Cloud agreements.",
+      },
+      {
+        text: "Vertex AI on an EU regional endpoint, because Google processes the data there under the agreements the insurer already holds.",
+        correct: true,
+        why: "R1 is binding. Vertex AI is provider-operated and has EU regional endpoints, so the existing agreements cover the workload; feature lag is the accepted cost.",
+      },
+      {
+        text: "Managed Agents with a self_hosted environment, so tools execute in the insurer's GKE cluster while Anthropic still hosts the loop for R3.",
+        why: "Managed Agents isn't offered on Vertex AI, and a self_hosted environment still keeps the loop and session history on Anthropic's side.",
+      },
+      {
+        text: "Zero data retention on a Claude API account, so client data is never stored outside the EU and every new feature stays available.",
+        why: "ZDR governs how long data is kept, not where or by whom it's processed. It also leaves R2's billing rule unmet.",
+      },
+      {
+        text: "A self-hosted Agent SDK on GKE that runs the Python in the insurer's own sandbox, with R3 recorded as the accepted trade-off.",
+        correct: true,
+        why: "Vertex AI has neither Managed Agents nor server-side code execution, so the loop and R4's Python run on infrastructure the insurer operates. R3 is a SHOULD; the ADR records it with a revisit trigger.",
+      },
+    ],
+  },
+  // 1.2 End-to-End Architecture Evaluation (v1.1 additions)
+  {
+    id: 'd1-20',
+    domain: 'D1',
+    scenario: 'expense-payments',
+    objective: '1.2',
+    artifact: {
+      kind: 'diagram',
+      title: 'expense agent: month-end capacity review',
+      body: `
+claims/day   normal 600; month-end peak 7,000 (spread over an 8-hour day)
+
+[employee app] --> [Managed Agents session per claim, Opus 5.5]
+   per claim: 6 model calls, ~60K uncached input tokens in total
+   30K-token policy prompt shared by every session, cache hit rate 85%
+   org limit for Opus 5.5: 2,000,000 ITPM
+claims > $2,500 (8% of claims) --> finance approvers:
+   2 people x 25 claims/hour x 8 h/day
+pay_expense --> payments provider, capacity 50 payouts/second`,
+    },
+    question: 'In the month-end design review, which component fails first at the peak?',
+    options: [
+      {
+        text: "The Opus 5.5 ITPM limit, because six model calls per claim against a 30K-token policy prompt multiply input volume at the peak.",
+        why: "About 14.6 claims a minute × 60K uncached tokens is roughly 0.9M ITPM against 2M. Cached policy reads don't count toward ITPM.",
+      },
+      {
+        text: "The payments provider, because month-end compresses several thousand payouts into the last two business days of the month.",
+        why: "7,000 payouts a day is about one every four seconds, against a capacity of 50 a second.",
+      },
+      {
+        text: "The shared policy prompt, because its 85% cache hit rate falls when thousands of new sessions start during the month-end peak.",
+        why: "Every session sends the same prefix, so more traffic keeps that cache warm. Volume doesn't cool a shared cache.",
+      },
+      {
+        text: "The finance approver queue: 8% of 7,000 claims is 560 approvals a day against capacity for 400.",
+        correct: true,
+        why: "Approvers have the least headroom: about 8× at normal volume, under 1× at the peak. Fixes are month-end staffing, risk-based routing or a narrower approval rule.",
+      },
+    ],
+  },
+  {
+    id: 'd1-21',
+    domain: 'D1',
+    objective: '1.2',
+    artifact: {
+      kind: 'diagram',
+      title: 'analytics copilot (internal users today)',
+      body: `
+[SSO: employees] --> [copilot API] --> Sonnet 5.5 with tools:
+     run_report(tenant_id, metric, period)    tenant_id filled in by the model
+     search_help(query)                       public product documentation only
+warehouse access: one read-only service role covering all tenants
+prompt cache: 12K-token shared system prompt, then a per-user suffix
+audit log: tool name, arguments and user email per call`,
+    },
+    question: 'A SaaS vendor wants to open its internal analytics copilot to users from 120 customer tenants. Under that trust change, which element of the design fails first?',
+    options: [
+      {
+        text: "Tenant isolation: the model fills tenant_id over an all-tenant role. Take the tenant from the session and scope access per tenant.",
+        correct: true,
+        why: "With external users, nothing but model behavior stops a request for another tenant's data. Identity from the session and a per-tenant scope in the warehouse make it impossible.",
+      },
+      {
+        text: "The prompt cache, because a system prompt shared by every tenant lets one tenant's cached context surface in another tenant's answers.",
+        why: "A cache hit reuses only the identical prefix the request itself sent. It can't add content the request didn't contain.",
+      },
+      {
+        text: "The audit log, because it records user email but not tenant, so a cross-tenant query couldn't be attributed in an investigation.",
+        why: "Worth fixing, but it detects after the fact. The exposure comes from how tenant access is decided.",
+      },
+      {
+        text: "Sonnet 5.5's instruction following: a more capable model would reliably refuse questions about tenants other than the user's own.",
+        why: "Any model can be talked into filling in a different tenant_id. Changing models leaves enforcement in the model.",
+      },
+    ],
+  },
+  // 1.3 Architectural Pattern Selection (v1.1 additions: Skills-based pattern)
+  {
+    id: 'd1-22',
+    domain: 'D1',
+    scenario: 'retail-catalog',
+    objective: '1.3',
+    question:
+      "A developer proposes replacing the nightly enrichment workflow with a general-purpose agent that loads a 'catalog-enrichment' Skill, because 'Skills are how we package procedures now'. Only the nightly pipeline uses the procedure, and the brand team edits the style guide a few times a year. What should the architect recommend?",
+    options: [
+      {
+        text: "Adopt the Skill, because a versioned Skill puts the procedure under review and evals, which is better governance than pipeline code.",
+        why: "The pipeline's code is already versioned and reviewed. Governance by review favors a Skill when the procedure's owners aren't the app team; here they are.",
+      },
+      {
+        text: "Adopt the Skill but pin its version and bundle validation scripts, so the agent follows the same steps for every SKU it processes.",
+        why: "Pinning and scripts narrow the risk, but the model still holds the step order for 30,000 products a night, with nothing gained in return.",
+      },
+      {
+        text: "Keep the workflow: the steps are fixed, volume is high, the 6 a.m. deadline binds, and no other host needs the procedure.",
+        correct: true,
+        why: "Skills earn their place through reuse across hosts and governance by an outside owner. Neither applies, and a workflow keeps step order and batch scheduling in code.",
+      },
+      {
+        text: "Move to orchestrator-workers, with an orchestrator that loads the Skill and fans products out to worker agents by category.",
+        why: "The subtasks are identical for every SKU, so runtime planning adds tokens and variance to what is a workflow problem.",
+      },
+    ],
+  },
+  {
+    id: 'd1-23',
+    domain: 'D1',
+    objective: '1.3',
+    artifact: {
+      kind: 'doc',
+      title: 'vendor onboarding: constraints from discovery',
+      body: `
+Users     AP clerks in Claude Code; the procurement bot (Agent SDK);
+          a quarterly audit job
+Owner     vendor-risk team, not the app teams. The procedure changes about
+          monthly, and vendor risk approves every change
+Steps     9, documented. Step 4 (sanctions screening) must never be skipped
+Volume    ~60 vendors a week; unusual ownership structures need judgment`,
+    },
+    question: 'Discovery for a vendor-onboarding assistant produced the constraints shown. Which architecture fits them best?',
+    options: [
+      {
+        text: "A workflow coded in each of the three hosts by the app teams, with sanctions screening fixed as step 4 in every copy.",
+        why: "Step order is guaranteed, but three copies drift, every monthly change needs three releases, and the procedure's owner isn't the team writing them.",
+      },
+      {
+        text: "A Skill owned by vendor risk and pinned in each host, with create_vendor refusing any vendor that lacks a screening result.",
+        correct: true,
+        why: "Reuse across three hosts and an outside owner who approves changes point to a Skill. The never-skip step is enforced in the tool, because a Skill alone can't guarantee it.",
+      },
+      {
+        text: "An autonomous agent given the onboarding policy PDF and the procurement tools, so it can work out the steps for each vendor.",
+        why: "No written procedure, no review point for vendor risk and no guarantee of screening: the opposite of what the constraints ask for.",
+      },
+      {
+        text: "A Skill owned by vendor risk and pinned in each host, whose first instruction says that sanctions screening must never be skipped.",
+        why: "Right pattern, wrong enforcement: the model reads the Skill and can still skip a step. A never-skip rule needs a check in the tool or a hook.",
+      },
+    ],
+  },
+  // 1.5 Value-Based Architectural Decisions (v1.1 additions)
+  {
+    id: 'd1-24',
+    domain: 'D1',
+    scenario: 'fintech-disputes',
+    objective: '1.5',
+    artifact: {
+      kind: 'table',
+      title: 'Q1 roadmap: one slot left (ceiling: AI cost <= $1.20 per completed packet)',
+      body: `
+                          Proposal A              Proposal B
+                          draft customer letters  evidence-gap check before
+                                                  analyst review
+Current AI cost/packet    $0.70                   $0.70
+Added AI cost/packet      $0.85                   $0.30
+Analyst time saved        4 min per packet        6 min per packet
+                                                  (fewer rework loops)
+Other                     letters still need      flags packets at risk of
+                          legal review            missing Reg E deadlines`,
+    },
+    question: 'One roadmap slot is left this quarter, and the sponsor has set a ceiling on AI cost per completed dispute packet. Which proposal should the architect recommend?',
+    options: [
+      {
+        text: "Proposal A, since customer letters are visible to cardholders and so deliver the larger transformation benefit to the business.",
+        why: "At $1.55 a packet it breaks the stated ceiling, saves less analyst time, and the letters still need legal review.",
+      },
+      {
+        text: "Proposal A, with the letter drafting moved to Haiku 5.5 so that its added cost comes back under the ceiling.",
+        why: "Quality on Haiku is unmeasured, and B already fits the ceiling while saving more time and reducing deadline risk.",
+      },
+      {
+        text: "Neither as specified: ask the sponsor to raise the ceiling, since analyst time costs far more than the AI cost of either proposal.",
+        why: "B fits the ceiling as it stands. Renegotiating a constraint is for when no option meets it.",
+      },
+      {
+        text: "Proposal B: $1.00 per packet stays under the ceiling, it saves more analyst time and it lowers deadline risk.",
+        correct: true,
+        why: "A's total of $1.55 breaks the ceiling. B maximizes measurable value (efficiency plus lower regulatory risk) within it.",
       },
     ],
   },

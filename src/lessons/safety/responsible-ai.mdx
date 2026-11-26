@@ -1,6 +1,6 @@
 A lender asks for an assistant that pre-screens small-business loan applications. It reads the application, the bank statements and the business plan, and recommends "advance", "refer" or "decline". The demo is impressive. Then someone asks: does it treat a bakery owned by a 62-year-old woman the same as an identical bakery owned by a 30-year-old man? Does it read applications written in non-native English as less credible? Can you tell a declined applicant why? Nobody on the team knows, and "Claude was trained to be fair" is not an answer a regulator accepts.
 
-Blueprint objective 5.5 asks you to address bias, fairness and transparency. The exam frames these as engineering problems with engineering answers: find where unequal outcomes can enter, measure them with evals designed for it, reduce them with design choices, and explain decisions to each audience in the form it needs.
+The exam's Bias Source Identification and Mitigation skill asks you to weigh evidence of disparate results across groups and pick a mitigation suited to the source: data, prompt framing or evaluation design. Fairness and transparency are no longer named in the guide; this lesson keeps them as depth. The exam frames these as engineering problems with engineering answers: find where unequal outcomes can enter, measure them with evals designed for it, reduce them with design choices, and explain decisions to each audience in the form it needs.
 
 <Callout type="mental">
 **Fairness is a measured property of the whole system, not a promise about the model.** Unequal outcomes can enter through the data, the prompt, the retrieval corpus, the tools and the humans in the process. You find them by holding everything constant except a demographic signal (counterfactuals) and by slicing results by segment (stratified evals), and you keep finding them by monitoring in production.
@@ -30,6 +30,22 @@ Two items deserve extra attention because they defeat the most common naive fix.
 
 <ExamTip>
 "The team removed age and gender fields from the prompt, so the screening assistant is fair." The expected critique: **removing protected attributes is insufficient because of proxies.** The right move is to measure outcomes: counterfactual tests and stratified evals by segment, then monitoring in production, plus human review for consequential decisions. Distractors include "use a bigger model", "tell the model not to discriminate" (which helps somewhat, but has to be measured), and "remove more fields until nothing could be a proxy" (which destroys the information the task needs).
+</ExamTip>
+
+### Triage: data, prompt framing or evaluation design?
+
+A mitigation only works on the source it targets. A non-discrimination instruction doesn't add missing documents to a corpus, and relabeling the eval set doesn't fix a skewed few-shot example. So identify the source first. The exam groups the rows above into three sources:
+
+| Source | Evidence that points to it | Test that confirms it | Mitigation |
+|---|---|---|---|
+| **Data bias**: training associations, corpus gaps, proxies, uneven language coverage | Disparity persists under a neutral, rubric-based prompt; flips track names or dialect; quality drops where the corpus or the language is thin | Counterfactuals with a neutral rubric; retrieval recall by segment; extraction accuracy by language | Pseudonymize attributes the task doesn't need; fill corpus gaps; per-language support; human review for consequential decisions |
+| **Prompt-framing bias**: instructions, criteria or examples that tilt decisions | Disparity appeared with a prompt change; few-shot examples share one profile; criteria reward style ("sounds professional") | Ablate: swap or diversify the examples, replace subjective criteria with objective ones, re-run the counterfactuals | Objective written criteria with structured decisions; balanced examples; an explicit non-discrimination instruction, measured |
+| **Evaluation-design bias**: the measurement is skewed, not (only) the system | Labels come from historical decisions; a segment has too few cases for its interval to mean anything; evals show parity while complaints from one group rise; a judge scores one dialect lower | Audit label rates by segment; check per-segment sample sizes and confidence intervals; compare judge and human scores by segment | Relabel against clear criteria with trained reviewers; grow and stratify the thin segments; calibrate the judge per segment; report per-segment metrics |
+
+Change one thing at a time and re-measure. If the disparity moves with the prompt, it's framing. If it holds under any prompt, look at the data. If it shows up in one measurement but not another, suspect the measurement.
+
+<ExamTip>
+v1.1 items give you evidence of a disparity and ask for the mitigation that fits its source. "Approval gap opened the week the few-shot examples were updated" → prompt framing: rebalance the examples and use objective criteria. "Eval shows parity, but the eval set has 15 cases from the affected segment and its labels are last year's decisions" → evaluation design: fix the measurement before trusting it. "Extraction is worse on Portuguese documents under the same prompt" → data and language coverage. The distractor is the generic fix: one instruction, a bigger model, or removing every field.
 </ExamTip>
 
 ## Measuring fairness
@@ -190,6 +206,7 @@ So the choice of metric is a policy decision. In lending, regulators focus on wh
 
 <KeyTakeaways>
 - Unequal outcomes come from many places: training data, prompt framing, retrieval gaps, proxies, language gaps, process design, human reviewers, biased labels and feedback loops.
+- Triage the source before mitigating: data bias, prompt-framing bias or evaluation-design bias. Each has its own evidence pattern and its own fix.
 - Removing protected attributes is necessary but not sufficient, because LLMs infer them from proxies. Measure outcomes instead of assuming blindness works.
 - Counterfactual tests (change only the demographic signal) measure sensitivity; stratified evals measure quality by segment; selection-rate ratios and error-rate parity measure decision fairness. Mind sample sizes and run-to-run variation.
 - Mitigate in layers: drop unneeded attributes, decide against written criteria with structured outputs, use and measure anti-discrimination instructions, fix corpus and language gaps, add human review for consequential decisions, monitor by segment.

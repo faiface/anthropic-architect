@@ -161,33 +161,14 @@ print(m.capabilities["effort"]["max"]["supported"])           # nested capabilit
 
 ## Model lifecycle: versions, deprecation and migration
 
-Models are versioned products with a lifecycle:
+Models are versioned products. Each one moves through **active**, **legacy** (no longer updated), **deprecated** (still works, with a replacement and a retirement date) and **retired** (requests fail). Anthropic gives at least **60 days' notice** before retiring a publicly released model. Those dates apply to Anthropic-operated platforms; Amazon Bedrock and Google's Vertex AI set their own, so the same model can retire on different dates depending on your route.
 
-| Stage | Meaning |
-|---|---|
-| **Active** | Fully supported and recommended. |
-| **Legacy** | No longer receiving updates; may be deprecated later. |
-| **Deprecated** | Still works, but has a recommended replacement and a retirement date. |
-| **Retired** | Requests fail. |
-
-Anthropic gives at least **60 days' notice** before retiring a publicly released model, by email to customers with active usage and in the docs. These dates apply to Anthropic-operated platforms; Amazon Bedrock and Google's Vertex AI set their own schedules, so the same model can retire on different dates depending on your route.
-
-What this means for production:
+Two habits start on day one:
 
 - **Pin exact model IDs** in configuration (`claude-opus-5-5`, not "whatever is newest"), log the model ID with every call, and treat a model change as a release with its own eval run, not a dependency bump.
-- **Budget migration effort.** Moving to a new model can involve:
-  - **API breaking changes.** For example, Opus 5.5 rejects disabled thinking and forced `tool_choice` that Opus 5 accepted; current models reject assistant prefill and sampling parameters.
-  - **Behavior changes.** Newer models follow instructions more literally. Prompts written to push older models ("CRITICAL: you MUST use this tool") now cause over-triggering and rigid behavior. Migration often means *removing* prompt text.
-  - **Tokenizer changes.** Claude 4.7 and later models produce about 30% more tokens for the same text than earlier tokenizers, which moves cost estimates and `max_tokens` headroom.
-  - **Re-tuning effort.** Defaults and calibration differ per model.
+- **Expect a model change to cost work.** API breaking changes (current models reject assistant prefill and sampling parameters; Opus 5.5 rejects the disabled thinking and forced `tool_choice` that Opus 5 accepted), behavior changes (newer models follow instructions more literally, so migrations often *remove* prompt text), tokenizer changes (Claude 4.7 and later produce about 30% more tokens for the same text), and effort re-tuning, since defaults differ per model.
 
-<Steps>
-  <Step title="Baseline">Run your eval suite on the current model and record quality, latency percentiles and cost per task.</Step>
-  <Step title="Port">Fix API-level breaking changes; set effort explicitly; re-check `max_tokens`.</Step>
-  <Step title="Re-tune prompts">Remove workarounds written for the old model one at a time, re-running evals after each.</Step>
-  <Step title="Compare and decide">Same evals, same cases. Ship only if the new configuration wins (or ties at lower cost) on what matters.</Step>
-  <Step title="Roll out gradually">Canary a slice of traffic, watch production metrics, keep the old ID ready for rollback.</Step>
-</Steps>
+*Model version migration* covers the rest: deprecation timelines by route, finding every caller, reading a regression report, and choosing between pinning, re-tuning prompts, re-baselining evaluations and deferring.
 
 ## Where Claude is available
 

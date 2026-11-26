@@ -1,6 +1,6 @@
 Every LLM system makes mistakes. The architecture question is not whether, but which mistakes, how often, how expensive each one is, and who catches it before it matters. A wrong answer in a brainstorming tool costs a few seconds of the user's attention. A wrong refund costs money. A wrong denial of an insurance claim harms a person and can break the law. The same model can produce all three. What differs is the design around it.
 
-This lesson covers two linked objectives. Blueprint 5.2 asks you to identify the risks, limitations and failure modes of LLM systems. Blueprint 5.3 asks you to apply human-in-the-loop validation. They belong together because human review is the main control for failure modes that no automated check can catch, and because human review has failure modes of its own.
+This lesson covers two linked exam skills. Risk Assessment and Ranking asks you to identify the risks and failure modes of a deployment and rank them by exposure. Human-in-the-Loop Checkpoints asks where gates must sit to pause irreversible or high-stakes actions without stalling acceptable-risk paths. They belong together because human review is the main control for failure modes that no automated check can catch, and because human review has failure modes of its own.
 
 <Callout type="mental">
 **Human involvement is a routing decision made per action, by code, from explicit risk signals.** Confidence, reversibility, cost of error and regulatory requirements decide whether an output ships automatically, ships with sampling, or waits for a person. And a human reviewer is a control with limited capacity and a measurable error rate. Design the review so it actually catches things.
@@ -50,6 +50,38 @@ These are the ones teams forget, and the exam likes them because they make the "
 
 <ExamTip>
 Symptom-to-cause questions are common. "Agent confidently cites a policy section that doesn't exist" → hallucination, so ground it in retrieval with citations and verify the citation exists. "Agent agrees a defective product is fine after the customer insists" → sycophancy. "Agent follows the formatting rule for the first 20 turns then stops" → instruction drift in a long context. "Reviewers approve 99.8% of agent-drafted decisions in under 10 seconds each" → rubber-stamping or automation bias, not proof the agent is excellent.
+</ExamTip>
+
+## Assessing and ranking risk
+
+A catalogue tells you what can go wrong. A deployment review has to say **what to fix first**, and that needs a ranking. The exam's risk skill names four categories:
+
+| Category | What to look for | Controls taught elsewhere |
+|---|---|---|
+| **Attack surface** | Every channel untrusted text enters by, and every tool, credential and egress path an attacker could reach through it | Injection surface map and taint gating (*Guardrails & prompt injection*); scoped credentials (*Auth & security of integrations*) |
+| **Failure modes** | The model, system and human failures in the tables above | Validators, evidence-based routing, approval gates, evals |
+| **Token and quota exhaustion** | Runaway loops; denial-of-wallet from abusive users; a batch job starving interactive traffic; the org spend cap, which stops every workload at once | Per-run turn and spend caps; per-user and per-tenant quotas; separate workspaces with their own limits (*Production reliability patterns*) |
+| **Dependency and supply chain** | One route or one model with no fallback; a model retirement date; third-party MCP servers, Skills, plugins and marketplaces; a guardrail service that can go down | Pinned model IDs with a migration plan; fallback routing; marketplace allowlists; pinned tool lists; fail-closed behavior |
+
+Rank by **exposure**, not by how alarming a risk sounds. A workable score is likelihood × impact × blast radius, each on a small scale. Likelihood comes from evidence where you have it (red-team success rates, traffic logs, a vendor's incident history). Impact is money, harm to people and legal exposure. Blast radius is how far one event reaches: one case, one tenant, or every user. The numbers are ordinal. Their job is to force an argued order and to give each risk an owner and a control.
+
+Here is a register for a support agent that reads inbound customer email, issues refunds up to €100 without approval, sends email, reaches the CRM through a vendor's MCP server, and shares one API workspace with a nightly ticket backfill:
+
+**Risk register, ranked** (L, I and B scored 1–3; exposure = L × I × B):
+
+| # | Risk | Category | L | I | B | Exp. | Control to add | Owner |
+|---|---|---|---|---|---|---|---|---|
+| 1 | Instructions in an inbound email trigger a refund or send CRM data out via `send_email` | Attack surface | 3 | 3 | 3 | **27** | Taint the session after `read_inbox`; restrict `send_email` to the address on file; quarantined email parsing | Platform security |
+| 2 | Nightly backfill exhausts the shared workspace rate limit; live chat gets 429s | Token and quota | 3 | 2 | 3 | **18** | Move the backfill to Batches or its own workspace; ramp it gradually | Platform engineering |
+| 3 | Pinned model reaches its retirement date with no migration eval ready | Dependency | 2 | 2 | 3 | **12** | Track the date per route; schedule the migration eval | Product owner |
+| 4 | Vendor MCP server changes its tool descriptions or is compromised | Supply chain | 1 | 3 | 3 | **9** | Pin the tool list; review changes before re-approval; least-privilege CRM scope | Integrations |
+| 5 | Reply states a refund policy that doesn't exist | Failure mode | 3 | 2 | 1 | **6** | Ground on policy docs; citation check; sampling audit | Support operations |
+| 6 | Agent loops on one case and burns its budget | Token and quota | 2 | 2 | 1 | **4** | Turn and spend caps; alert on repeated identical calls | Platform engineering |
+
+Two things stand out. Rows 2 and 3 outrank the hallucination row, because **common-mode risks** (a shared limit, a single model) hit every user at once. And the register is a living document: after a control lands, re-score the residual exposure and let the order change.
+
+<ExamTip>
+"Rank these risks" or "which should the team address first?" → pick the highest **exposure** given the facts stated: how likely, how bad, and how many users one event reaches. Common distractors: the most vivid risk (offensive output in an internal tool) over a likely, wide one (a shared rate limit); a severe but implausible one; and "add human review to everything", which ranks nothing. Read the scenario for the details that set blast radius: shared workspaces, a single route, one credential used by every tenant.
 </ExamTip>
 
 ## Where humans fit: a spectrum
@@ -120,6 +152,10 @@ def route(r: ActionRisk) -> Route:
 ```
 
 The thresholds are business decisions informed by data. Pick them from a labeled evaluation set: at each candidate threshold, what fraction of auto-approved cases would have been wrong, and how many cases would reach humans? Then the business chooses the trade-off it can staff and stomach. Document the choice, the data behind it, and who signed off.
+
+<ExamTip title="Official sample question (guide v1.1, D5)">
+A six-step account-change agent (read the request, look up the account, draft a plan, update contact details, change the billing plan with an immediate pro-rated charge, send a confirmation email) has an approval gate before every tool call, and changes take hours. The answer: **gate only the billing change**, the one irreversible step with a financial effect. Constrain the email deterministically to the address on file, and rely on the audit log to reverse a bad contact update. Why the others fail: post-hoc review can't undo a charge; approving the plan up front still delays everything, and execution can diverge from the plan; a self-reported confidence threshold isn't a deterministic gate. **Over-gating is a failure mode too**: it stalls acceptable-risk paths and trains reviewers to rubber-stamp.
+</ExamTip>
 
 ### Confidence signals that are worth trusting
 
@@ -229,8 +265,9 @@ This matters for architecture. If the system is 98% accurate and the reviewer ca
 
 <KeyTakeaways>
 - Know the failure catalogue: model failures (hallucination, miscalibration, sycophancy, drift, arithmetic, stale knowledge), system failures (injection, leakage, tool misuse, runaway agents, model updates, outages) and human failures (automation bias, rubber-stamping, alert fatigue).
+- Rank risks by exposure (likelihood × impact × blast radius) across attack surface, failure modes, token and quota exhaustion, and dependencies. Common-mode risks such as a shared rate limit or a single model often outrank per-request errors.
 - Human involvement is a spectrum: approval gates, review queues, escalation paths, sampling audits and human-on-the-loop monitoring. Combine them.
-- Route by risk in code: irreversible, high-cost or regulated actions go to a human whatever the confidence; routine reversible ones run automatically with sampling; validation failures escalate.
+- Route by risk in code: irreversible, high-cost or regulated actions go to a human whatever the confidence; routine reversible ones run automatically with sampling; validation failures escalate. Gating every step is a failure too.
 - Self-reported confidence is poorly calibrated. Use validators, evidence, explicit criteria, agreement and learned risk models, with thresholds set from labeled data.
 - Approval gates must be enforced by the harness (`always_ask`, `PreToolUse` hooks, pending-approval records), with idempotent execution after approval.
 - Design review UX against rubber-stamping: evidence, reasons for routing, gold cases, override and agreement metrics, small queues.
@@ -279,6 +316,18 @@ This matters for architecture. If the system is 98% accurate and the reviewer ca
     { text: "Require human approval for every tool call the agent makes during the overnight run.", why: "That defeats the purpose of an unattended job, and nobody is awake to approve anyway." },
     { text: "A morning review of every transcript, with a flag on any run that went over budget.", why: "Morning review is what happened here. It detects the problem after the money is spent." },
     { text: "Harness-enforced iteration and spend caps, plus an alert on repeated identical calls.", correct: true, why: "Runaway agents need enforced stops the model can't override, plus human-on-the-loop alerting that pages someone or pauses the run so they can intervene early." },
+  ]}
+/>
+
+<Quiz
+  scenario="A team's pre-launch review lists four risks for an internal HR policy assistant used by 20,000 employees. It runs on a single pinned model in one API workspace, which it shares with a document re-indexing job that runs every hour."
+  artifact={{ kind: "table", title: "draft risk list (unranked)", body: "A  Assistant gives a wrong answer about parental-leave rules to one employee\nB  Hourly re-indexing job consumes the shared workspace rate limit; assistant returns 429s to all users\nC  An employee jailbreaks the assistant into writing an offensive poem\nD  A malicious PDF in the policy corpus, which only the HR team can edit, carries injected instructions" }}
+  question="Which risk should the team address first?"
+  options={[
+    { text: "Risk A: a wrong leave answer can do real harm to the employee who relies on it.", why: "It matters, but its blast radius is one employee per event, and grounding plus citations already reduce it. It ranks below a failure that hits every user." },
+    { text: "Risk C: offensive output from a company tool does the most reputational damage.", why: "Vivid but low exposure: an internal tool, a deliberate misuse with limited reach, and Claude's training already resists it." },
+    { text: "Risk D: injection is the top security risk for any system that reads documents.", why: "Only the HR team can write to the corpus, so the likelihood is low. It belongs on the register, but it doesn't rank first here." },
+    { text: "Risk B: it is likely, recurs hourly, and takes the assistant down for everyone.", correct: true, why: "High likelihood and the widest blast radius give the highest exposure. The fix is cheap: move the re-indexing job into its own workspace or onto Batches." },
   ]}
 />
 

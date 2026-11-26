@@ -1,6 +1,6 @@
 "Connect Claude to our CRM" can mean at least six different things. A function in your pipeline can call the CRM API and paste the result into a prompt. You can define a `crm_lookup` tool. You can stand up a CRM MCP server. You can let an agent run the CRM's CLI through bash. Claude can write a script that calls CRM functions inside a code-execution sandbox. Or you can hand the job to a separate CRM agent. All six work in a demo. They differ sharply in who's in control, what each request costs in context, how reusable the integration is, how it authenticates, and how easy it is to govern.
 
-Blueprint objectives 3.7 and 3.8 test exactly this choice: pick the connection mechanism (MCP, API/CLI, agent-to-agent) and decide between loading everything up front and discovering capabilities on demand. The previous lessons covered the mechanics of each mechanism. This one is about choosing between them.
+Two exam skills test exactly this choice. Connection Mechanism Selection asks you to pick MCP, direct API/CLI or agent-to-agent handoff under constraints on latency, security and statefulness. Progressive Discovery vs. Monolithic Context Loading asks whether to load everything up front or discover capabilities on demand. The previous lessons covered the mechanics of each mechanism. This one is about choosing between them.
 
 <Callout type="mental">
 **First decide who should control each step: your code or the model. Then pick the thinnest mechanism that gives the model what it needs, in the place it runs.** Deterministic steps belong in code and never become tools. Model-chosen actions become tools. MCP is how you package tools for reuse across hosts. Discovery mechanisms keep what the model sees small until it needs more.
@@ -27,6 +27,19 @@ The criteria that separate them, and the questions to ask:
 - **Latency.** Each model-directed call is a round trip through the model. Code paths and programmatic calling avoid that.
 - **Auth model.** Whose identity does each call carry, and where does the credential live (*Auth & security of integrations*)?
 - **Governance and observability.** Can you gate, audit and trace each action? A typed tool call is easy to inspect. An opaque bash string is not.
+- **Statefulness.** Who holds the state of an interaction that spans several calls, and what survives a reconnect, a redeploy or a different replica answering?
+
+Statefulness is the criterion teams forget until the first redeploy. The mechanisms differ sharply:
+
+| Mechanism | Where multi-step state lives | What it means for the design |
+|---|---|---|
+| **Custom tools / direct API** | In your app (the conversation, your database) | You control it fully. The backend API's own sessions (a cart, a draft) are yours to persist and resume |
+| **MCP, current revision (2026-07-28)** | Nowhere in the protocol: each request carries its version and capabilities. Multi-round-trip state travels as an opaque `requestState` the client echoes back | Servers scale like stateless web services, with no sticky routing. Business state (an open order) must live in the server's own store, keyed by the user. `requestState` must be integrity-protected |
+| **MCP, legacy (2025-11-25 and earlier)** | A per-connection session (`Mcp-Session-Id` over HTTP) | Sticky load balancing or a shared session store; sessions break on redeploy |
+| **A2A** | In the remote agent's **Task**, which has its own lifecycle and produces Artifacts | Long-running, multi-turn work survives across your calls. You track task IDs and status; you can't see inside |
+| **Subagents / Managed Agents multiagent** | In the child's context window or thread, inside the parent's session | State lasts as long as the session. Managed Agents sessions persist server-side, which is also a data-custody decision |
+
+Rule of thumb: if the interaction must survive reconnects and run for minutes to days under another party's control, a task-based handoff (A2A) fits. If each call is independent, stateless MCP or a direct API is simpler to scale. If the state is yours, keep it in your store, not in a protocol session.
 
 ## When not to use an LLM tool at all
 
@@ -194,6 +207,7 @@ The tool list Claude sees is small (retrieval, warehouse query, send-letter, plu
 - Custom tools fit one app with tight control. MCP servers fit capabilities shared across hosts or owned by another team. CLIs give breadth at low context cost but are hard to gate. Promote actions that need approval, invariants or audit to dedicated tools.
 - Code execution and programmatic tool calling move multi-step composition and large intermediate data out of the context window. Use them for chains and aggregation, inside a properly sandboxed environment.
 - Agent-to-agent delegation hands off whole tasks. Use subagents or Managed Agents multiagent inside your system, and A2A-style protocols for opaque peers run by other parties. MCP exposes capabilities; A2A exposes peers.
+- Statefulness is a selection criterion: current MCP is stateless (business state lives in the server's own store), legacy MCP needs sticky sessions, A2A keeps long-running state in remote Tasks, and custom tools keep state in your app.
 - Monolithic context is simple, debuggable and cache-friendly but bloats. Progressive discovery (tool search, Skills, just-in-time retrieval, subagents) scales, at the cost of round trips and a reliance on good descriptions.
 - Small, stable, always-relevant → load up front and cache. Large, varied, occasionally relevant → discover on demand. Scope per role before reaching for discovery.
 - Put each customization at the layer where it applies: MCP or Skills for shared capabilities, hooks and code for policy.

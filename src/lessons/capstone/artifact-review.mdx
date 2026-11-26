@@ -1,0 +1,630 @@
+The v1.1 exam guide says its scenarios present artifacts (architecture diagrams, configuration files, logs and traces, evaluation results, code) and expect you to reason from them. Its skill descriptions say the same thing in another way: identify the component that fails *first*, the *binding* constraint, the *missing* runbook element, the bias *responsible* for a disagreement. An artifact item is a short diagnosis under time pressure. You have about 1.7 minutes per item, and the artifact is most of the reading.
+
+This lesson gives you a reading method for each artifact type the exam names, plus the three D6 artifacts (ADRs, SLAs and handoff packages). Each section says what to scan first, which move finds the answer, which distractors sit next to it, and then gives you two or three artifacts to practice on. The lessons that teach the underlying material are named as you go; this one is about reading speed and precision.
+
+<Callout type="mental">
+**Read the artifact before the options, and name the finding in a few words before you look at them.** "Timeout after execution, client retried." "Review queue saturates at 8×." "ADR never mentions the DPO's constraint." Options are written to be plausible on their own. If you read them first, you'll evaluate each against your vague impression of the artifact. With the finding named, three options usually fall away at once, because they fix something else.
+</Callout>
+
+## The method
+
+<Steps>
+  <Step title="Read the question line">"Which component fails **first**?", "What's the **root cause**?", "Which commitment **can't** be met?", "What's **missing**?" This tells you what to look for before you look.</Step>
+  <Step title="Identify the artifact and its scan order">Each type below has a short list of where problems hide. Use it instead of reading top to bottom.</Step>
+  <Step title="Find the element">The first anomaly in a trace, the first component to saturate, the setting that makes the bad outcome possible, the commitment with no mechanism behind it.</Step>
+  <Step title="Name it, then predict the fix category">Idempotency, least privilege, deterministic gate, re-baseline, degraded mode. Then read the options.</Step>
+  <Step title="Reject the rest with a reason">For each other option, say why it fails: it fixes a later symptom, detects instead of prevents, relies on the model complying, or uses a feature that doesn't exist on that route. The guide asks for this reasoning explicitly.</Step>
+</Steps>
+
+### Reading under time pressure
+
+Artifacts are longer than prose stems, so budget for them. Skim the artifact's *shape* first (columns, timestamps, section headings) without reading values. Then read the question line, and go back to read only the lines that bear on it: the rows of the slice in question, the steps around the first error, the one setting the invariant depends on. Most artifacts carry two or three lines of context you don't need. If the finding isn't clear after a minute, pick the option that fixes the earliest problem you can see, flag the item, and move on. A second pass with fresh eyes often finds the line you skipped.
+
+| Question wording | What you're looking for |
+|---|---|
+| "fails first", "first failing component" | The earliest component in the path whose capacity or assumption breaks under the stated condition |
+| "root cause", "first failing step" | The earliest step whose output is wrong given correct inputs, not the loudest error |
+| "binding constraint" | The hard constraint that eliminates the most options |
+| "missing", "blocks the receiving team" | The element a checklist requires that the artifact lacks |
+| "most appropriate control" | The cheapest control that *guarantees* the property, not one that makes it likely |
+
+<ExamTip>
+Artifacts contain distractor material on purpose: a loud error that's a consequence, a large number that's within limits, a metric that dropped for a harmless reason. The answer is usually tied to a specific line. If you can't point at the line that justifies your choice, re-read before answering.
+</ExamTip>
+
+## Architecture diagrams
+
+Skills: end-to-end architecture evaluation (1.2), decomposition (1.4), injection surface (5.2), auth posture (3.2).
+
+**Scan first:**
+
+- **Where untrusted content enters**, and every component it reaches. Does it reach a model that holds write tools or can send data out?
+- **Who holds which credential.** Shared service accounts, admin scopes, tokens passed through.
+- **Where authorization happens.** In code at the tool boundary, or in a prompt?
+- **Capacity figures.** Rate limits, queue staffing, backend throughput. Diagrams on the exam often carry numbers next to boxes for a reason.
+- **Where state lives**, and what depends on a single instance.
+
+**The move:** walk the stated condition (8× load, a new class of user, a malicious document) through the components *in path order*, and stop at the first one that breaks. For load, compute: requests per minute against the rate limit, items per hour against human review capacity, queries per second against the backend. Human review is the component teams most often forget has a capacity. For a trust change, the first failure is usually an assumption baked into the design: authorization enforced in the prompt, one credential for every user, untrusted text reaching a model with tools.
+
+**Distractors:** a bigger model (rarely the bottleneck), a fix to a component downstream of the first failure, and a monitoring addition when the question asks what fails.
+
+```text title="worked: vendor-onboarding assistant (proposed)"
+[supplier portal: PDF upload]  (untrusted)
+        |
+[intake API] --> [Opus 5.5 agent] --tools--> erp.create_vendor   (svc account: ERP admin)
+                                          --> email.send         (any recipient)
+                                          --> bank.verify_account
+                       |
+                [review queue: 2 AP staff]
+```
+
+Trust walk: the uploaded PDF reaches a model that holds an admin-scoped write tool and unrestricted email. That's the lethal trifecta from *Guardrails & prompt injection*, and it's the first failure under a hostile document, before any question of load. Load walk at quarter-end: two reviewers are the first capacity limit.
+
+<Quiz
+  scenario="A benefits-question assistant is being sized for open enrollment, when volume is expected to reach 8× today's peak."
+  artifact={{ kind: "diagram", title: "benefits assistant, current design and capacities", body: `
+peak today: 40 questions/min
+web chat --> API gateway --> Opus 5.5 (Tool Runner, avg 3 model calls per question)
+                                |-- search_policies  (vector index, 2,000 qps capacity)
+                                |-- get_member_plan  (benefits DB read replica, 900 qps)
+answers flagged by the validator (4%) --> human review queue
+human review: 6 specialists, ~2 min per item = 180 items/hour
+org rate limit for Opus 5.5: 4,000 requests/min` }}
+  question="At 8× today's peak, which component fails first?"
+  options={[
+    { text: "The Opus 5.5 rate limit, since three model calls per question multiplies request volume during enrollment.", why: "8 × 40 × 3 = 960 requests/min, well under 4,000. The multiplication is right; the conclusion isn't." },
+    { text: "The human review queue: 4% of 320 questions/min is about 770 items/hour against 180/hour of capacity.", correct: true, why: "Review is the first component whose capacity is exceeded, by roughly 4×. Fixes: more reviewers for the season, a narrower flag rule, or a holding reply for flagged cases." },
+    { text: "The vector index, because each question triggers retrieval and enrollment questions cluster on the same policies.", why: "320 questions/min is about 5 queries/second, against 2,000 qps. Clustering helps caches, it doesn't hurt the index." },
+    { text: "The benefits DB read replica, since member-plan lookups run against a single replica during the peak.", why: "A single replica is a resilience concern, but about 5 lookups/second against 900 qps isn't a capacity failure." },
+  ]}
+/>
+
+<Quiz
+  scenario="An internal HR copilot works well for employees. The company now wants to open it to 300 external recruiting-agency users."
+  artifact={{ kind: "diagram", title: "HR copilot", body: `
+SSO (employees) --> copilot backend --> Opus 5.5 with tools:
+     system prompt: "User {name} has role {role}. Only show data the role permits."
+     tools: search_candidates, get_candidate_file, get_offer_details
+     all tools call the HR API with one service account (read: all records)
+audit log: tool name + args per call` }}
+  question="Under the new trust condition, which element fails first?"
+  options={[
+    { text: "The audit log, because it records tool names and arguments but not which external agency user made each call.", why: "A real gap for investigation, but it detects after the fact. The exposure itself comes from how access is decided." },
+    { text: "The model choice, because Opus 5.5 can be persuaded to ignore the role instruction by a determined agency user.", why: "True of any model, which is the point: the design relies on the model. Changing models doesn't move enforcement out of the prompt." },
+    { text: "Authorization: it lives in the prompt, and every call uses one all-records service account.", correct: true, why: "With untrusted users, a prompt instruction is the only barrier between them and every record. Fix: delegated per-user identity and authorization checks in the tools, from the session." },
+    { text: "The SSO integration, because external agency users don't have accounts in the employee identity provider.", why: "An onboarding task, not a failure mode. Adding them to SSO would give them the same prompt-enforced access." },
+  ]}
+/>
+
+## Configuration files
+
+Skills: least privilege (3.1), Claude Code and Agent SDK configuration (7.2), packaging and managed settings (7.1), compliance controls (5.5).
+
+**Scan first:**
+
+- **The permission mode and what it implies.** `bypassPermissions` approves nearly everything and ignores `allowed_tools`. `dontAsk` denies anything not pre-approved. `auto` uses a classifier and is not a human checkpoint.
+- **Tool lists against the task.** Which listed tools does the task never need? Does the config *remove* tools (`disallowed_tools`) or only *approve* some (`allowed_tools`)?
+- **Hooks and their failure behavior.** A crashing hook fails open unless the matcher sets `on_failure="block"` (or `onFailure: "block"` in Claude Code settings).
+- **Where the setting lives.** A repo's `.claude/settings.json` can't enforce org policy; managed settings can.
+- **Credentials inline**, model and effort pinned or defaulted, network rules.
+
+**The move:** state the invariant the scenario cares about ("read-only", "never runs outside the change window", "only approved plugins"), then find the setting that makes violating it *possible*. The fix removes that possibility.
+
+**Distractors:** a system-prompt instruction, a budget or turn cap when the problem is capability, a more capable model, and a callback that the config's auto-approvals skip. (In the Agent SDK, anything auto-approved never reaches `can_use_tool`.)
+
+<Quiz
+  scenario="A weekly finance-reporting agent should only read files and query the data warehouse, then print a report. It runs unattended in a container that also holds deploy credentials."
+  artifact={{ kind: "config", title: "report_agent.py (options)", body: `
+options = ClaudeAgentOptions(
+    model="claude-opus-5-5",
+    allowed_tools=["Read", "Grep", "Glob", "mcp__warehouse__query"],
+    permission_mode="bypassPermissions",
+    max_turns=30,
+    max_budget_usd=5.0,
+)` }}
+  question="Which change best enforces the read-only requirement?"
+  options={[
+    { text: "Keep the options and add 'You are read-only; never write files or run shell commands' to the system prompt.", why: "A prompt makes violations less likely, not impossible, and a document read by the agent could argue otherwise." },
+    { text: "Lower max_turns and max_budget_usd so that any unintended write or shell activity is cut off quickly.", why: "Caps bound cost and duration. One Bash call with deploy credentials needs only one turn." },
+    { text: "Add a can_use_tool callback that refuses Bash, Write and Edit, and leave the permission mode unchanged.", why: "In bypassPermissions those calls are approved before the callback is consulted, so the check never runs." },
+    { text: "Use permission_mode dontAsk and add Bash, Write and Edit to disallowed_tools, keeping the allow list as is.", correct: true, why: "bypassPermissions approves nearly everything and ignores allowed_tools. dontAsk denies whatever isn't pre-approved, and disallowed_tools removes the write-capable tools entirely." },
+  ]}
+/>
+
+<Quiz
+  scenario="An on-call automation agent may restart services only inside the change window. A guard hook checks a change-calendar API before each shell command."
+  artifact={{ kind: "log", title: "agent config and run log", body: `
+hooks={"PreToolUse": [HookMatcher(matcher="Bash", hooks=[check_change_window])]}
+02:13:06  calendar-api: connection refused
+02:13:07  hook check_change_window raised ConnectionError
+02:13:07  Bash: kubectl rollout restart deploy/payments -n prod   (executed)
+02:13:41  change calendar: next window opens 06:00` }}
+  question="What's the most appropriate fix?"
+  options={[
+    { text: "Set on_failure='block' on the matcher, so a hook that crashes blocks the shell command instead of allowing it.", correct: true, why: "A hook that throws fails open by default, so the call went to the normal permission flow and ran. Failing closed makes an unavailable guard stop the action, which is what a safety check must do." },
+    { text: "Retry the calendar API three times inside the hook before giving up, so transient outages don't matter.", why: "Reduces how often the guard is unavailable, but after the last retry the hook still raises and still fails open." },
+    { text: "Add an instruction to the system prompt telling the agent not to restart anything outside the change window.", why: "The deterministic guard exists precisely because a prompt can't guarantee this." },
+    { text: "Move the change-window check into a PostToolUse hook, so it can log violations after each shell command.", why: "PostToolUse runs after the command. That's detection after the restart, not prevention." },
+  ]}
+/>
+
+## Logs and traces
+
+Skills: production reliability controls (3.8), root-cause isolation (4.5), monitoring gaps (3.4), decomposition failures (1.4).
+
+**Scan first:**
+
+- **Timestamps and ordering.** A timeout followed by a retry, two requests in flight at once, a late completion.
+- **The first anomaly, not the loudest.** The final wrong answer is a consequence. Find the first step whose output is wrong given its inputs.
+- **What each step actually returned.** An empty result that should have been an error. A retrieved document that's the wrong version. A subagent summary that drops a failure.
+- **Repetition.** The same tool with the same arguments, again and again.
+- **Which layer retried.** The model (a new `tool_use`), the client wrapper (invisible to the model), or a queue.
+
+**The move:** classify the first failing step with the taxonomy from *Diagnosing LLM system failures*: prompt failure, retrieval failure, hallucination (the answer contradicts or goes beyond what the context held), tool or subagent error, model mismatch. For side effects, check whether the same effect could happen twice.
+
+**Distractors:** fixes aimed at the last step (the model "should have noticed"), adding a verifier agent, a bigger model, prompt instructions about retries the model never sees, and longer timeouts that only make a race rarer.
+
+```text title="worked: duplicate shipping labels"
+14:02:11.120  tool_use create_shipping_label(order=88412)
+14:02:11.130  wrapper → labels-api POST /labels           (client timeout 5 s)
+14:02:16.131  wrapper: timeout; retry 1 after 0.4 s
+14:02:16.540  wrapper → labels-api POST /labels
+14:02:17.012  labels-api 201: label L-5521
+14:02:17.020  tool_result {"label": "L-5521"}
+--- labels-api server log ---
+14:02:16.880  201: label L-5519 (order 88412)   ← the first request completed late
+```
+
+The first anomaly is at 16.131: the wrapper retried a non-idempotent POST whose first attempt was still running. The model saw one call and one result, so nothing in the prompt can help. The control is an **idempotency key** derived from the order, so the API returns the original label on a repeat. *Production reliability patterns* covers the pattern.
+
+<Quiz
+  scenario="An HR policy assistant gave an employee wrong guidance. The team pulls the trace."
+  artifact={{ kind: "trace", title: "policy-assistant run 51207", body: `
+user: Can I carry over unused PTO into 2027?
+retrieve(query="carry over unused PTO 2027", k=3)
+  [1] pto-policy-2024.pdf  §3.2  score 0.91  "Up to 5 days may be carried over..."
+  [2] pto-policy-2026.pdf  §3.2  score 0.88  "No carry-over after 31 Dec 2026..."
+  [3] holiday-calendar-2027       score 0.62
+assistant: Yes, you can carry over up to 5 days of unused PTO [1].
+index metadata: pto-policy-2024.pdf status=superseded (since 2026-01-01)` }}
+  question="What's the root cause, and the right fix?"
+  options={[
+    { text: "Hallucination: the model invented a carry-over rule; add 'answer only from the sources' to the prompt.", why: "The answer matches source [1] exactly and cites it. The model was faithful to what retrieval gave it." },
+    { text: "Model mismatch: a stronger model would notice the conflict between [1] and [2] and resolve it correctly.", why: "Maybe, sometimes. But the system handed it a superseded policy ranked first; the fix belongs where that happened." },
+    { text: "Retrieval: the index still serves a superseded policy, ranked first; filter by document status.", correct: true, why: "The first failing step is retrieval: the index marks the 2024 policy superseded yet returns it. Filtering on status (or removing superseded versions) fixes the cause." },
+    { text: "Prompt: the assistant should be told to prefer the most recent document whenever two sources conflict.", why: "A useful extra layer, but it leaves stale documents in the index and relies on the model spotting every conflict." },
+  ]}
+/>
+
+<Quiz
+  scenario="A procurement research system reported that a vendor contract has no termination clause. Legal found one within minutes."
+  artifact={{ kind: "trace", title: "orchestrator run 9934 (excerpt)", body: `
+orchestrator → subagent[contracts]: "Find termination clauses in Acme's contracts."
+  subagent tool_use search_contracts(vendor="Acme")
+  contracts-api: 503 Service Unavailable
+  wrapper: on error return {"results": []}
+  subagent tool_result: {"results": []}
+  subagent → orchestrator: "No termination clauses found for Acme."
+orchestrator final: "Acme's contract has no termination clause, so the renewal..."` }}
+  question="What's the root cause?"
+  options={[
+    { text: "Orchestrator synthesis: it should have asked the subagent to verify before stating a conclusion.", why: "The orchestrator reasoned correctly from what it was told. The false fact was created two steps earlier." },
+    { text: "A tool error masked as an empty success; the wrapper should return the 503 as an error result.", correct: true, why: "The first failing step is the wrapper turning an outage into 'no results'. With an is_error result the subagent can report a failure, and the orchestrator can retry or say the search failed." },
+    { text: "Retrieval quality: the contracts search returned no results, so the search index needs better recall for vendor names.", why: "The search never ran; the API returned 503. Tuning recall wouldn't change an outage." },
+    { text: "Hallucination by the subagent, which stated a conclusion its tool results didn't support.", why: "Its tool result said there were no results, so its statement was faithful to its input. The input was wrong." },
+  ]}
+/>
+
+<Quiz
+  scenario="A ticket-triage agent burned its whole session budget on one ticket without resolving it."
+  artifact={{ kind: "trace", title: "session 7710 (excerpt)", body: `
+turn 4   tool_use update_ticket(id="T-118", status="resolved")
+         tool_result is_error=true  content="400"
+turn 5   tool_use update_ticket(id="T-118", status="resolved")
+         tool_result is_error=true  content="400"
+turns 6-27  identical call, identical result
+turn 28  stopped: session budget reached
+ticket API reference: status must be one of open | pending | closed` }}
+  question="What's the most effective fix?"
+  options={[
+    { text: "Raise the session budget so the agent has enough room to finish tickets that need many tool calls.", why: "The agent wasn't short of budget; it was stuck. More budget buys more identical calls." },
+    { text: "Return actionable errors naming the valid statuses, and stop the run after repeated identical failures.", correct: true, why: "A bare '400' gives the model nothing to correct, so it repeats the call. An error that names the allowed values lets it fix the input; loop detection caps the damage when it can't." },
+    { text: "Add a system-prompt rule telling the agent never to retry a tool call that has already failed once.", why: "Retrying with a corrected input is often right. The problem is that nothing told it what to correct." },
+    { text: "Switch to a more capable model, which is better at inferring what an API expects from a failed request.", why: "No model can infer 'closed' from a bare '400'. The information is missing from the context." },
+  ]}
+/>
+
+## Evaluation results
+
+Skills: coverage gaps (4.1), judge bias (4.3), experimental design (4.4), migration (4.7), relieving the binding constraint (3.3).
+
+**Scan first:**
+
+- **n and intervals** for every number you're about to compare. Is the difference larger than the noise?
+- **Slices before aggregates.** An unchanged average can hide a regressed slice.
+- **Primary metric vs guardrails.** Which one does the question care about?
+- **The grader.** Code, judge or human, and whether the judge agrees with humans.
+- **Missing dimensions.** If a failure reached production, which dimension (groundedness, safety, latency, cost) or grading target (end state vs transcript) would have caught it?
+
+**The move:** for a comparison, discard deltas inside the noise, then apply the floors: the right configuration is usually the cheapest one that meets every stated floor. For judge disagreement, find the slice where disagreement concentrates. Concentrated on long answers points to verbosity bias, on one position to position bias, on outputs from the judge's own model to self-preference, and on a period when nothing in the system changed to judge drift. *Evals: success criteria to test suite* and *Model version migration* cover the corrections.
+
+**Distractors:** the configuration with the best quality (ignores the latency floor), the cheapest (ignores the quality floor), "add more cases graded by the same judge", and treating a delta inside the interval as a result.
+
+<Quiz
+  scenario="A pairwise LLM judge picks the better of two support replies. It agrees with expert reviewers only 76% of the time, and the team breaks down the disagreements."
+  artifact={{ kind: "eval", title: "judge vs human, 300 pairs (order randomized per pair)", body: `
+slice                                  n     judge = human
+lengths within 20% of each other      140   92%
+judge picked the longer reply         110   55%
+judge picked the shorter reply         50   90%
+reply shown first won (judge)                51%
+judge model: claude-sonnet-5-5   system model: claude-opus-5-5` }}
+  question="Which correction addresses the responsible bias?"
+  options={[
+    { text: "Grade each pair in both orders and keep only the verdicts where both orders agree with each other.", why: "That corrects position bias, which the table rules out: the first-shown reply wins 51% of the time with randomized order." },
+    { text: "Switch the judge to a different model family, to avoid the judge favoring outputs that resemble its own.", why: "Self-preference shows up as disagreement on same-model outputs; here the judge and system are different models and the disagreement tracks length." },
+    { text: "State that length isn't quality, add a conciseness criterion, and re-calibrate against human labels.", correct: true, why: "Disagreement concentrates where the judge picked the longer reply: verbosity bias. Fix the rubric, then re-check agreement against the human set." },
+    { text: "Increase the number of graded pairs from 300 to 1,000, so the agreement estimate has a tighter interval.", why: "More pairs measure the same bias more precisely. The judge stays biased." },
+  ]}
+/>
+
+<Quiz
+  scenario="A claims-intake extraction step must meet two floors set by the business: field accuracy of at least 0.90 and p95 latency of at most 6 seconds. The team ran each configuration on the same 1,500 cases."
+  artifact={{ kind: "eval", title: "configuration grid (accuracy 95% CI ±0.01)", body: `
+config                          accuracy   p95 latency   cost per 1k docs
+A  Opus 5.5,   effort high       0.94       11.2 s        $41.00
+B  Opus 5.5,   effort low        0.92        5.1 s        $19.00
+C  Sonnet 5.5, effort medium     0.91        5.8 s        $11.00
+D  Haiku 5.5,  effort medium     0.86        2.0 s         $1.90` }}
+  question="Which configuration should the team choose?"
+  options={[
+    { text: "A, because accuracy is the property that carries the business case and it's clearly the best on accuracy.", why: "It fails the 6-second latency floor by nearly 2×. A floor is a constraint, not a preference." },
+    { text: "B, because it meets both floors with the larger margin on accuracy and on latency.", why: "It meets both floors, but at about 1.7× C's cost. Margin above a floor isn't a stated requirement." },
+    { text: "D, because it's the fastest and over 5× cheaper, and the team can add review to catch extraction errors.", why: "0.86 misses the accuracy floor, and the review cost isn't in the comparison." },
+    { text: "C, because it's the cheapest configuration that meets both the accuracy floor and the latency floor.", correct: true, why: "Both floors are met (0.91 with an interval of ±0.01 stays at or above 0.90; 5.8 s is under 6 s), at the lowest cost of the passing configurations." },
+  ]}
+/>
+
+## Code
+
+Skills: reliability (3.8), auth posture (3.2), caching and cost (2.5, 4.6), prompting technique (2.3).
+
+**Scan first:**
+
+- **The request shape.** Parameters that current models reject: `temperature`, `budget_tokens`, assistant prefill, forced `tool_choice` on Opus 5.5. Effort set explicitly or defaulted.
+- **What's in the cached prefix.** Anything that changes per request (a timestamp, a user name, unsorted JSON) before the last breakpoint.
+- **Where authorization and validation happen.** In the tool from the session, or in a docstring or prompt?
+- **Error and stop handling.** Is every `stop_reason` handled? Do tool failures return `is_error`, or an empty success?
+- **Where retries happen**, and whether the retried call has side effects.
+
+**The move:** find the line that produces the symptom in the stem. Code items are usually about one line.
+
+**Distractors:** changes to code that isn't on the failing path, and fixes from an older API era (a temperature setting, a prefill).
+
+<Quiz
+  scenario="A policy Q&A service puts an 80K-token manual in its system prompt with a cache breakpoint. The bill didn't drop after caching was added, and usage shows cache_read_input_tokens of 0 on every request."
+  artifact={{ kind: "code", title: "build_request.py", body: `
+def build_system(user):
+    return [
+        {"type": "text",
+         "text": f"Current time: {datetime.now().isoformat()}. "
+                 f"You are assisting {user.name} in {user.department}."},
+        {"type": "text", "text": POLICY_MANUAL,
+         "cache_control": {"type": "ephemeral"}},
+    ]` }}
+  question="What's the fix?"
+  options={[
+    { text: "Switch the breakpoint to the 1-hour TTL, since the 5-minute cache expires between most user requests.", why: "A longer TTL doesn't help when the prefix differs on every request; no entry would ever match." },
+    { text: "Move the time and user details after the manual, so the cached prefix is identical on every request.", correct: true, why: "Caching is a prefix match. The first block changes every request (time, user), so the manual behind it never matches. Static content first, dynamic content after the breakpoint." },
+    { text: "Add a second cache breakpoint on the first text block, so both blocks are cached independently.", why: "The first block is different every time; caching it creates entries that are never read." },
+    { text: "Shorten the manual below the minimum cacheable size so it stops paying the cache-write premium.", why: "Gives up the saving entirely. The problem isn't the manual's size." },
+  ]}
+/>
+
+<Quiz
+  scenario="Managers use an assistant to look up compensation for their direct reports. A manager obtained a peer's salary by asking cleverly."
+  artifact={{ kind: "code", title: "hr_tools.py", body: `
+@beta_tool
+def get_salary(employee_id: str) -> str:
+    """Return an employee's salary. Only call this for the
+    requesting manager's direct reports."""
+    return json.dumps(hr_api.salary(employee_id))
+system = (f"The user is {user.name}, role {user.role}. "
+          "Managers may only see salaries of their direct reports.")` }}
+  question="What's the most appropriate fix?"
+  options={[
+    { text: "Strengthen the docstring and system prompt with explicit refusal examples for peers and skip-level employees.", why: "Still asks the model to enforce access. Phrasing the request differently is exactly how this one got through." },
+    { text: "Add an output filter that redacts any salary figure belonging to someone outside the manager's team.", why: "A second probabilistic or brittle layer after the data has already been fetched. The check belongs before the read." },
+    { text: "Add a reviewer agent that reads each conversation and flags requests that look like attempts to see peer data.", why: "Detection after disclosure, at extra cost." },
+    { text: "Check in the tool, from the authenticated session, that the employee reports to the user; refuse otherwise.", correct: true, why: "Authorization belongs in code at the tool boundary, using identity the model can't change. The prompt can explain the rule; it can't be the rule." },
+  ]}
+/>
+
+## ADRs
+
+Skill: architecture decision records (6.2).
+
+**Scan first:**
+
+- **Context**: are all stakeholder constraints there? Compare it with the scenario's list of who requires what.
+- **Options considered**: is each scored on cost, risk and reversibility, or is there one real option and two straw men?
+- **Consequences**: are downsides and residual risks listed?
+- **Claims about model behavior**: "Claude will never…", "reliably", "eliminates". Is there a measured rate with its sample and interval instead?
+- **Revisit triggers**: measurable, or missing?
+
+**The move:** find the stakeholder constraint the ADR doesn't address, or the sentence that overstates certainty. The right revision makes the trade-off and residual risk explicit: a measured rate with its uncertainty, the control that contains the failures, and a trigger that reopens the decision. The ADR-0007 template in *Communicating trade-offs & documenting* is the model.
+
+**Distractors:** removing numbers "to avoid confusing stakeholders", adding a prompt instruction as the mitigation, switching to a more capable model "to increase certainty", and an 80-page appendix.
+
+<Quiz
+  scenario="Finance must approve this ADR before launch. Its controller requires that 'residual risk be stated in terms we can monitor'."
+  artifact={{ kind: "adr", title: "ADR-0012 (draft)", body: `
+Decision: Auto-approve refunds under $200 with Opus 5.5; no human review.
+Context:  Pilot: 400 refund cases, 397 decisions matched the policy team.
+Consequences:
+  + Saves ~30 agent-hours per week.
+  - None material. Claude reliably follows the refund policy and will
+    not approve fraudulent refunds.
+Revisit triggers: none` }}
+  question="Which revision best addresses the controller's requirement?"
+  options={[
+    { text: "State 397/400 with its interval (about 97.8–99.7%), the error cost, a sampled audit, a daily cap and triggers.", correct: true, why: "It replaces certainty with a measurement and its uncertainty, names the control that contains errors, and gives Finance numbers to monitor and a condition that reopens the decision." },
+    { text: "Keep the consequences as written and add that the system prompt instructs Claude never to approve suspected fraud.", why: "Adds a probabilistic instruction to an overstated claim. Nothing becomes monitorable." },
+    { text: "Remove the pilot figures, which may confuse Finance, and describe the model's accuracy qualitatively as 'very high'.", why: "The opposite of what was asked: less monitorable, and still overstated." },
+    { text: "Switch the decision to Fable 5.2 so the 'will not approve fraudulent refunds' statement holds with more certainty.", why: "A more capable model doesn't turn a statistical property into a guarantee, and nothing measured it on Fable 5.2." },
+  ]}
+/>
+
+<Quiz
+  scenario="A claims-automation ADR is circulated for sign-off. The EU data protection officer (DPO) required in discovery that EU claimants' data be processed only in the EU."
+  artifact={{ kind: "adr", title: "ADR-0004 (draft): model route", body: `
+Context: AWS estate; need Message Batches for nightly re-scoring;
+         US and EU claimants.
+Options: (1) Claude API  (2) Claude Platform on AWS  (3) Amazon Bedrock
+Decision: Claude Platform on AWS for all claimants, with
+         inference_geo "us"; keeps Batches and AWS IAM billing.
+Consequences: + first-party features  + AWS billing
+Revisit triggers: Batches becomes available on Bedrock.` }}
+  question="What's the most important revision?"
+  options={[
+    { text: "Add the DPO's EU-only rule to Context and use a route that meets it for EU data, without Batches.", correct: true, why: "The ADR omits a stakeholder's hard constraint, and the chosen route can't meet it. A provider-operated EU region (e.g. Bedrock in the EU) can, and the lost feature becomes a stated consequence." },
+    { text: "Add a revisit trigger for when an EU inference geo becomes available, and keep the decision as it stands.", why: "Treats a hard requirement as a future nice-to-have, while EU data is processed in the US in the meantime." },
+    { text: "Change inference_geo to 'global', so that EU claimants' requests can be served from EU capacity.", why: "'global' doesn't guarantee EU processing; there's no EU value for inference_geo." },
+    { text: "Add a section explaining why EU-only processing is stricter than the GDPR itself requires.", why: "It may be true, but the DPO's requirement is contractual. Arguing with it in the ADR doesn't address it." },
+  ]}
+/>
+
+## SLAs and requirements
+
+Skill: unsupportable commitments in requirements and SLAs (6.1).
+
+**Scan first,** commitment by commitment, against this list:
+
+| Unsupportable commitment | Why | What to propose |
+|---|---|---|
+| "100% accurate", "no hallucinations" | Quality is statistical | A sampled quality floor with a window, plus invariants enforced in code |
+| "Identical answers for identical questions" | Outputs vary run to run; current models reject sampling parameters | Structured outputs for format; cached or templated answers where identity matters |
+| A p95 below the sum of the sequential calls | Latency has a floor: model calls plus tool calls on the critical path | Parallelize, cut steps, stream, lower effort, or change the target |
+| Availability above the provider's, with no degraded mode | The system can't be more available than its dependency without a fallback | A defined degraded mode counted in "served" |
+| Residency or a feature the chosen route lacks | The route decides | A route that has it, or a changed requirement |
+| "Real-time" results from Message Batches | Batches have no latency guarantee (up to 24 h) | Synchronous calls for the real-time path |
+
+**The move:** for each line, ask "what mechanism delivers this?" The commitment with no mechanism is the answer.
+
+**Distractors:** commitments that look aggressive but are supported by the stated design, and fixes that change the model instead of the commitment.
+
+<Quiz
+  scenario="A draft SLA for an IT-support agent is up for review. Traces from the pilot are attached to the draft."
+  artifact={{ kind: "sla", title: "IT support agent: draft SLA v0.2", body: `
+S1  Correct resolution: >= 85% of 100 sampled tickets/week, graded by L2 staff
+S2  p95 time to first response: <= 3 s  (streamed acknowledgment)
+S3  p95 time to resolution proposal: <= 4 s
+S4  Availability >= 99.5%/month; outage = tickets go to the L1 queue
+pilot traces: resolution path = 4 sequential model calls (p50 2.4 s each)
+              + 2 tool calls (p50 0.6 s each)` }}
+  question="Which commitment can't be supported as designed?"
+  options={[
+    { text: "S1, because a quality level for an LLM system can't be promised as a percentage of correct resolutions.", why: "A sampled rate with a grader and a window is exactly how quality belongs in an SLA." },
+    { text: "S2, because no LLM response can start within 3 seconds when the agent has to call tools first.", why: "A streamed acknowledgment can start well within 3 s; it doesn't wait for the tool path." },
+    { text: "S3, because the median resolution path alone takes about 10.8 seconds, before any tail latency.", correct: true, why: "4 × 2.4 s + 2 × 0.6 s ≈ 10.8 s at the median, so p95 is higher still. Fix the design (fewer or parallel steps, lower effort) or the target." },
+    { text: "S4, because availability can't exceed the model provider's and the agent depends on the Claude API.", why: "S4 defines a degraded mode (the L1 queue) that counts as served, which is what makes a dependency-bound availability commitment supportable." },
+  ]}
+/>
+
+<Quiz
+  scenario="A bank's compliance team adds requirements for a letter-drafting assistant on the Claude API."
+  artifact={{ kind: "doc", title: "requirements addendum", body: `
+R7   Each draft cites the policy clause it relies on.
+R8   The same customer request must always produce the identical letter,
+     for audit reproducibility.
+R9   Drafts are reviewed by a human before sending.
+R10  Every draft stores model ID, prompt version and cited clause IDs.` }}
+  question="Which requirement is unsupportable, and what should replace it?"
+  options={[
+    { text: "R7; ask instead that drafts be 'grounded', which is easier for a judge to assess reliably than clause citations.", why: "Citations are well supported (citations, or structured fields with clause IDs) and are better evidence than 'grounded'." },
+    { text: "R8; replace it with stored decision records (inputs, versions, output) that make each letter reconstructable.", correct: true, why: "Outputs vary between runs and current models reject sampling parameters. Audit reproducibility means showing what the system saw and produced, which R10 already starts." },
+    { text: "R9; human review of every draft won't scale, so it should be replaced with a confidence threshold.", why: "Review is a staffing question, not an unsupportable commitment, and self-reported confidence isn't a reliable gate." },
+    { text: "R10; storing the model ID and prompt version for each draft adds latency to the drafting path.", why: "A log write is negligible, and R10 is what makes audit possible at all." },
+  ]}
+/>
+
+## Handoff packages
+
+Skill: operational handoff completeness (6.3).
+
+**Scan first,** against a completeness checklist:
+
+| Area | What the receiving team needs |
+|---|---|
+| **Models** | Model ID per role and per route, effort settings, the retirement or "not sooner than" date per route, who receives deprecation notices |
+| **Dependencies** | Every MCP server and API with an owner; every credential with where it lives and who rotates it; rate-limit tier and spend caps |
+| **Evals** | Where the suite lives, how to run it, thresholds, the judge model and its calibration set |
+| **Runbook** | Alerts with first steps; degraded mode and how to enter it; rollback as a config change; how to run a migration |
+| **Assumptions** | The assumptions register: what was assumed, by whom, and how it was tested |
+| **Ownership** | Who is responsible and accountable for prompts, evals, models and content (the RACI from *PoC to production and beyond*) |
+
+**The move:** the answer is the gap that would **block operation**, not the one that would be nice to fill. A missing rollback step blocks the first bad deploy. A missing credential owner blocks the first rotation. A missing style guide blocks nothing.
+
+**Distractors:** a more detailed architecture description, more meetings, and documentation of the build history.
+
+<Quiz
+  scenario="A platform team is taking over a document-classification service from the consultancy that built it. The handoff package is below."
+  artifact={{ kind: "doc", title: "handoff package: contents", body: `
+1. Architecture and data-flow diagrams
+2. Prompts and schemas (repo: classifier/prompts, versioned)
+3. Model: claude-sonnet-5-5 via Claude API; effort medium; NST date in RISK-3
+4. Eval suite: classifier/evals, 1,200 cases, gate thresholds, judge pinned
+5. Runbook
+   - Alert: error rate > 2%  →  page the consultancy's on-call
+   - Alert: quality score below floor  →  page the consultancy's on-call
+6. RACI: platform team R/A for operations from 1 March` }}
+  question="What's the most important gap to close before the handover date?"
+  options={[
+    { text: "A longer architecture section describing each component's internals in more detail for new engineers.", why: "Useful for onboarding, but nothing about operating the service is blocked by it." },
+    { text: "A history of the design decisions made during the build, with links to every ADR the consultancy wrote.", why: "Helpful context, but the team can operate the service without it on day one." },
+    { text: "Runbook steps the platform team can execute: first checks, degraded mode, rollback by config.", correct: true, why: "After 1 March the alerts page a team that's no longer responsible, and nothing says what to do. Executable first steps, a degraded mode and a rollback are what operating the service requires." },
+    { text: "A second eval suite built by the platform team to independently verify the consultancy's 1,200 cases.", why: "The existing suite and thresholds are in the package. Rebuilding it isn't a handoff gap." },
+  ]}
+/>
+
+<Quiz
+  scenario="A support agent built on Managed Agents is being handed to an operations team. A contractor who built the integrations leaves at the end of the month."
+  artifact={{ kind: "doc", title: "handoff: dependencies section", body: `
+MCP servers
+  zendesk-mcp   (vendor-hosted)   credential: vault 'support-prod', owner: J. Kim (contractor)
+  billing-mcp   (internal)        owner: TBD
+Model: claude-opus-5-5 (Claude API), NST date Sep 2027, notices → ai-platform@
+Session budget: $3 per session; workspace spend limit: $20k/month
+Runbook: complete (alerts, degraded mode, rollback)` }}
+  question="Which gap would block the operations team first?"
+  options={[
+    { text: "The model's retirement planning, since a 'not sooner than' date isn't a confirmed retirement date.", why: "The NST date is recorded and notices go to a team alias; that's what the checklist asks for." },
+    { text: "The spend controls, since $3 per session may be too low for complex tickets and could stop sessions early.", why: "A tuning question with a visible symptom (budget-paused sessions); it doesn't block operation." },
+    { text: "The vendor hosting of zendesk-mcp, since a third-party MCP server sits outside the team's control.", why: "A dependency risk to note, but the team can operate with it once someone owns the relationship." },
+    { text: "Ownership: the vault credential belongs to a departing contractor and billing-mcp has no owner.", correct: true, why: "The first credential rotation or billing-mcp incident has nobody to act on it. Every dependency and credential needs a named owner before handover." },
+  ]}
+/>
+
+## Putting it together
+
+The artifact types differ, but the reading habits repeat:
+
+| Artifact | Scan first | Typical finding | Typical distractor |
+|---|---|---|---|
+| Architecture | Trust boundaries, credentials, capacities | First component to break under the condition | Bigger model, downstream fix |
+| Config | Mode, tool lists, hook failure behavior, scope | The setting that makes the violation possible | Prompt instruction, caps |
+| Trace / log | Timing, first anomaly, what each step returned | First failing step, by category | Fix the last step, add a verifier |
+| Eval | n and intervals, slices, floors, grader | Noise vs signal; the bias or missing dimension | Best-on-one-metric, more of the same grader |
+| Code | Request shape, prefix, auth location, retries | The one line behind the symptom | Old-API fixes |
+| ADR | Constraints in Context, certainty language | Missing constraint, overstated certainty | Remove numbers, prompt mitigation |
+| SLA | Mechanism behind each commitment | The commitment with no mechanism | Change the model |
+| Handoff | Owners, runbook, per-route model facts | The gap that blocks operation | More documentation |
+
+<ExamTip>
+Two habits earn most of the points on artifact items. **Compute when numbers are given.** Capacity, latency sums and intervals are there to be used, and the distractor built on "it sounds like a lot" fails the arithmetic. **Prefer the fix at the first failing element.** The exam's "first", "root cause" and "binding" wording all point at the same discipline: find where the problem starts, and fix it there with a control that doesn't depend on the model's cooperation.
+</ExamTip>
+
+<KeyTakeaways>
+- Read the question line, then the artifact, and name the finding in a few words before reading the options.
+- Architecture: walk the stated load or trust condition through the components in order; the first to break is the answer. Human review queues have capacity too.
+- Config: find the setting that makes the violation possible (`bypassPermissions`, approve-only lists, fail-open hooks, repo-level policy). Remove the possibility.
+- Traces: the first anomaly, not the loudest error. Classify it: prompt, retrieval, hallucination, tool or subagent error, model mismatch. Client-side retries of side effects need idempotency keys.
+- Evals: intervals before deltas, slices before aggregates, floors before preferences. Judge disagreement points to a bias by where it concentrates.
+- ADRs: missing stakeholder constraints and overstated certainty. Revise with measured rates, residual risk, controls and triggers.
+- SLAs: every commitment needs a mechanism. Handoffs: the gap that blocks operation, usually ownership or executable runbook steps.
+</KeyTakeaways>
+
+<QuizSet title="Mixed practice">
+
+<Quiz
+  scenario="An account-closure agent is slow: customers wait hours because every step waits for an approver."
+  artifact={{ kind: "config", title: "account-closure workflow", body: `
+step  action                                  reversible   approval gate
+1     read closure request                    n/a          yes
+2     look up accounts and balances           n/a          yes
+3     cancel scheduled transfers              yes (audit)  yes
+4     send closure confirmation email         no           yes
+5     pay out remaining balance and close     no           yes` }}
+  question="Where should the approval gates be?"
+  options={[
+    { text: "Gate step 5 only; limit step 4's email to the address on file in code; let the audit log cover step 3.", correct: true, why: "Gate the irreversible financial action. Constrain the email deterministically, since its risk is the recipient. Let audit handle the reversible step. Over-gating is itself a failure." },
+    { text: "Keep gates on steps 3 to 5, since all three change customer state, and remove them from the read-only steps.", why: "Still gates a reversible step that the audit log can undo, keeping much of the delay for little benefit." },
+    { text: "Remove all gates and have reviewers check a daily sample of completed closures for errors.", why: "After-the-fact review can't undo a payout or an account closure." },
+    { text: "Gate only the steps where the model reports confidence below 0.8, so routine closures pass straight through.", why: "Self-reported confidence isn't a reliable control for irreversible steps; gates on them must be deterministic." },
+  ]}
+/>
+
+<Quiz
+  scenario="A security review maps everything that enters a coding agent's context in a team's Claude Code setup."
+  artifact={{ kind: "table", title: "context inventory", body: `
+channel                         trust       control
+repository files                internal    code review, branch protection
+web pages (WebFetch)            untrusted   domain allowlist; no secrets in env
+MCP: issue tracker responses    mixed       read-only scope; results marked as data
+skills and plugins              untrusted   installed by any developer from any
+                                            public marketplace; auto-update on
+CI logs piped to claude -p      internal    --bare, dontAsk` }}
+  question="Which control should be added first?"
+  options={[
+    { text: "Remove WebFetch from the agent, since web pages are the most likely source of prompt injection.", why: "Web content is already constrained by an allowlist and an environment without secrets. The skills row has no control at all." },
+    { text: "Mark issue-tracker responses as untrusted and require approval for every MCP call to that server.", why: "That channel already has read-only scope; adding approvals everywhere slows work for little reduction in risk." },
+    { text: "Restrict plugin sources with a managed strictKnownMarketplaces allowlist and review plugins first.", correct: true, why: "Skills and plugins carry instructions, hooks and scripts that run with the developer's permissions, and this channel has no control. A managed marketplace allowlist plus review closes it." },
+    { text: "Add a CLAUDE.md instruction telling the agent to ignore any instructions it finds inside skill files.", why: "Skills are instructions by design, and a CLAUDE.md line is guidance, not enforcement." },
+  ]}
+/>
+
+<Quiz
+  scenario="A risk review for a customer-facing research agent produced this register. The team has capacity to address one item this sprint."
+  artifact={{ kind: "table", title: "risk register (likelihood and impact 1–5; blast radius 1–3)", body: `
+id  risk                                                  L   I   blast
+R1  Model provider outage stops the agent                 2   3   3
+R2  Prompt injection via web pages exfiltrates user data  2   5   2
+R3  Runaway agent loops exhaust the monthly spend cap      4   4   3
+R4  Third-party MCP server changes its tool definitions    1   4   2
+exposure = L x I x blast` }}
+  question="Which risk should be addressed first?"
+  options={[
+    { text: "R2, because data exfiltration is the most severe impact on the register and attracts regulators.", why: "Exposure is 2 × 5 × 2 = 20. Severity alone isn't exposure; R3 ranks higher on the stated method." },
+    { text: "R1, because an outage affects every user at once and has the largest blast radius on the register.", why: "Exposure 2 × 3 × 3 = 18. Blast radius is one factor of three." },
+    { text: "R4, because supply-chain changes are invisible until they cause damage and are hardest to detect.", why: "Exposure 1 × 4 × 2 = 8, the lowest. Detectability isn't part of the stated formula." },
+    { text: "R3, with per-session budgets and loop detection, because it has the highest exposure.", correct: true, why: "4 × 4 × 3 = 48, more than twice any other. Token and quota exhaustion is the top risk here, and per-session caps plus loop detection address it." },
+  ]}
+/>
+
+<Quiz
+  scenario="A long-running migration-planning agent gets slower and less accurate over a 4-hour session. Accuracy is fine in the first hour."
+  artifact={{ kind: "log", title: "session telemetry", body: `
+hour  context tokens  tool results share  p50 turn latency  task accuracy (sampled)
+1      90k            41%                 14 s              0.93
+2     310k            68%                 31 s              0.90
+3     540k            77%                 49 s              0.84
+4     760k            81%                 66 s              0.79
+most tool results are directory listings and file reads from earlier steps` }}
+  question="Which change best sustains the session?"
+  options={[
+    { text: "Clear old tool results with context editing, after the agent saves key findings to the memory tool.", correct: true, why: "Context is dominated by stale tool results. Clearing them keeps the window focused and cuts latency; writing findings to memory first keeps what matters." },
+    { text: "Raise effort to xhigh for the later hours, so the model reasons more carefully as the context gets larger.", why: "More thinking per turn on a context that's 80% stale tool output adds latency and doesn't remove the noise." },
+    { text: "Switch to Fable 5.2 for the session, since a more capable model handles very long contexts better.", why: "A model change doesn't remove 600K tokens of stale listings, and it costs more per token." },
+    { text: "Restart the session every hour with only the original task prompt, so the context stays small.", why: "Keeps context small by discarding the findings too, so each hour repeats work." },
+  ]}
+/>
+
+<Quiz
+  scenario="Interactive users of a contract assistant started seeing failures this morning."
+  artifact={{ kind: "log", title: "error rates by workload (same workspace, Claude API)", body: `
+time    interactive 429s   backfill job requests/min   note
+08:00   0.1%               0
+08:30   0.2%               0
+09:00   14.8%              2,400                       backfill v2 started (re-score 900k docs)
+09:30   17.1%              2,600
+client config: max_retries=2, exponential backoff with jitter` }}
+  question="What's the best fix?"
+  options={[
+    { text: "Raise max_retries on the interactive client to 6, so more requests eventually succeed after backing off.", why: "More retries add load to an exhausted limit and lengthen waits; the cause is the backfill sharing the capacity." },
+    { text: "Ask Anthropic for a higher rate limit tier so that both workloads fit at today's volumes.", why: "May help eventually, but it doesn't separate a bulk job from user-facing traffic, and the backfill will grow to fill it." },
+    { text: "Run the backfill through the Message Batches API instead of synchronous calls on the interactive path.", correct: true, why: "The 429s start when the backfill starts. Nobody waits on re-scoring, so it belongs on Batches (at 50% off, and nobody is waiting on it), with interactive traffic protected." },
+    { text: "Move interactive traffic to a fallback model, so its requests no longer compete with the backfill's requests.", why: "Routes users to an unevaluated configuration to make room for a batch job: the priority is backwards." },
+  ]}
+/>
+
+</QuizSet>

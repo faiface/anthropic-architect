@@ -1,6 +1,10 @@
 Architecture reviews that end with "let's take this offline" are a communication failure, not a technical one. The options were presented as a tour of technology, the risks were vague, nobody could see what it would cost to change course later, and so nobody felt safe deciding. The project then stalls for weeks while the same questions get asked in different meetings.
 
-This lesson is about the architect's other output: not the system, but the **decisions and documents that let other people approve, build, secure, fund and run it**. It covers blueprint objectives 6.2 (communicating architectural decisions and trade-offs) and 6.4 (documenting architectures and providing implementation guidance), plus the light go-to-market role a partner architect plays. The running example continues from *Discovery & requirements*: an assistant that investigates accounts-payable (AP) invoice exceptions and drafts resolutions, while clerks keep every posting decision.
+This lesson is about the architect's other output: not the system, but the **decisions and documents that let other people approve, build, secure, fund and run it**. It covers the exam's Architecture Decision Records skill and the documentation side of Operational Handoff Completeness, plus the light go-to-market role a partner architect plays. The running example continues from *Discovery & requirements*: an assistant that investigates accounts-payable (AP) invoice exceptions and drafts resolutions, while clerks keep every posting decision.
+
+<Callout type="exam" title="Exam weight">
+D6 is **7%** of the v1.1 exam (about 4 of 60 scored items), down from 14%, and it tests three artifact-review skills. **Exam-core here:** *Architecture decision records* (both examples), *Answering "is it accurate?"* (stating residual risk without overstating certainty) and *Implementation guidance and handoff*. The rest (options tables, audience tailoring, the documentation set, the outcome document, the partner role) is for real practice. Skim it on an exam pass.
+</Callout>
 
 <Callout type="mental">
 **One architecture, many projections.** The system is the same for everyone. Each audience needs a different view of it, cut along the dimensions they're accountable for: the sponsor sees outcomes, cost and risk; security sees data flows and controls; engineers see components and contracts. And every decision you bring to any of them has the same shape: **options, each costed in money, risk and effort to undo, with a recommendation and the evidence that would change it.**
@@ -80,7 +84,7 @@ Every executive asks it. The wrong answer is a model metric. The right answer tr
   </Option>
 </Compare>
 
-The good answer has four parts: **the test (real cases, how many)**, **rates by kind of outcome**, **the consequence of each kind of error and what contains it**, and **how it will keep being measured**. It also never claims perfection. A non-deterministic system has an error rate, and a sponsor who learns that in a meeting from you trusts you more than one who learns it from an incident.
+The good answer has four parts: **the test (real cases, how many)**, **rates by kind of outcome**, **the consequence of each kind of error and what contains it**, and **how it will keep being measured**. It also never claims perfection. A non-deterministic system has an error rate, and a sponsor who learns that in a meeting from you trusts you more than one who learns it from an incident. ADRs need the same discipline: a measured rate with its sample size, never "the model will" (see the second ADR example below).
 
 ### Delivering bad news
 
@@ -221,6 +225,75 @@ ERP (code), so promoting that type later needs no model change.
 
 Three features make this a good ADR. The **options carry cost, risk and reversibility**, so the record shows the trade-off, not just the outcome. The **consequences include the downsides**, which is where honesty earns trust. And the **revisit triggers are measurable**, which tells operations what to monitor and tells the sponsor exactly how the scope will grow: by evidence.
 
+### When an ADR fails a stakeholder constraint
+
+Eight weeks into the pilot, ADR-0007's first trigger fires for price variances. The team drafts the follow-up:
+
+```markdown title="docs/adr/0009-auto-post-price-variances.md (draft)"
+# ADR-0009: Auto-post price variances within tolerance
+
+Status: Proposed · Deciders: CFO, Head of AP, architect
+Supersedes: ADR-0007 (price-variance type)
+
+## Context
+Pilot: 98.6% of price-variance recommendations accepted without edit over
+2,140 cases. Claude now handles this type reliably.
+
+## Decision
+Auto-post price variances within the 2% tolerance, without clerk review.
+
+## Consequences
++ Removes ~2,200 clerk reviews per month.
++ The model identifies these cases correctly, so no wrong postings are expected.
+```
+
+Internal Audit rejects it. ADR-0007 met the internal control ("every posting has a human approver") with the clerk, and this draft removes the clerk without saying what replaces them. The draft also **overstates certainty about model behavior**. Acceptance-without-edit measures how often clerks agreed, which automation bias inflates, not how often the model was right. And the weekly audit found 3 wrong postings, so "no wrong postings are expected" is false.
+
+```markdown title="docs/adr/0009-auto-post-price-variances.md (revised)"
+# ADR-0009: Auto-post price variances within tolerance, sampled before payment
+
+Status: Proposed · Deciders: CFO, Head of Internal Audit, Head of AP, architect
+Supersedes: ADR-0007 (price-variance type only)
+
+## Context
+Pilot: 2,140 price-variance cases. The weekly audit found 3 wrong postings
+(0.14%, 95% CI 0.03–0.41%); all 3 were duplicate invoices classified as
+price variances. Constraint (Internal Audit): every posting has an
+accountable approver, and errors are correctable before the payment run.
+
+## Decision
+1. Code blocks auto-post when the invoice matches an existing one on
+   supplier and invoice number or amount. This closes the observed failure.
+2. The AP controller approves the auto-post rule and is approver of record
+   for postings under it.
+3. Auto-postings stay reversible until the payment run. A clerk reviews a
+   5% random sample, plus every posting over EUR 10,000, before each run.
+
+## Residual risk
+No other failure type was seen in 2,140 cases. That bounds the remaining
+rate at about 0.14% (95% upper bound), so up to ~3 wrong postings a month
+at ~2,200 cases. The pre-payment sample catches some; the rest are
+recovered by credit note. Pilot rates may not hold for new suppliers or
+after a model or prompt change.
+
+## Revisit triggers
+- Audited wrong-posting rate above 0.5% over any 4 weeks → revert this
+  type to recommend-only (feature flag, same day).
+- Model or prompt change → auto-post paused until the eval gate passes.
+```
+
+| Draft | Revision |
+|---|---|
+| The constraint isn't mentioned | Named in Context, met in Decision (approver of record, reversible until payment) |
+| "Handles this type reliably" | A measured rate with its sample size and interval |
+| The observed failure is ignored | A deterministic duplicate check closes it |
+| "No wrong postings are expected" | A bounded residual rate, its consequence, and how it's recovered |
+| No way back | A measurable revert trigger and a same-day rollback |
+
+<ExamTip>
+v1.1's ADR skill gives you a draft ADR and a stakeholder constraint it misses, and asks for the best revision. The right revision **names the constraint, shows how the decision meets it, and states the residual risk as a measured rate with its limits** ("0.14% over 2,140 cases; may not hold after a model change"). Distractors: stronger assurance language ("the model is highly reliable"); removing the risk section so the ADR reads cleaner; deferring the decision until the error rate is zero; or adding a prompt instruction where the constraint needs a control.
+</ExamTip>
+
 ## An outcome document for a non-technical sponsor
 
 The sponsor doesn't need the architecture. They need to know whether the money is producing the outcome they promised their boss, and what decisions they need to make. An outcome document is short, written in business language, and has the same structure every time so changes jump out:
@@ -309,9 +382,13 @@ Questions about stalled reviews or handoffs usually point to a **missing artifac
 
 ## The partner and go-to-market role
 
+Not on the v1.1 exam, which dropped go-to-market content. Kept for partner architects doing the job.
+
+<Deep title="Beyond the exam: demos, objections and joint scoping">
+
 Architects at partner firms also help win and shape the work: demos, technical objections, and scoping. The same principles apply. Be concrete, be honest about limits, and tie everything to the customer's outcome.
 
-### Scenario-based demos
+#### Scenario-based demos
 
 A demo builds belief, and belief built on a staged happy path collapses at the first real case. Build demos around the customer's own scenario:
 
@@ -326,7 +403,7 @@ A demo builds belief, and belief built on a staged happy path collapses at the f
 
 Showing failure is the counterintuitive part. It's what makes the success credible, it sets the right expectation (a checked assistant, not an oracle), and it demonstrates that the design handles errors, which is what the security and risk people in the room actually care about.
 
-### Handling technical objections
+#### Handling technical objections
 
 Objections are usually a real concern in technical clothing. Answer the concern with evidence and design, not reassurance:
 
@@ -339,16 +416,18 @@ Objections are usually a real concern in technical clothing. Answer the concern 
 | "It'll replace my team." | Job security, change resistance | Be honest about what changes. Show the decomposition: humans keep accountable decisions; the time goes to work currently backlogged. Involve users in the pilot and the feedback loop |
 | "AI isn't accurate enough for us." | Unclear quality bar | Agree on the bar first (from the current process's own error rate), then test against it on their data |
 
-### Joint scoping with Anthropic
+#### Joint scoping with Anthropic
 
 Partner architects don't scope large engagements alone. Through the Claude Partner Network, Anthropic provides **dedicated Applied AI engineers to partners working on live customer deals** and **technical architects to help scope more complex implementations**. In practice, you bring discovery output (the use case, volumes, constraints, assumptions and the proposed architecture), and the joint session sharpens it: whether the pattern fits, what platform features and routes apply, which risks are known from similar deployments. The engagement mechanics vary and change, so check current details through the partner program rather than relying on a fixed process. The architect's job is to arrive with a scoped, measurable proposal so that time is spent on hard questions, not on rediscovering the basics.
+
+</Deep>
 
 <KeyTakeaways>
 - One architecture, many projections: sponsors see outcomes, cost and risk; security sees data flows and controls; engineers see components and contracts; operations sees failure modes and runbooks.
 - Present decisions as a few options compared on cost, risk and reversibility, with a recommendation, a revisit trigger, a decision owner and a date. Decide reversible choices fast; review irreversible ones carefully.
 - Answer "is it accurate?" with eval and pilot results in business terms: rates by kind of outcome, the consequence of each error and what contains it, and ongoing measurement.
 - Keep a small documentation set, each artifact with one audience and owner: context diagram, data-flow diagram with trust boundaries, component responsibilities (including what each never does), prompt and model inventory, eval plan, ADRs, runbooks, outcome document.
-- ADRs for LLM systems need measurable revisit triggers, because models, prices and features change.
+- ADRs for LLM systems need measurable revisit triggers, because models, prices and features change. A good ADR names the stakeholder constraint it must meet and states residual risk as a measured rate with its limits, never as certainty about model behavior.
 - The sponsor's outcome document leads with the bottom line and the decision needed, compares every metric with a baseline and target, and reports problems plainly.
 - Handoff guidance states non-negotiables with reasons, component and output contracts, pinned models and prompts, the eval harness, and acceptance criteria.
 - In go-to-market work, demo the customer's scenario with realistic data and an honest failure case, answer objections with design and evidence, and arrive at joint scoping with Anthropic already scoped.
@@ -375,6 +454,18 @@ Partner architects don't scope large engagements alone. Through the Claude Partn
     { text: "Escalate to the executive sponsor, who can ask the security team to expedite the review.", why: "Pressure doesn't answer the questions and damages the relationship with the people who must approve." },
     { text: "Send the full 70-page architecture document, which already answers every one of their questions in detail.", why: "The answers may be in there, but reviewers have to dig. A targeted artifact for this audience works better." },
     { text: "Switch to a model provider whose security documentation the bank has already approved.", why: "A drastic change that doesn't address the bank's questions about your own system's data flows." },
+  ]}
+/>
+
+<Quiz
+  scenario="Legal reviews a draft ADR for a contract-analysis pipeline and refuses to sign it."
+  artifact={{ kind: "adr", title: "ADR-0012 (draft, excerpt)", body: "ADR-0012: Move clause extraction from claude-opus-5-5 to claude-haiku-5-5\n\nContext: Extraction is the largest line in the monthly bill.\n  Constraint (Legal): recall on indemnity clauses must stay >= 97%.\nDecision: Switch the extraction step to claude-haiku-5-5.\nConsequences:\n  + Lower cost per contract.\n  Quality: Haiku 5.5 performs comparably; impact expected to be negligible." }}
+  question="Which revision best addresses Legal's objection?"
+  options={[
+    { text: "Add that Haiku 5.5 is a highly capable model and that Anthropic recommends it for extraction work.", why: "This makes the certainty claim louder without evidence. Legal's constraint is a measured recall floor, and a general claim about the model doesn't show it's met." },
+    { text: "Remove the quality line, since Legal isn't a decider on a cost decision and the line only invites debate.", why: "Hiding the trade-off doesn't remove the constraint. An ADR that omits the risk a stakeholder named fails the review it's meant to pass." },
+    { text: "Add a system-prompt instruction never to miss indemnity clauses, and record that in Consequences.", why: "An instruction isn't evidence that recall stays above 97%. The ADR still asserts quality without measuring it." },
+    { text: "Report indemnity recall for both models on the eval set with sample sizes, and add a revert trigger.", correct: true, why: "It answers the stated constraint with a measurement, makes the residual risk explicit, and says what happens if production recall drops below the floor." },
   ]}
 />
 

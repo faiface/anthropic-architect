@@ -449,3 +449,11 @@ code, pre, kbd { font-family: var(--font-mono); }
 .review .quiz-options { margin-top: 10px; }
 .select-n { font-weight: 500; color: var(--accent); font-size: 0.9em; }
 .quiz-letter.square { border-radius: 5px; }
+
+/* Artifacts (exhibits in exam-style questions) */
+.artifact { margin: 12px 0 14px; border: 1px solid var(--border-strong); border-radius: 10px; overflow: hidden; background: var(--code-bg); }
+.artifact figcaption { display: flex; gap: 10px; align-items: center; padding: 6px 12px; border-bottom: 1px solid var(--border); font-size: 13px; }
+.artifact-kind { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--accent); background: var(--accent-soft); padding: 1px 8px; border-radius: 99px; }
+.artifact-title { color: var(--fg-muted); font-family: var(--font-mono); font-size: 12.5px; }
+.artifact pre { margin: 0; padding: 12px 14px; font-size: 13px; line-height: 1.55; overflow-x: auto; white-space: pre; }
+.unscored-note { font-size: 13.5px; color: var(--fg-muted); }

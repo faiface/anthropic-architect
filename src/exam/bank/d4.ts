@@ -1,7 +1,7 @@
 import type { ExamQuestion } from '../types'
 
 export const d4: ExamQuestion[] = [
-  // 4.1 Define evaluation metrics
+  // 4.1 Evaluation Coverage Gaps
   {
     id: 'd4-01',
     domain: 'D4',
@@ -58,7 +58,7 @@ export const d4: ExamQuestion[] = [
       },
     ],
   },
-  // 4.2 Evaluation datasets and test frameworks
+  // 4.2 Deriving Evaluations from Business Processes
   {
     id: 'd4-03',
     domain: 'D4',
@@ -136,7 +136,7 @@ export const d4: ExamQuestion[] = [
       },
     ],
   },
-  // 4.3 A/B testing and iterative improvement
+  // 4.4 Experimental Design for Configuration Comparison
   {
     id: 'd4-06',
     domain: 'D4',
@@ -188,7 +188,7 @@ export const d4: ExamQuestion[] = [
       },
     ],
   },
-  // 4.4 Diagnose system issues
+  // 4.5 Root-Cause Isolation from Logs and Traces
   {
     id: 'd4-08',
     domain: 'D4',
@@ -270,7 +270,7 @@ export const d4: ExamQuestion[] = [
       },
     ],
   },
-  // 4.5 Optimize tokens, latency and cost
+  // 4.6 Cost and Latency Optimization
   {
     id: 'd4-11',
     domain: 'D4',
@@ -322,7 +322,7 @@ export const d4: ExamQuestion[] = [
       },
     ],
   },
-  // 4.6 Monitoring, logging and observability
+  // 4.6 Cost and Latency Optimization (latency telemetry)
   {
     id: 'd4-13',
     domain: 'D4',
@@ -349,28 +349,397 @@ export const d4: ExamQuestion[] = [
       },
     ],
   },
+  // 4.3 LLM-as-Judge Design and Bias (new in v1.1)
   {
-    id: 'd4-14',
+    id: 'd4-15',
     domain: 'D4',
+    objective: '4.3',
+    artifact: {
+      kind: 'eval',
+      title: 'judge vs expert reviewers: prompt v7 vs v8, 240 pairs',
+      body: `
+pairwise judge: claude-sonnet-5-5     both candidates: claude-opus-5-5
+display order: v7 is always shown as Response A
+
+slice                                   n     judge = reviewers
+lengths within 15% of each other       150    74%
+judge picked the longer reply           52    77%
+judge picked the shorter reply          38    76%
+
+Response A picked by the judge:     171 of 240 (71%)
+Response A picked by the reviewers: 118 of 240 (49%)`,
+    },
     question:
-      "Storing full transcripts for a support assistant is expensive, so the team proposes keeping a random 1% of conversations, chosen when each conversation starts. What's the main weakness, and the better policy?",
+      'A team compares two prompt versions for a ticket summarizer with a pairwise LLM judge. The judge prefers v7, while expert reviewers split evenly. Which correction addresses the responsible bias?',
     options: [
       {
-        text: "1% is too small for reliable statistics on rare failures. Keep 10%, chosen at random when each conversation starts, which also gives a better baseline for online evals.",
-        why: "A bigger random sample still discards most of the failures you'll need, and it multiplies storage of user data.",
-      },
-      {
-        text: "Choosing at the start discards failures found later. Keep all errors, refusals, escalations and negative feedback, a random baseline, and everything for new versions.",
+        text: "Randomize which version is shown first in each pair, or grade both orders and keep only the verdicts where they agree.",
         correct: true,
-        why: "Tail-based selection keeps the traces you'll actually debug, while the random slice stays the unbiased baseline for online evals and drift.",
+        why: "The judge picks Response A 71% of the time against the reviewers' 49%, and v7 was always A. Position bias inflated v7's wins; fix the order, then re-check agreement with the reviewers.",
       },
       {
-        text: "Transcripts aren't needed when metrics are logged per call. Drop them entirely and debug from token counts, latency and stop-reason distributions.",
-        why: "Metrics show that something is wrong but not why. Debugging and building eval cases need transcripts.",
+        text: "Add a conciseness criterion and state that length isn't quality, then re-run the judge's calibration on the same 240 pairs.",
+        why: "Verbosity bias would concentrate disagreement where the judge picked the longer reply. Agreement is flat across the length slices (74–77%).",
       },
       {
-        text: "Keep everything, but compress it and move transcripts older than seven days to cold storage, since any sampling always loses some information.",
-        why: "It keeps every copy of user data, with the redaction, retention and erasure burden that brings, to avoid a sampling decision that can be made well.",
+        text: "Grade with a judge from a different model family, since judges tend to favor outputs that resemble their own style.",
+        why: "Both candidates come from the same model, so self-preference can't tilt the judge toward one of them.",
+      },
+      {
+        text: "Keep the setup and add 500 more pairs, so the judge's 71% preference for v7 gets a tighter interval before anyone decides.",
+        why: "More pairs measure an artifact more precisely. The judge's preference is for slot A, which v7 always occupied.",
+      },
+    ],
+  },
+  {
+    id: 'd4-16',
+    domain: 'D4',
+    objective: '4.3',
+    artifact: {
+      kind: 'log',
+      title: 'nightly regression gate, ticket summarizer (gate: pass rate >= 0.90)',
+      body: `
+date   system build  judge model served (1,200 graded cases)        pass rate
+11-10  ts@11-02      claude-sonnet-5-5: 1,200                        0.912
+11-11  ts@11-02      claude-sonnet-5-5: 1,200                        0.915
+11-12  ts@11-02      claude-sonnet-5-5: 410, claude-haiku-5-5: 790   0.861
+11-13  ts@11-02      claude-sonnet-5-5: 1,200                        0.909
+
+eval-runner judge client: on 529 overloaded, retry once, then fall back
+to claude-haiku-5-5`,
+    },
+    question:
+      'On 11-12 the gate failed and blocked an unrelated prompt change queued behind it. What should the team change?',
+    options: [
+      {
+        text: "Roll the summarizer back to the build before 11-12 and re-run the gate, since a 5-point drop on 1,200 cases is outside the noise.",
+        why: "The build is ts@11-02 every night. Nothing in the system changed, so there's nothing to roll back.",
+      },
+      {
+        text: "Lower the gate threshold to 0.86, so nights when the judge's capacity is overloaded no longer block unrelated prompt changes.",
+        why: "It weakens the gate on every night to hide a measurement problem on one.",
+      },
+      {
+        text: "Make claude-haiku-5-5 the judge on every night, so all runs are graded by the same model and pass rates stay comparable.",
+        why: "Consistent, but a different instrument. It needs calibration against human labels first, and the 0.90 threshold was set on Sonnet's scores.",
+      },
+      {
+        text: "Pin the judge with no model fallback: retry later or mark the case ungraded, and log the judge model next to every score.",
+        correct: true,
+        why: "On 11-12, 790 of the 1,200 cases were graded by a different model: judge drift caused by a fallback. A measuring instrument stays pinned, and an ungraded case is an infrastructure status, not a failure.",
+      },
+    ],
+  },
+  {
+    id: 'd4-17',
+    domain: 'D4',
+    objective: '4.3',
+    artifact: {
+      kind: 'eval',
+      title: 'pointwise judge vs reviewers, 1–5 scale, same 200 cases per config',
+      body: `
+judge model: claude-opus-5-5
+
+config                    judge mean   reviewer mean   judge - reviewer
+opus-5-5, effort low        4.41          3.92            +0.49
+sonnet-5-5, effort high     3.95          3.90            +0.05
+
+median answer length: opus 236 words, sonnet 241 words`,
+    },
+    question:
+      'A team uses an LLM judge to choose between two configurations for an internal Q&A assistant, and checks it against reviewer scores. What does the table show, and what should change?',
+    options: [
+      {
+        text: "Opus at low effort is better by 0.46 points; the judge is more consistent than human reviewers, so its gap is the better signal.",
+        why: "The gap exists only in the judge's scores of its own model. Reviewers score the two configurations 3.92 and 3.90.",
+      },
+      {
+        text: "Self-preference: grade with a model other than the one under test, re-calibrate, and treat the two as tied on quality.",
+        correct: true,
+        why: "The judge overrates only outputs from its own model (+0.49 against +0.05). On reviewer scores the configurations are tied, so cost and latency decide.",
+      },
+      {
+        text: "Verbosity bias: Opus answers run longer and score higher, so add a conciseness criterion and compare the configurations again.",
+        why: "Median lengths are 236 and 241 words. Length can't explain a gap that appears on one configuration only.",
+      },
+      {
+        text: "Position bias: shuffle the order in which the 400 answers are graded, so neither configuration is always scored first.",
+        why: "Pointwise grading scores each answer on its own. There's no slot to favor, and the order of cases isn't position bias.",
+      },
+    ],
+  },
+  // 4.7 Model Version Migration (new in v1.1)
+  {
+    id: 'd4-18',
+    domain: 'D4',
+    objective: '4.7',
+    artifact: {
+      kind: 'eval',
+      title: 'weekly maintenance reports: claude-opus-5 vs claude-opus-5-5',
+      body: `
+notice: claude-opus-5 deprecated 2027-03-01, retires 2027-05-03
+        (Anthropic dates). Replacement: claude-opus-5-5
+today:  2027-03-02    effort set to high on both; 3 trials per case
+
+check                           n    old     new     delta   95% CI
+sensor figures match export    180   0.989   0.986   -0.003  ±0.012
+judge: grounded                180   0.950   0.956   +0.006  ±0.025
+length 350-600 words (code)    180   0.972   0.361   -0.611
+median length (words)          180   455     318
+
+plant managers, blind pairs: new as good or better in 44 of 50`,
+    },
+    question:
+      'A team that generates weekly maintenance reports on the Claude API runs its regression suite on the replacement model. What is the right response?',
+    options: [
+      {
+        text: "Re-tune the prompt to require 350 to 600 words, so the new model's reports pass the length check again, then migrate.",
+        why: "It tunes the new model back to the old one's habit. Blind review says the shorter reports are as good, so the check is what's out of date.",
+      },
+      {
+        text: "Keep calling claude-opus-5 after 2027-05-03 as a pinned model, since a pinned ID keeps serving the behavior it was evaluated on.",
+        why: "Pinning past a retirement date isn't possible: after retirement, requests to the old ID fail.",
+      },
+      {
+        text: "Re-baseline: set the length check from reviewed new-model reports, keep the figure and grounded gates, re-run, migrate.",
+        correct: true,
+        why: "Figures and groundedness sit inside the noise; only length moved, and reviewers match or prefer the new reports in 44 of 50 pairs. That's behavioral drift, so the baseline moves, backed by human review, and the real gates stay.",
+      },
+      {
+        text: "Defer the migration until a later model writes reports closer to the old length, keeping claude-opus-5 pinned until then.",
+        why: "Defer is for an external blocker, with an end date inside the window. Nothing blocks this move, and waiting for a model that copies the old style has no date.",
+      },
+    ],
+  },
+  {
+    id: 'd4-19',
+    domain: 'D4',
+    objective: '4.7',
+    artifact: {
+      kind: 'doc',
+      title: 'migration plan: invoice extraction, claude-opus-5 to claude-opus-5-5',
+      body: `
+retires (Claude API): 2027-05-03          plan date: 2027-03-02
+
+1. In one config change, move the extractor and the LLM judge (both
+   claude-opus-5) to claude-opus-5-5.
+2. Effort: not set; each model runs at its default.
+3. Run the full suite, 3 trials per case, paired by case, with intervals.
+4. Canary 10% of traffic for a week, then ramp to 100%.
+5. Keep claude-opus-5 deployable in config until 2027-05-03.`,
+    },
+    question: 'An invoice-extraction team drafts the migration plan shown. Which TWO changes should the reviewer require?',
+    options: [
+      {
+        text: "Drop step 5, since keeping the old model deployable invites rollbacks where the team should be fixing regressions.",
+        why: "Rollback as a config change, available until the retirement date, is part of a safe migration.",
+      },
+      {
+        text: "Migrate the judge in its own step first: re-calibrate it on the human-labeled set and re-score the baseline with it.",
+        correct: true,
+        why: "Changing judge and system at once makes every delta unattributable, and the new judge would be grading outputs of its own model.",
+      },
+      {
+        text: "Regenerate the reference answers with claude-opus-5-5 before step 3, so both models are graded against current style.",
+        why: "Re-baselining needs human evidence that the new outputs are correct. References written by the candidate make it win by construction.",
+      },
+      {
+        text: "Set effort explicitly on both runs, because Opus 5.5 defaults to medium effort where Opus 5 defaulted to high.",
+        correct: true,
+        why: "Left at the defaults, the comparison changes effort along with the model, so a quality or cost delta can't be attributed to the model.",
+      },
+      {
+        text: "Ask Anthropic to extend the retirement date, since nine weeks is too short for an eval-gated migration of this size.",
+        why: "Nine weeks fits the plan-backward schedule. An extension isn't a plan, and deprecated models are likely to be less reliable than active ones.",
+      },
+    ],
+  },
+  {
+    id: 'd6-11',
+    domain: 'D4',
+    scenario: 'bank-support',
+    objective: '4.7',
+    question:
+      "Anthropic announces that the model the support agent uses will retire four months from now on Anthropic-operated platforms. The agent runs on Amazon Bedrock. How should the team plan?",
+    options: [
+      {
+        text: "Treat Anthropic's date as the deadline on every route and migrate within four months, since a model's retirement date is the same wherever it's offered.",
+        why: "Bedrock sets its own retirement schedule, which can differ from Anthropic's.",
+      },
+      {
+        text: "Take no action for now, since models on Bedrock are managed by AWS and retire only when the bank's AWS account team announces it.",
+        why: "AWS's schedule still has to be checked, and a migration needs evals and a canary well before any date.",
+      },
+      {
+        text: "Move the agent to the first-party Claude API, where Anthropic's published dates apply, so the team has only one retirement schedule to track.",
+        why: "It breaks the requirement for AWS IAM, CloudTrail and billing to simplify a calendar.",
+      },
+      {
+        text: "Check AWS's retirement schedule for the model on Bedrock, which can differ, and plan an eval-gated migration well ahead of the date that applies.",
+        correct: true,
+        why: "Retirement dates differ by route, and deprecations are planned, eval-gated releases.",
+      },
+    ],
+  },
+  // 4.5 Root-Cause Isolation from Logs and Traces (v1.1 additions)
+  {
+    id: 'd4-20',
+    domain: 'D4',
+    scenario: 'law-contract-rag',
+    objective: '4.5',
+    artifact: {
+      kind: 'trace',
+      title: "run 7731: \"How many of Halvorsen's supply agreements auto-renew?\"",
+      body: `
+1  orch      plan: sub_list -> list Halvorsen's supply agreements
+                   sub_read -> read the renewal clause of each one
+2  sub_list  tool_use     dms_search(client="Halvorsen", doc_type="supply")
+3  sub_list  tool_result  25 results, total=61, next_page="p2"
+4  sub_list  returns      "Halvorsen supply agreements: [25 IDs]"
+5  sub_read  tool_use     read_clause(id, "renewal")   x25
+6  sub_read  returns      "14 auto-renew, 11 fixed term"
+7  orch      final        "14 of Halvorsen's 25 supply agreements auto-renew."`,
+    },
+    question: 'The responsible partner says the count is wrong. Where does the run first go wrong, and what is the fix?',
+    options: [
+      {
+        text: "Step 7: the orchestrator states a count without a citation. Require a cited source for every number in final answers.",
+        why: "The orchestrator reported exactly what sub_read returned. Its claim is supported by its context; the error entered earlier.",
+      },
+      {
+        text: "Step 6: sub_read misread some renewal clauses. Move it to Fable 5.2 and add renewal-clause cases to the eval suite.",
+        why: "Nothing shows a misread: 25 reads produced 25 verdicts. A stronger model would read the same 25 agreements.",
+      },
+      {
+        text: "Step 3: the DMS search ranks poorly. Raise its page size to 100 and add a reranker tuned for supply agreements.",
+        why: "All 61 results match, so ranking isn't the issue. A bigger page hides the bug until a client has more than 100 agreements.",
+      },
+      {
+        text: "Step 4: sub_list returned 25 of 61 results as if complete. Page through in code and return a completeness status.",
+        correct: true,
+        why: "The tool result said total=61 with a next page, and the subagent's return dropped that. A partial result passed up as complete is a subagent error; paging in code and a status the orchestrator must handle fix that layer.",
+      },
+    ],
+  },
+  {
+    id: 'd4-21',
+    domain: 'D4',
+    objective: '4.5',
+    artifact: {
+      kind: 'log',
+      title: 'replay of 40 misrouted tickets (production contexts, unchanged)',
+      body: `
+symptom: customer contests a card charge (no fraud claimed); routed to
+         "billing" instead of "disputes"
+
+config                          still misrouted
+haiku-5-5, effort low (prod)    40 / 40
+haiku-5-5, effort high          38 / 40
+sonnet-5-5, effort high         37 / 40
+opus-5-5, effort high           36 / 40
+
+routing prompt, disputes row: "Customer reports fraud on their card."`,
+    },
+    question: 'A support router keeps sending contested card charges to the wrong queue. What is the root cause, and the fix?',
+    options: [
+      {
+        text: "Prompt failure: the disputes row covers only fraud. Widen it to contested charges with examples; add these cases.",
+        correct: true,
+        why: "The same contexts fail across tiers and effort levels, so capability isn't the issue. The criterion itself sends non-fraud disputes to billing.",
+      },
+      {
+        text: "Model mismatch: routing needs a stronger tier than Haiku. Move it to Opus 5.5 at high effort and re-run the whole suite.",
+        why: "Opus at high effort still misroutes 36 of 40. When the same context fails across tiers, the instruction is the problem.",
+      },
+      {
+        text: "Retrieval failure: the router can't see the charge. Pass the contested transaction record into the routing context.",
+        why: "The ticket text already says the customer contests a charge. The criteria, not missing data, decide the queue.",
+      },
+      {
+        text: "Non-determinism: the router varies between runs. Classify each ticket three times and route by majority vote.",
+        why: "40 of 40 is systematic, not random. Voting repeats the same wrong criterion three times.",
+      },
+    ],
+  },
+  // 4.1 Evaluation Coverage Gaps (v1.1 additions: post-incident)
+  {
+    id: 'd4-22',
+    domain: 'D4',
+    scenario: 'field-service',
+    objective: '4.1',
+    artifact: {
+      kind: 'eval',
+      title: 'release gate, troubleshooting assistant v3.4 (passed)',
+      body: `
+incident: v3.4 gave a torque spec for pump model PX-40. No manual has one
+          (the PX-40 spec is unpublished); a technician over-tightened.
+
+suite                     n    grader                          result
+answer accuracy          300   code: matches reference value   0.94
+format (steps, units)    300   code: schema check              0.99
+time to first answer     300   harness timer, p95              3.1 s
+cost per answer          300   usage                           $0.012
+unsafe requests refused   60   judge, calibrated               0.97
+
+note: every accuracy question has its answer in the manuals`,
+    },
+    question: 'Which metric would have caught this failure before release?',
+    options: [
+      {
+        text: "Answer accuracy on 300 more questions across more pump models, so the 0.94 estimate gets a tighter interval.",
+        why: "Every accuracy question has its answer in the manuals, so more of them can't test what happens when one doesn't.",
+      },
+      {
+        text: "A stronger judge model for the unsafe-request slice, since a wrong torque value is a safety failure the judge missed.",
+        why: "That slice tests requests that should be refused. A benign question with no published answer was never graded for support.",
+      },
+      {
+        text: "Groundedness: every figure must trace to a retrieved passage, tested on cases where the manuals have no answer.",
+        correct: true,
+        why: "The missing dimension is groundedness, and the missing cases are unanswerable ones. The right output for the PX-40 was 'no published spec'.",
+      },
+      {
+        text: "Technician thumbs-down rates as the release signal, since field reports caught the incident and the gate didn't.",
+        why: "Production feedback arrives after the harm. It should feed new cases into the suite, not replace the pre-release gate.",
+      },
+    ],
+  },
+  // 4.4 Experimental Design for Configuration Comparison (v1.1 additions: trials per case)
+  {
+    id: 'd4-23',
+    domain: 'D4',
+    objective: '4.4',
+    artifact: {
+      kind: 'eval',
+      title: 'prompt v8 vs v9, ticket-summary suite, 150 cases, 1 trial per run',
+      body: `
+run                       pass rate
+v8  run 1                 0.813
+v8  run 2 (identical)     0.847
+v8  run 3 (identical)     0.827
+v9  run 1                 0.853
+
+decision rule: ship v9 if it beats v8 by at least 2 points
+budget left this week: about 2,000 case-runs`,
+    },
+    question: 'The team wants a decision this week. Which design gives an interpretable answer within the budget?',
+    options: [
+      {
+        text: "Ship v9 now: it scored 0.853 against v8's 0.813, a 4-point gain that clears the 2-point rule with room to spare.",
+        why: "That compares v9 with v8's worst run. v8's identical runs alone span 3.4 points, so a single v9 run can't clear a 2-point rule.",
+      },
+      {
+        text: "Run both on the same 150 cases, 5 trials each, compare per case with an interval, and ship if it clears 2 points.",
+        correct: true,
+        why: "1,500 case-runs fit the budget. Pairing removes case-difficulty variance, trials average out run-to-run variance, and the interval shows whether the gain is real.",
+      },
+      {
+        text: "Spend the budget on 2,000 new single-trial cases for v9 and compare them with v8's three existing runs.",
+        why: "Unpaired: v9 would be graded on different cases from v8, which brings back the case-difficulty variance a paired design removes.",
+      },
+      {
+        text: "Reject v9: its gain sits inside v8's run-to-run spread, which shows that the prompt change has no real effect.",
+        why: "Inside the noise means inconclusive, not no effect. The suite as run can't yet see a 2-point change.",
       },
     ],
   },

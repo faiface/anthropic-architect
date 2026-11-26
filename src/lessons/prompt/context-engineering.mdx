@@ -272,6 +272,32 @@ Anthropic's post offers a compact heuristic: compaction for long conversational 
 It's tempting to trim old turns yourself: replace a bulky tool result with a one-line summary, delete a reminder you injected last turn. On current models with **preserved thinking**, Claude's earlier thinking blocks are bound to the exact conversation that produced them, and a client-side edit to earlier turns invalidates every later thinking block. On some models (Fable 5.2 on every account) the API then rejects the request. Client-side edits also restart the prompt cache from the edit point. Treat `messages` as **append-only**: size tool results correctly *before* they enter the history, and use the server-side mechanisms (context editing, compaction) to remove things later. Those don't count as edits.
 </Callout>
 
+### Planning a long-running session
+
+The exam's Reasoning Effort and Context Lifecycle skill asks for both decisions at once: how much effort each part of a session gets, and which lifecycle mechanism keeps the context healthy, so a long-running agent stays within its latency and accuracy requirements for the whole session. Plan them together, because they interact through the cache and through latency.
+
+A worked budget for an overnight agent that migrates 300 files to a new logging library in about four hours. An orchestrator on Opus 5.5 holds the plan. The harness drives it **one module per user turn** ("Next: migrate `billing/`"), which gives clean points to change settings.
+
+| Phase | Effort | Context mechanism | Why |
+|---|---|---|---|
+| Inventory and plan (first ~15 min) | `high` at session start | Plan written to the memory tool | The plan steers four hours of work; mistakes here compound |
+| Reading and analyzing each module | Subagents on a cheaper model at `low` | A fresh context each; returns a ~1–2K-token summary | Reading-heavy work stays out of the orchestrator's window |
+| Routine edits | `medium` via a per-message effort change | Context editing: clear old tool results above ~120K, keep the last few, exclude `get_plan` | Most turns are easy. Clearing in large batches limits cache writes |
+| A module whose tests keep failing | `high` for that module, then back to `medium` | Same | Spend effort where measured accuracy needs it |
+| End of each module | — | Progress written to memory, then on-demand compaction if the history still grows | Memory holds exact state; compaction runs at a boundary you choose |
+
+Five rules come out of this table:
+
+- **Change effort without resetting the cache.** Changing top-level `effort` between requests restarts the prompt cache. A per-message effort change (beta `mid-conversation-output-config-2026-07-01`) is a `role: "system"` message with empty `content` and an `output_config` that keeps the cached prefix. A change placed after a turn of only tool results waits for the next user turn with new input, which is one more reason to drive long runs turn by turn.
+- **Orchestrator and subagents get different effort.** The orchestrator plans and synthesizes, so it earns higher effort. Narrow subagent tasks usually do well at `low` on a cheaper model. Measure it: at low effort, long runs can stop early or skip verification.
+- **Compaction costs latency.** The summarization pass is a real model call, and the turn that triggers it waits for it. The threshold form fires whenever input crosses the trigger, sometimes mid-task. The on-demand form lets you run it at module boundaries, where nobody is waiting.
+- **Write to memory before you clear.** Context editing warns Claude as the clearing threshold approaches. The system prompt should tell it to save what matters (decisions, open issues, file status) to memory then, not to rely on the summary.
+- **Budget for the whole session.** Estimate turns × tokens per turn at each effort level, and check the total against the session's cost and wall-clock limits. A task budget (beta) tells Claude how many tokens it has left, so it paces itself instead of being cut off.
+
+<ExamTip>
+Expect a session description (length, latency target, where accuracy matters) and a choice of configuration. The winning answer raises effort **only where the scenario shows accuracy is at risk**, keeps routine turns and subagents at lower effort, clears stale tool results before reaching for compaction, and keeps exact state in memory or a case-facts block. Distractors: `max` effort for the whole session (latency and cost blow up), compaction alone for a session that must keep exact values, a top-level effort change every few turns (each one restarts the cache), and a larger context window instead of a lifecycle plan.
+</ExamTip>
+
 ## Message threads: a transport optimization, not memory
 
 A newer beta, **message threads** (`message-threads-2026-08-12`), lets the API hold a conversation for a short time so that each later request sends only the new messages instead of the whole history. That keeps request payloads small and time to first token steadier in long loops.
@@ -323,6 +349,7 @@ The general lesson for architects: **make the history append-only in your own co
 - Within a session: context editing clears stale tool results; compaction summarizes. Append the full `response.content` so compaction blocks survive.
 - Keep exact, critical facts in a structured case-facts block outside the summarized history. Use the memory tool for state that must survive across sessions, with storage you secure.
 - Sub-agents isolate exploration and return condensed results. Treat history as append-only on current models and let server-side features do the pruning.
+- Plan long sessions as effort plus lifecycle: higher effort only where accuracy is at risk, lower for routine turns and subagents, per-message effort changes to keep the cache, context editing before compaction, compaction at boundaries you choose, and exact state in memory.
 </KeyTakeaways>
 
 <QuizSet>

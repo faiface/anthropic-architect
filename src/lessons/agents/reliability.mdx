@@ -1,6 +1,6 @@
 A proof of concept fails politely: you rerun the cell and it works. Production fails in several ways at once, at 2 a.m., under load. The API returns 429s because a backfill job started. A tool times out halfway through issuing a refund, and the agent calls it again. A safety classifier declines a benign request, and the code reads `content[0]` from an empty response. An MCP server goes down and every agent run burns its whole budget retrying. None of these are exotic. They are what happens when a probabilistic, rate-limited, remote dependency meets real traffic.
 
-This lesson is the reliability toolkit for Claude-based systems: classify the failure, then apply the matching pattern. It's also where the exam's accuracy-latency trade-off questions (objective 3.3) live, because reliability and speed are bought from the same budget.
+This lesson is the reliability toolkit for Claude-based systems: classify the failure, then apply the matching pattern. It's where the exam's Production Reliability Controls skill lives (rate-limit handling, retry and backoff, idempotency for side-effecting tools, fallback routing), usually tested from an error trace or throughput data. It also holds the accuracy-latency trade-offs behind Relieving the Binding Performance Constraint, because reliability and speed are bought from the same budget.
 
 <Callout type="mental">
 **Treat every model call as a remote, rate-limited, nondeterministic dependency, and every tool call as one too.** That makes the whole distributed-systems toolkit apply (timeouts, retries with backoff, idempotency, circuit breakers, bulkheads, load shedding), with two additions specific to LLMs: failures that arrive as a **successful HTTP 200** (refusals, truncation, wrong answers), and an agent loop that will happily **retry things on its own**.
@@ -81,6 +81,25 @@ The design points generalize:
 - **Distinguish "failed" from "unknown".** A timeout on a write means you don't know whether it happened. Say so, and give the agent a read-only status check to call first.
 - **Never blindly retry a non-idempotent tool.** If a tool can't be made idempotent (an email send through a provider without dedupe), retry only after checking state, or require approval.
 
+### When the retry is invisible to the model
+
+Model-driven retries are only one source of duplicates. A **client wrapper** around the tool's backend call retries too, and the model never sees it. Read the trace for the layer that repeated the effect:
+
+```text title="expense agent, run 7713"
+14:02:07.112  tool_use     pay_expense(claim=EXP-2291, amount=412.50)     id=toolu_01
+14:02:07.115  client       POST /payments  attempt=1
+14:02:17.116  client       timeout after 10.0s     (provider log: PMT-88 created 14:02:16.9)
+14:02:18.240  client       POST /payments  attempt=2  backoff=1.1s
+14:02:19.051  client       201 Created  payment=PMT-91
+14:02:19.053  tool_result  {"status": "paid", "payment_id": "PMT-91"}     id=toolu_01
+```
+
+One `tool_use`, one `tool_result`, two payments. The model behaved correctly. The wrapper retried after a timeout on a write that had already executed. The fix sits at the tool–provider boundary: generate **one idempotency key per logical payment** (from the claim ID, before the first attempt) and send it on every attempt, so the provider returns the original result on a repeat.
+
+<ExamTip>
+This is the v1.1 guide's sample question for Production Reliability Controls: an expense agent's payments tool, wrapped in a client that retries with exponential backoff, double-pays employees, and each duplicate traces to a client-side timeout after the payment executed. The answer is an **idempotency key per payment**. Why the others fail: **longer timeouts or fewer retries** only make the race rarer; **batch processing** doesn't fit a synchronous side effect and doesn't remove duplication; a **prompt instruction** isn't an enforceable guard, and the model never sees a retry that happens in the wrapper. Generalize it: when a trace shows a duplicate effect, find the layer that retried, and fix it where the effect happens, not where the decision was made.
+</ExamTip>
+
 ## Timeouts at every layer
 
 A missing timeout turns a slow dependency into a hung agent, and a hung agent holds a worker, a connection and possibly a rate-limit slot. Set one at each layer, each shorter than the one above it:
@@ -94,9 +113,9 @@ A missing timeout turns a slow dependency into a hung agent, and a hung agent ho
 
 For read-only calls with a long latency tail, a **hedged request** (start a second identical call at a deadline, keep whichever finishes first) can cut p99, at the cost of paying for the second attempt on every task that reaches the deadline. Hedge only operations that are safe to run twice.
 
-## Fallbacks: a ladder, not a switch
+## Fallback routing: a ladder, not a switch
 
-When the primary path fails after retries, the system should degrade gracefully, one step at a time:
+When the primary path fails after retries, **fallback routing** sends the request down a pre-decided, pre-evaluated alternative path. The system should degrade gracefully, one step at a time:
 
 <Diagram
   caption="A fallback ladder. Each rung trades some quality or freshness for availability; the last rung is a human, not silence."
@@ -268,8 +287,8 @@ Agents add failure modes that request-response systems don't have, because they'
 <KeyTakeaways>
 - Classify before you react: transport errors get retried, request bugs never, model-level failures arrive as HTTP 200 and need `stop_reason` handling, semantic failures need evals and review, dependency failures need timeouts and breakers.
 - The SDK already retries 408, 409, 429, 5xx and connection errors. Tune `max_retries` and `timeout` per path, add jitter and a retry budget, and retry at one layer only.
-- Agents retry tools by themselves, so side-effecting tools need idempotency keys from trusted context, and a timeout on a write must report "unknown", not "failed".
-- Fallbacks form a ladder: retry, fallback model (evaluated, cache-cold), server-side refusal fallbacks (`fallbacks: "default"`, beta), degraded mode, then a human.
+- Agents retry tools by themselves, and client wrappers retry where the model can't see it. Side-effecting tools need one idempotency key per logical operation, from trusted context, sent on every attempt. A timeout on a write must report "unknown", not "failed".
+- Fallback routing is a ladder: retry, fallback model (evaluated, cache-cold), server-side refusal fallbacks (`fallbacks: "default"`, beta), degraded mode, then a human.
 - Circuit breakers fail fast per dependency, bulkheads (separate queues and workspaces) keep batch from starving interactive traffic, and load shedding drops the lowest priority first.
 - Rate limits are RPM, ITPM and OTPM per model on a token bucket. Cache reads don't count toward ITPM, `max_tokens` doesn't count toward OTPM, and sharp growth trips ramp limits.
 - Match the tier to who's waiting: Batches (50% off, up to 24 hours, no SLA) for latency-tolerant work, real-time for users, fast mode only where seconds are worth the price. Priority Tier is legacy.
@@ -330,6 +349,26 @@ Agents add failure modes that request-response systems don't have, because they'
     { text: "Switch to Claude Haiku 5.5 for everything, since it's the fastest model in the family.", why: "Unmeasured: it may fail the quality bar or take more turns, which can make the task slower, not faster." },
     { text: "Add a verification agent so the lower-latency answers are checked and stay accurate.", why: "Adds a sequential step, so latency goes up, before you've shown any accuracy problem." },
     { text: "Raise the SLA to 70 seconds, since for research work quality matters more than speed.", why: "Possibly a valid business outcome, but only after presenting measured options. Leading with it skips the cheap levers." },
+  ]}
+/>
+
+<Quiz
+  artifact={{ kind: "log", title: "enrichment worker during a 10-minute overload", body: `09:14:02  queue    deliver enrich-7731 (delivery 1 of 3)
+09:14:02  sdk      POST /v1/messages -> 529 overloaded   (auto-retry 1 of 2)
+09:14:03  sdk      POST /v1/messages -> 529 overloaded   (auto-retry 2 of 2)
+09:14:05  sdk      POST /v1/messages -> 529 overloaded   raise OverloadedError
+09:14:05  wrapper  catch OverloadedError -> retry 1 of 2
+          ... the same three SDK attempts, twice more ...
+09:14:11  wrapper  give up -> nack
+09:14:41  queue    deliver enrich-7731 (delivery 2 of 3)
+          ...
+summary   1 message -> 27 API requests; job input rate unchanged` }}
+  question="What is the best fix for this pattern?"
+  options={[
+    { text: "Raise the SDK's max_retries so each message is more likely to succeed on its first delivery.", why: "More attempts per layer multiplies the 27 further and deepens the overload. Persistence doesn't create capacity." },
+    { text: "Let one layer own retries, with jitter and a retry budget, and set the other two to zero.", correct: true, why: "Three layers each retrying three times turn one failure into 27 requests: a retry storm. One owner with backoff, jitter and a budget keeps the retries without the multiplication." },
+    { text: "Remove retries at every layer so overload errors surface immediately to the on-call engineer.", why: "Background work should retry transient errors. The problem is stacking, not retrying." },
+    { text: "Add queue consumers so the backlog of redelivered messages drains faster after the overload.", why: "More consumers send more requests into an overloaded service. It adds load at the worst moment." },
   ]}
 />
 

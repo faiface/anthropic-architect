@@ -1,4 +1,4 @@
-Every Claude system is some arrangement of calls to the Messages API. The architectural question is **who decides what happens next**: your code, or the model. A support bot that classifies a ticket and then runs one of three fixed procedures is controlled by code. A coding agent that reads files, runs tests and decides what to try next is controlled by the model. Both are useful. Choosing wrongly in either direction is one of the most common and expensive mistakes in AI system design, and blueprint objective 1.3 tests it directly.
+Every Claude system is some arrangement of calls to the Messages API. The architectural question is **who decides what happens next**: your code, or the model. A support bot that classifies a ticket and then runs one of three fixed procedures is controlled by code. A coding agent that reads files, runs tests and decides what to try next is controlled by the model. Both are useful. Choosing wrongly in either direction is one of the most common and expensive mistakes in AI system design, and the exam's Architectural Pattern Selection skill tests it directly. That skill names four patterns (workflow, agentic, augmented LLM and **Skills-based**) and asks you to justify the delegation boundary each one sets.
 
 This lesson follows the taxonomy from Anthropic's engineering post "Building effective agents": the **augmented LLM** as the building block, five **workflow** patterns in which code controls the flow, and **agents**, in which the model does. For each pattern you'll see its shape, a code sketch, when it fits, what it costs, and how it fails.
 
@@ -366,6 +366,34 @@ Four questions, and if any answer is "no", step back to a simpler pattern:
 
 Anthropic recommends **extensive testing in sandboxed environments** with appropriate guardrails before trusting an agent with real autonomy. The post's three principles for implementation apply to every agent you build: **keep the design simple**, **make the agent's planning steps transparent**, and **invest in the agent-computer interface** (tool documentation and testing). The post's team reported spending more time optimizing tools than the overall prompt. One example: the model made mistakes with relative file paths after changing directory, so they required absolute paths, a "poka-yoke" change that makes the mistake impossible rather than discouraged.
 
+## The Skills-based pattern: a general agent plus a packaged procedure
+
+Between a bespoke workflow and an open-ended agent sits a pattern the exam names explicitly: a **general-purpose agent that loads a packaged procedure as a Skill** when the task matches it. A Skill author writes the procedure once (steps, conventions, reference files, scripts), it's reviewed like code, and any host that supports Skills runs it: Claude Code, the Agent SDK, Managed Agents, or the API with the code execution tool. *Prompt caching, modular prompts & Skills* covers the mechanics (progressive disclosure, descriptions as triggers). The architectural question here is different: when should a procedure live in a Skill instead of in your code or in an agent's system prompt?
+
+What the pattern buys:
+- **Reuse across hosts and teams.** One chargeback Skill serves the support agent, an analyst in Claude Code and a nightly batch agent. A bespoke workflow serves one application.
+- **Governance by review.** The procedure is a versioned artifact in a repo or plugin. Changes go through review and evals, and production pins a version.
+- **A narrower risk profile than an open agent.** The agent still chooses its actions, but it does so inside a written procedure, with scripts for the fragile steps and the host's tool permissions around it.
+
+What it doesn't buy is a guaranteed step order. The model reads the Skill and follows it, and it can still skip a step. If a step must always happen, keep it in code, or enforce it in the tool or a hook (the create-vendor tool refuses without a screening result).
+
+### The delegation boundary each pattern sets
+
+Every pattern draws a line between what your code fixes, what the model decides, and, for Skills, what the Skill author decided in advance. Exam items ask you to justify that line.
+
+| Pattern | Code fixes | Skill author fixes | Model decides | Invariants enforced by |
+|---|---|---|---|---|
+| Augmented LLM (single call) | Retrieval, inputs, use of the output | — | The content of one response | Code around the call |
+| Workflow | Steps, order, gates | — | The language work inside each step | Gates between steps |
+| Skills-based | Host, tools, permissions, pinned Skill version | Procedure, scripts, references | When to load the Skill and how to apply it to this case | Tool scoping, hooks, validation scripts |
+| Agent | Tools, caps, approvals | — | Which actions, in what order, and when it's done | Tool scoping, hooks, approval gates |
+
+Choose Skills-based when **reuse and governance** dominate: the same procedure is needed in several hosts, its owners aren't the application team (finance ops, vendor risk), it changes often, and the risk profile wants more structure than an open agent. Choose a workflow when step order is an invariant or the volume is high and the path is fixed. Choose an agent when there's no procedure to write down.
+
+<ExamTip>
+In pattern-selection items, look for the constraint that names reuse or governance: "used by three teams in different tools", "compliance must approve changes to the procedure", "the procedure changes monthly". That points to a Skill. Common distractors: paste the procedure into each system prompt (copies drift, no single review point), build a workflow per host (triple maintenance), or let an autonomous agent "work out the procedure" (no governance at all). If the scenario says a step must never be skipped, the Skill alone isn't enough. Pair it with a deterministic check in the tool or a hook.
+</ExamTip>
+
 ## Combining patterns
 
 The patterns are building blocks, not exclusive choices. Real systems nest them:
@@ -400,7 +428,9 @@ flowchart TD
   S[New task] --> Q1{"Can one augmented call do it well?"}
   Q1 -->|yes| P0["Single augmented call"]
   Q1 -->|no| Q2{"Are the steps known in advance?"}
-  Q2 -->|yes| Q3{"What shape?"}
+  Q2 -->|yes| QR{"Reused across hosts or teams, owned outside the app?"}
+  QR -->|yes| PS["Skills-based: general agent + Skill"]
+  QR -->|no| Q3{"What shape?"}
   Q3 -->|"fixed sequence"| P1[Prompt chaining]
   Q3 -->|"distinct inputs"| P2[Routing]
   Q3 -->|"independent parts"| P3[Parallelization]
@@ -433,6 +463,7 @@ Frameworks (the post mentions the Claude Agent SDK among others) make the standa
 - Parallelization: sectioning for independent subtasks, voting for confidence. It buys latency or quality, never savings; voters must not be correlated.
 - Orchestrator-workers: the model plans the subtasks at runtime, and code caps the fan-out. Workers need complete briefs because they don't share context.
 - Evaluator-optimizer: needs explicit criteria, structured verdicts, deterministic checks where possible and a round cap.
+- Skills-based: a general agent loads a reviewed, versioned procedure on demand. It wins on reuse and governance, but step order isn't guaranteed, so enforce invariants in tools or hooks.
 - Agents: tools in a loop with environment feedback. Use them only when complexity, value, viability and cost of error all check out, with iteration caps, sandboxing and approvals on irreversible actions.
 </KeyTakeaways>
 
@@ -479,6 +510,17 @@ Frameworks (the post mentions the Claude Agent SDK among others) make the standa
     { text: "Build the Haiku router as proposed, since it adds only one cheap classification call.", why: "It adds latency, a new failure mode (misrouting) and maintenance, before the cheap fix has been tried." },
     { text: "Switch the agent to the most capable model, which tells similar tools apart better.", why: "A bigger model may help a little, but it doesn't fix the ambiguous tool interface, and it raises cost on every request." },
     { text: "Add 'IMPORTANT: use the refund tool for refunds' to the system prompt.", why: "Emphasis is a weak patch. The tool descriptions are where the model decides between tools." },
+  ]}
+/>
+
+<Quiz
+  artifact={{ kind: "table", title: "Vendor onboarding: requirements", body: `R1  Used by AP clerks in Claude Code, the procurement support agent and a nightly batch agent\nR2  The procedure is owned by the vendor-risk team (not engineering) and changes monthly\nR3  Every change to the procedure needs vendor-risk sign-off\nR4  Sanctions screening must run before any vendor record is created` }}
+  question="Which architecture best meets these requirements?"
+  options={[
+    { text: "A workflow per host, each coding the procedure with its own tests and release cycle.", why: "Three implementations to keep in sync with a monthly change, and the owning team (R2) can't maintain code. Reuse is the binding constraint." },
+    { text: "The procedure pasted into each host's system prompt, with screening marked as mandatory.", why: "Copies drift and there's no single artifact to sign off (R3). A prompt instruction doesn't enforce R4." },
+    { text: "A versioned Skill owned by vendor-risk; the create-vendor tool enforces screening.", correct: true, why: "One reviewed artifact serves every host (R1–R3). The invariant (R4) is enforced deterministically in the tool, because a Skill alone can't guarantee step order." },
+    { text: "An autonomous agent with the vendor tools that works out the onboarding steps per vendor.", why: "No written procedure means nothing to review or sign off (R3), and nothing guarantees screening runs first (R4)." },
   ]}
 />
 

@@ -1,6 +1,6 @@
 "Add RAG" has become the default answer to "Claude needs our data". But the previous lesson built one specific kind of retrieval: chunk prose, embed it, search by similarity. That's the right tool for policy manuals and wikis. It's the wrong tool for "how many orders shipped late last month?", for "is SKU 88-1204 in stock in Rotterdam?", and for "where do we validate the JWT audience?" A vector store will return twenty plausible-looking chunks for each of those questions, and Claude will write a confident answer from them. It will be wrong, or stale, or both.
 
-Blueprint objective 3.6 asks you to **match the retrieval strategy to the shape of the data and the pattern of the query.** This lesson gives you a way to make that choice and the techniques for each branch: structured queries, live lookups, agentic search, query transformation, and grounding that users can check.
+The exam's Retrieval Architecture Selection skill asks you to **match the retrieval approach to the shape of the data and the pattern of the query**, and, when you index, to specify the contextual-retrieval and fallback configuration. *RAG pipelines: chunking & indexing* covers contextual retrieval. This lesson gives you a way to make that choice and the techniques for each branch: structured queries, live lookups, agentic search, query transformation, and grounding that users can check.
 
 <Callout type="mental">
 **For each question, ask what a competent human expert would use to answer it, and give Claude that.** An analyst answers "how many" with SQL, not by skimming documents. An ops engineer checks stock in the inventory system, not in last night's export. A developer greps the codebase. A policy specialist searches the handbook. Retrieval strategy is choosing the right query language for the data, then exposing it to Claude as a tool or a pipeline step.
@@ -227,6 +227,40 @@ A common hybrid: run the single-shot pipeline first and include its results in t
 "A Q&A assistant over a large, fast-changing codebase gives outdated or vague answers from its embedding index" → **agentic search** (grep, glob, file reads, symbol lookup), as Claude Code does. "Questions require chaining facts across documents" → **iterative/agentic retrieval**. "High-volume FAQ lookups with a tight latency SLA" → a **single-shot pipeline**, not an agent.
 </ExamTip>
 
+### Retrieval fallback: when the search comes back weak
+
+Every retrieval path eventually returns nothing useful: zero hits, or five chunks that are only loosely related. Without a configured next step, the model fills the gap from training knowledge, and the answer looks as grounded as any other. Decide the fallback in the design.
+
+**Detect weak retrieval with a signal you calibrate.** Useful signals: no results; a top reranker score below a threshold; low, flat scores with no clear winner; results only from out-of-scope sources. Set the threshold on your retrieval eval set, by looking at the scores of relevant versus irrelevant results. Raw similarity scores aren't comparable across embedding models, so re-calibrate whenever the embedding model or reranker changes.
+
+**Then climb a short ladder**, cheapest step first:
+
+```yaml title="retrieval.yaml (illustrative)"
+retrieval:
+  primary: {method: hybrid, k: 50, rerank_top: 5}
+  accept_if: {top_rerank_score_gte: 0.42}        # calibrated on the eval set for this reranker
+  fallbacks:
+    - {action: rewrite_query, variants: 3}        # cheap model; same filters
+    - {action: lexical_only, when: has_identifier} # SKUs, error codes, clause numbers
+    - {action: agentic_search, max_tool_calls: 6}  # research route only; the FAQ route skips it
+  on_exhausted: abstain                           # "not found in the sources I searched", plus what was searched
+  never_relax: [acl_filter, tenant_id]
+  log: [stage_reached, top_score, abstained]
+```
+
+| Step | Fixes | Watch for |
+|---|---|---|
+| Widen the query (rewrite, multi-query, drop non-security filters) | Vocabulary mismatch, over-narrow filters | Never relax permission or tenant filters to get a hit |
+| Switch method (lexical or hybrid) | Exact identifiers that dense search blurs | Usually cheap if hybrid is already in place |
+| Agentic search | Multi-hop questions, phrasing the first query missed | Latency and cost; only on routes whose SLA allows it |
+| Abstain | Questions the corpus can't answer | Say what was searched; route to a human or a content backlog |
+
+**Log the fallback rate per stage.** A rising rate is an early signal of a stale index, a content gap or a broken embedding job, often before answer-quality metrics move. Track answer quality on the fallback paths separately, since those are your hardest questions.
+
+<ExamTip>
+"When retrieval finds nothing relevant, the assistant answers from general knowledge" → a **score threshold plus a fallback ladder that ends in abstention**. Distractors: raise top-k to 50 (more noise, same gap), a bigger model (it fabricates more fluently), or "answer only from the context" in the prompt alone, which helps but gives the system no signal to act on. An option that relaxes permission filters to find something is always wrong.
+</ExamTip>
+
 ## Long context, retrieval, or live query?
 
 | Factor | Favors long context (with caching) | Favors indexed retrieval | Favors a live query |
@@ -296,6 +330,7 @@ The copilot is an augmented LLM with four tools, each with a precise description
 - Typed query tools with fixed SQL are safer and more accurate than free text-to-SQL. When you do allow text-to-SQL, the database role, views, RLS and timeouts are the controls.
 - Match the query pattern too: lookups suit one-shot retrieval; multi-hop and synthesis suit agentic retrieval; follow-ups need query rewriting.
 - Agentic retrieval improves recall on hard questions at the cost of latency, cost and variance. Code Q&A is its strongest case.
+- Configure retrieval fallback: a calibrated score threshold, then widen the query, switch method, search agentically where the SLA allows, and abstain. Never relax permission filters, and log the fallback rate.
 - Make grounding visible with citations, an explicit answer-only-from-sources policy, uncited-answer checks and provenance for live data.
 - Enforce permissions in every retrieval path, with identity taken from the session, never from model-filled arguments.
 </KeyTakeaways>

@@ -1,5 +1,6 @@
 import { createContext, useContext, useMemo, useState, type ReactNode } from 'react'
 import { progress, useProgress } from '../../course/progress'
+import { Artifact, type ArtifactData } from '../Artifact'
 
 export const LessonContext = createContext<string>('unknown')
 
@@ -20,7 +21,7 @@ function hash(s: string) {
  * Single-answer multiple choice check. Use `scenario` for exam-style context.
  * Options are shown in the given order — vary the position of the correct one.
  */
-export function Quiz({ question, scenario, options, id }: { question: string; scenario?: string; options: QuizOption[]; id?: string }) {
+export function Quiz({ question, scenario, artifact, options, id }: { question: string; scenario?: string; artifact?: ArtifactData; options: QuizOption[]; id?: string }) {
   const lesson = useContext(LessonContext)
   const key = `${lesson}:${id ?? hash(question)}`
   const p = useProgress()
@@ -42,6 +43,7 @@ export function Quiz({ question, scenario, options, id }: { question: string; sc
         )}
       </div>
       {scenario && <div className="quiz-scenario">{scenario}</div>}
+      {artifact && <Artifact artifact={artifact} />}
       <div className="quiz-q">{question}</div>
       <div className="quiz-options">
         {options.map((o, i) => {

@@ -153,15 +153,31 @@ How to pick them, per Anthropic's guidance:
 A classic scenario: an agent escalates inconsistently, sending angry-but-routine tickets to humans while missing quiet but serious ones. The right fix is **explicit escalation criteria plus a few contrasting examples** around the boundary. Distractors include "ask the model to rate its confidence and escalate below 0.7" (self-reported confidence is poorly calibrated), "tell it to use its best judgment", "add IMPORTANT in capitals", and "train a separate classifier" (over-engineering before fixing the cheap root cause).
 </ExamTip>
 
-## Reasoning: chain-of-thought then and now
+## Reasoning: prompted reasoning vs native thinking
 
-Classic **chain-of-thought** prompting asked the model to "think step by step" or reason inside `<thinking>` tags before answering. It worked because reasoning tokens give the model more computation and a scratch space before it commits to an answer.
+Classic **chain-of-thought** prompting (the exam guide now calls it **prompted reasoning**) asked the model to "think step by step" or reason inside `<thinking>` tags before answering. It worked because reasoning tokens give the model more computation and a scratch space before it commits to an answer.
 
 On current models, that capability is built in. **Adaptive thinking** generates reasoning before the answer when the task warrants it, and **effort** controls how much. So:
 
 - **Drop "think step by step" and scratchpad-tag scaffolds** on current models. They're redundant at best. Control depth with effort, not prose.
 - **You can still guide thinking** where it helps, for example: "After receiving tool results, reflect on their quality and decide the best next step before acting."
 - **For a hard problem at low effort**, raising effort beats asking for more thinking in the prompt.
+
+### Choosing the technique from the failure
+
+The exam's Prompting Technique Selection skill gives you an observed failure and asks for the technique that fixes it without paying for tokens you don't need. Structured output is on that list too:
+
+| Observed failure | Technique | Why not the alternatives |
+|---|---|---|
+| Simple, well-specified task already passes evals | **Zero-shot** | Examples and thinking add tokens with nothing to fix |
+| Inconsistent calls near a boundary, or an unusual tone or format that's hard to describe | **Few-shot**: contrasting examples plus explicit criteria | More instructions describe the boundary; examples show it |
+| Wrong answers on multi-step problems (math, planning, debugging) | **Native thinking** at higher effort | "Think step by step" in the prompt is redundant on current models; effort is the dial |
+| Reviewers or code must check why a decision was made | **Prompted reasoning** as a structured decision with evidence fields | Internal thinking isn't an audit trail, and asking for it verbatim risks a `reasoning_extraction` refusal |
+| Content is right, but the format drifts: missing fields, invalid JSON, extra prose | **Structured outputs** (`output_config.format`, or `strict: true` on tools) | The schema is enforced at decoding. More format instructions or examples only lower the drift rate |
+
+<ExamTip>
+"Format drift → structured outputs, not more instructions." When the stem says the content is correct but downstream parsing fails a few percent of the time, the answer is schema enforcement. Distractors: capitalized format rules, more few-shot examples, a retry-on-parse-error loop as the primary fix, or a bigger model.
+</ExamTip>
 
 ### When you need visible reasoning
 

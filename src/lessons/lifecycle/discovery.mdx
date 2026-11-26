@@ -1,6 +1,10 @@
 Most failed AI projects were decided in the first two weeks, long before anyone wrote a prompt. Someone said "we want an AI agent for finance", nobody asked how many invoices actually go wrong or who would be accountable when the agent paid the wrong supplier, and six months later a polished demo sat on a shelf because it solved a problem nobody could put a number on.
 
-Discovery is where the architect prevents that. Its output is not a slide that says "AI opportunity". It is a short list of concrete facts: one narrow use case, the volumes and costs of today's process, the data you can actually reach, the constraints that rule options out, a cost estimate, measurable success criteria, and, above all, **a written list of assumptions** that the business case depends on. This lesson covers blueprint objective 6.1 and the discovery half of 1.1. *From business problem to architecture* takes the output of discovery and turns it into a design. This lesson is about getting a good output in the first place.
+Discovery is where the architect prevents that. Its output is not a slide that says "AI opportunity". It is a short list of concrete facts: one narrow use case, the volumes and costs of today's process, the data you can actually reach, the constraints that rule options out, a cost estimate, measurable success criteria, and, above all, **a written list of assumptions** that the business case depends on. Discovery feeds two exam skills: spotting unsupportable commitments in requirements and SLAs, and deciding which work goes to Claude and which stays with humans. *From business problem to architecture* takes the output of discovery and turns it into a design. This lesson is about getting a good output in the first place.
+
+<Callout type="exam" title="Exam weight">
+D6 is **7%** of the v1.1 exam (about 4 of 60 scored items), and structured discovery is no longer a named skill. The exam lens for this lesson is narrower: **reading discovery notes for commitments the architecture can't meet** (see *Reading discovery notes for unsupportable commitments* below), plus the delegation and value skills that discovery feeds. **Exam-core:** *Feasibility screening*, *Sizing* and *From discovery to requirements*. The stakeholder map, interview technique, question bank, process mapping and use-case narrowing are depth for real engagements.
+</Callout>
 
 <Callout type="mental">
 **Discovery turns opinions into numbers and named assumptions.** Every requirement should trace back to a line of the business case, and every number you couldn't verify becomes an assumption with an owner, a range and a plan to test it. When discovery is done, you can say which single assumption, if wrong, would sink the project, and the proof of concept is designed to test exactly that one.
@@ -36,7 +40,7 @@ Practical habits that work:
 - **Translate model behavior into their terms.** Don't explain tokens or context windows. Say "it reads the invoice and the supplier's emails the way a new clerk would, and it will sometimes be confidently wrong, so we design for checking its work".
 - **Play back what you heard.** End each session with a written summary of the process, the numbers and your assumptions, and ask them to correct it. Corrections to a written summary are far more precise than answers to open questions.
 
-### A discovery question bank
+<Deep title="A discovery question bank">
 
 Use this as a checklist, not a script. The third column is the point: it tells you what an answer means for the design.
 
@@ -63,6 +67,8 @@ Use this as a checklist, not a script. The third column is the point: it tells y
 | **Constraints** | How fast must a result be ready, and who is waiting for it? | The latency budget: interactive (seconds), near-real-time (minutes), batch (hours). |
 | **Constraints** | What budget range is realistic, and who approves spend? | Whether the business case needs to clear a hurdle, and the approval path. |
 | **Decision** | Who must approve before this goes live? What would make them say no? | The sign-off list and the likely objections, early. |
+
+</Deep>
 
 <ExamTip>
 Discovery questions on the exam usually hide a missing stakeholder or a missing number. If a scenario says the team "gathered requirements from the VP" and then hit a wall at the security review or with user adoption, the answer is the stakeholder who wasn't consulted early. If a scenario jumps from "the sponsor wants X" to model selection, the right next step is usually to establish the current process, volumes and success metrics first.
@@ -283,6 +289,20 @@ Q1 Works-council consultation needed in DE before the pilot? (HR, by week 2)
 Q2 Is the AWS account approved for this data class? (CISO, by week 2)
 ```
 
+### Reading discovery notes for unsupportable commitments
+
+Requirements like these come out of discovery notes, and the notes are full of commitments nobody has checked against the architecture. Read each one and ask **what mechanism would deliver it**. If none would, it needs a clarified requirement or an architectural change before it reaches an SLA. From the AP sessions:
+
+| What a stakeholder said | Why the architecture can't deliver it as stated | What resolves it |
+|---|---|---|
+| CFO: "It must never get an exception wrong." | A probabilistic system has an error rate | Clarify: a quality floor on a sampled rate (NFR-3), invariants in code (NFR-4), and a clerk approving every posting |
+| Head of AP: "Recommendations should be instant when a clerk opens the exception." | An investigation call takes too long to run on screen open | Change the architecture: precompute on exception creation, measured as p95 from creation (NFR-1) |
+| Sponsor deck: "faster payment cycles" | Supplier waiting time dominates cycle time and won't shrink (process map) | Clarify: commit to clerk minutes per exception instead |
+| DPO: "Invoice data must be processed only in the EU." | First-party `inference_geo` offers only `us` and `global` | Change the route: a cloud route with EU regions, checked for every needed feature (*Compliance & data governance*) |
+| Plant manager: "Include the Mexico plant from day one." | Different ERP instance; data access unverified | Clarify scope: out of phase 1, with an assumption and owner for phase 2 |
+
+*From business problem to architecture* › Spotting unsupportable commitments has the general checklist for SLA drafts.
+
 ### Writing assumptions that are actually useful
 
 An assumption is useful when someone can prove it wrong. "Users will like it" isn't one. "Clerks will accept at least 70% of recommendations without edits" is. Each assumption in the register has five properties:
@@ -330,6 +350,7 @@ A good discovery-stage eval plan states:
 
 <KeyTakeaways>
 - Discovery turns opinions into numbers and named assumptions. Its output is one narrow use case, today's volumes and costs, constraints, a cost estimate, success criteria and an assumptions register.
+- Read discovery notes for unsupportable commitments ("never wrong", "instant", a residency demand the route can't meet) and resolve each with a clarified requirement or an architectural change.
 - Talk to the whole stakeholder map, especially front-line users and security, and name the approvers. Anchor every session in real cases, not in technology.
 - Map the current process with time and volume per step. The reading, comparing and writing steps are where Claude helps; waiting time rarely shrinks.
 - Narrow broad requests to a portfolio of scored candidates and start with the most measurable high-value one. Name the bad fits (numeric prediction, irreversible actions) with reasons.

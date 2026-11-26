@@ -1,6 +1,6 @@
 A chatbot that only talks holds no credentials worth stealing. An agent that reads tickets, queries the CRM, issues refunds and posts to Slack holds four, and it decides when to use them based on text, some of which came from strangers. Integration security for agents is ordinary identity and access management, plus one new fact: **the component choosing which action to take is a probabilistic model that can be manipulated by its inputs.**
 
-So the questions an architect asks are the classic ones, asked more strictly. Who is this call made *as*? What can that identity do? Where do the secrets live, and can the model ever see them? If the model is fully manipulated, what's the worst it can do? Blueprint objective 3.2 asks you to analyze authentication and authorization requirements and find the gaps. This lesson gives you the vocabulary and a checklist for doing that.
+So the questions an architect asks are the classic ones, asked more strictly. Who is this call made *as*? What can that identity do? Where do the secrets live, and can the model ever see them? If the model is fully manipulated, what's the worst it can do? The exam's Authentication and Authorization Posture skill asks you to analyze an integration design for **credential exposure** and **privilege escalation** risks and specify a mitigation for each. This lesson gives you the vocabulary and a checklist for doing that.
 
 <Callout type="mental">
 **Every tool call runs with someone's authority, and the model must never be the one that decides whose.** Bind each call to the narrowest identity that matches the human (or job) the agent is serving, keep credentials where the model can't read them, and enforce authorization in code at the tool boundary. Then a prompt injection can at most do what that user could already do.
@@ -288,6 +288,32 @@ When the exam (or a customer) hands you an architecture and asks what's wrong, w
 | **Logging and audit** | Can you reconstruct who did what, as whom? Is sensitive data redacted from logs? | Full transcripts with PII retained indefinitely; actions logged only as "bot" |
 | **Egress** | Where can the agent send data? | Unrestricted networking for an agent that reads private data |
 
+### Two lenses: credential exposure and privilege escalation
+
+The exam's Authentication and Authorization Posture skill asks you to find two kinds of risk in an integration design and give a mitigation for each. Run both lenses over the diagram after the checklist.
+
+**Credential exposure:** a secret can be read by something that shouldn't hold it.
+
+| Path | Mitigation |
+|---|---|
+| Key or token in the prompt, a tool result or a log line | Inject credentials in the tool or proxy layer only; redact tokens from results and logs |
+| Secret readable by code the agent writes (sandbox env vars, files) | Egress substitution (Managed Agents vaults), or keep the call in a host-side tool |
+| Long-lived key shared across repos, environments or CI | Workload identity federation, one workspace per environment, rotation |
+| A user's token forwarded to an MCP server or downstream API | Audience-bound tokens per resource; no passthrough |
+
+**Privilege escalation:** the agent, or whoever steers it, ends up able to do more than it was granted.
+
+| Path | Example | Mitigation |
+|---|---|---|
+| **Agent edits its own controls** | Writes to `.claude/settings.json`, a hook script, `CLAUDE.md`, or its own tool allowlist | Deny rules on those paths, org policy in managed settings, config owned outside the agent's writable area |
+| **Write access to something a more privileged process runs** | Edits a CI workflow, a cron script or a file a hook executes, which then runs with deploy secrets | Keep the agent out of those paths; require human review on changes to CI and automation files |
+| **Confused deputy** | A broad service credential serves a narrower user | Delegated user identity; authorization in code from the session |
+| **Tool chaining** | A read tool exposes an ID or URL that a write tool then accepts, so together they reach data neither should | Authorize each call against the user, not against what an earlier tool returned |
+| **Model-supplied identity** | `user_id` or `role` is a tool argument the model fills in | Take identity from the authenticated session, never from tool input |
+| **Self-approval** | The agent can call the endpoint that approves its own action | Approvals come from a separate identity and channel the agent can't reach |
+
+The common thread: privilege comes from **credentials and writable paths**, not from what the prompt says the agent may do. If the model can write it or present it, assume an injected instruction can too.
+
 A worked example. A bank's "relationship manager copilot" design: a Claude-based agent with a `crm_query` tool (service account with read access to all clients), a `send_email` tool, `web_fetch` enabled for market news, an API key stored in the repo's `.env` and used from CI, and a vector index of all client documents filtered by an instruction ("only use documents for the current client"). Applying the checklist gives five findings, in priority order:
 
 1. **Identity:** CRM access as a global service account → delegate as the relationship manager, so they see only their book of clients.
@@ -306,6 +332,7 @@ Each fix is deterministic and placed at a boundary. None of them is "improve the
 - Secrets never enter the context window. Use `${VAR}` expansion and OAuth in Claude Code, secrets managers in your tools, and vaults (egress substitution, host allowlists) in Managed Agents.
 - Enforce authorization per call at the tool boundary, filter retrieval by ACL at query time, and isolate tenants structurally.
 - Auth design limits the blast radius of prompt injection: break the private data + untrusted content + exfiltration trifecta.
+- Review every design through two lenses: credential exposure (where can a secret be read?) and privilege escalation (can the agent edit its own controls, write what a privileged process runs, chain tools, or supply its own identity?).
 </KeyTakeaways>
 
 <QuizSet>

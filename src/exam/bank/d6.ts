@@ -1,7 +1,7 @@
 import type { ExamQuestion } from '../types'
 
 export const d6: ExamQuestion[] = [
-  // 6.1 Structured discovery and requirements
+  // 6.1 Unsupportable Commitments in Requirements and SLAs (discovery-flavored)
   {
     id: 'd6-01',
     domain: 'D6',
@@ -84,7 +84,7 @@ export const d6: ExamQuestion[] = [
       },
     ],
   },
-  // 6.2 Communicate decisions and trade-offs
+  // 6.2 Architecture Decision Records (trade-off communication; d6-06 is off-blueprint GTM)
   {
     id: 'd6-04',
     domain: 'D6',
@@ -162,7 +162,7 @@ export const d6: ExamQuestion[] = [
       },
     ],
   },
-  // 6.3 Feedback loops, expectations and SLAs
+  // 6.1 Unsupportable Commitments in Requirements and SLAs (SLA breach)
   {
     id: 'd6-07',
     domain: 'D6',
@@ -189,6 +189,7 @@ export const d6: ExamQuestion[] = [
       },
     ],
   },
+  // Off-blueprint in v1.1 (governance-checkpoint triggers), kept for depth
   {
     id: 'd6-08',
     domain: 'D6',
@@ -219,7 +220,7 @@ export const d6: ExamQuestion[] = [
       },
     ],
   },
-  // 6.4 Documentation and implementation guidance
+  // 6.2 Architecture Decision Records
   {
     id: 'd6-09',
     domain: 'D6',
@@ -246,6 +247,7 @@ export const d6: ExamQuestion[] = [
       },
     ],
   },
+  // Off-blueprint in v1.1 (sponsor reporting, iterate vs re-architect, pilot design), kept for depth
   {
     id: 'd6-10',
     domain: 'D6',
@@ -269,33 +271,6 @@ export const d6: ExamQuestion[] = [
       {
         text: "Only the metrics that improved this month, to keep the sponsor's confidence high while the team fixes the ones that didn't move.",
         why: "Hiding bad news destroys trust when it surfaces.",
-      },
-    ],
-  },
-  // 6.5 Lifecycle phases
-  {
-    id: 'd6-11',
-    domain: 'D6',
-    scenario: 'bank-support',
-    question:
-      "Anthropic announces that the model the support agent uses will retire four months from now on Anthropic-operated platforms. The agent runs on Amazon Bedrock. How should the team plan?",
-    options: [
-      {
-        text: "Treat Anthropic's date as the deadline on every route and migrate within four months, since a model's retirement date is the same wherever it's offered.",
-        why: "Bedrock sets its own retirement schedule, which can differ from Anthropic's.",
-      },
-      {
-        text: "Take no action for now, since models on Bedrock are managed by AWS and retire only when the bank's AWS account team announces it.",
-        why: "AWS's schedule still has to be checked, and a migration needs evals and a canary well before any date.",
-      },
-      {
-        text: "Move the agent to the first-party Claude API, where Anthropic's published dates apply, so the team has only one retirement schedule to track.",
-        why: "It breaks the requirement for AWS IAM, CloudTrail and billing to simplify a calendar.",
-      },
-      {
-        text: "Check AWS's retirement schedule for the model on Bedrock, which can differ, and plan an eval-gated migration well ahead of the date that applies.",
-        correct: true,
-        why: "Retirement dates differ by route, and deprecations are planned, eval-gated releases.",
       },
     ],
   },
@@ -347,6 +322,86 @@ export const d6: ExamQuestion[] = [
       {
         text: "Run all six weeks in shadow mode, logging recommendations without showing them, and decide on rollout from how often they match the clerks' decisions.",
         why: "Shadow mode is a useful first rung, but it can't measure the outcome that matters: time saved by real users.",
+      },
+    ],
+  },
+  // 6.3 Operational Handoff Completeness (new in v1.1)
+  {
+    id: 'd6-14',
+    domain: 'D6',
+    objective: '6.3',
+    artifact: {
+      kind: 'doc',
+      title: 'handoff package: claims-letter assistant to Operations (from 1 Feb)',
+      body: `
+Models   primary: claude-opus-5-5 via Claude API
+           not-sooner-than retirement: Sep 2027 (tracked in RISK-2)
+         EU traffic: anthropic.claude-opus-5-5 on Amazon Bedrock
+           retirement: "same as above"
+         deprecation notices: Anthropic emails -> ai-platform@
+Evals    letters/evals, 900 cases, thresholds, judge pinned and calibrated
+Runbook  alerts with first steps; degraded mode (letters queue for
+         clerks); rollback by config flag
+Owners   RACI complete; every MCP server and credential has an owner`,
+    },
+    question: 'Which gap would block the operations team first?',
+    options: [
+      {
+        text: "A confirmed retirement date for the primary route in place of the not-sooner-than date, which can't be planned around.",
+        why: "Before a deprecation notice arrives, the not-sooner-than date is exactly what to track, and it's recorded.",
+      },
+      {
+        text: "A design-history section explaining why EU traffic runs on Bedrock, so operations can defend the route choice in audits.",
+        why: "Background that blocks nothing on day one.",
+      },
+      {
+        text: "The Bedrock route's own retirement date from AWS's schedule, and a named owner who receives AWS's deprecation notices.",
+        correct: true,
+        why: "Bedrock sets its own retirement dates, so 'same as above' may be wrong, and only Anthropic's emails are routed to anyone. A retirement on the EU route would arrive as an outage.",
+      },
+      {
+        text: "The build team staying on call for the EU route for three months, since it's the less familiar of the two routes.",
+        why: "It postpones the gap instead of closing it with documentation the receiving team can use.",
+      },
+    ],
+  },
+  {
+    id: 'd6-15',
+    domain: 'D6',
+    scenario: 'retail-catalog',
+    objective: '6.3',
+    artifact: {
+      kind: 'doc',
+      title: 'handoff: nightly catalog enrichment to Merch Ops, effective 1 March',
+      body: `
+Model     claude-sonnet-5-5, effort medium, Message Batches; NST in RISK-4
+Evals     enrich/evals, gate thresholds, judge pinned and calibrated
+Runbook   batch errors -> resubmit the failed IDs
+          batch not done by 05:30 -> publish raw supplier text (degraded)
+          "spend limit reached" -> raise the workspace spend limit in
+          the Console
+Access    Merch Ops: Console access without admin rights
+          Console admins: build team (rolls off 28 Feb)
+Owners    RACI complete for prompts, evals and the PIM integration`,
+    },
+    question: 'Which gap should be closed before 1 March?',
+    options: [
+      {
+        text: "An alert that pages Merch Ops when spend passes 80% of the limit, so they hear about it before requests are rejected.",
+        why: "An earlier warning to a team that still can't change the limit. The runbook step stays impossible to execute.",
+      },
+      {
+        text: "A named owner on the receiving side with rights to change the workspace spend limit, and the budget approver to call.",
+        correct: true,
+        why: "From 1 March, the runbook's spend step needs admin rights that nobody on the receiving team has. The first time the limit is hit, products ship with raw text and nobody can act.",
+      },
+      {
+        text: "Lower the batch's effort from medium to low now, so the spend limit is less likely to be reached in the first month.",
+        why: "A quality-affecting change made outside the eval gate, and it doesn't close the access gap.",
+      },
+      {
+        text: "Architecture and data-flow diagrams for the Batches pipeline, so Merch Ops understands where the spend comes from.",
+        why: "Understanding the spend doesn't give anyone the authority to act on it.",
       },
     ],
   },

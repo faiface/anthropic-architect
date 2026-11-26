@@ -1,6 +1,6 @@
 A hospital wants an assistant that drafts discharge summaries. A German insurer wants claims triage. A federal agency wants document analysis. A bank wants to delete a customer's data on request, including whatever ended up in your vector index. None of these projects fails on prompt quality. They fail, or stall for months in security review, because nobody could answer three questions: **which rules apply, which controls satisfy them, and what evidence proves it.**
 
-Blueprint objective 5.4 names GDPR, HIPAA and FedRAMP. The exam won't ask you to recite articles of law. It asks you to make architecture choices that keep a design compliant: picking a platform route that can carry the workload, using only features covered by the customer's data arrangement, keeping regulated data out of places it shouldn't be, and being able to prove all of it later.
+The exam's Architectural Controls for Compliance Obligations skill is control-first: given an obligation, select the controls that evidence it (data residency and deployment surface, retention and zero-data-retention configuration, PII detection and redaction, audit logging, tenant isolation). The v1.0 guide named GDPR, HIPAA and FedRAMP; this lesson uses them as worked examples. The exam won't ask you to recite articles of law. It asks you to make architecture choices that keep a design compliant: picking a platform route that can carry the workload, using only features covered by the customer's data arrangement, keeping regulated data out of places it shouldn't be, and being able to prove all of it later.
 
 <Callout type="mental">
 **Compliance is a mapping: each obligation → a named control → an owner → an evidence artifact.** Your architecture decides which controls are even possible. The platform route decides whose contracts and certifications apply, the feature set decides what data is stored where, and your data flows decide what can be deleted, audited and explained.
@@ -12,7 +12,19 @@ Certifications, eligibility lists and regulatory timelines change. Everything An
 
 ## From obligation to control to evidence
 
-Auditors and security reviewers think in **control matrices**. Each row takes one obligation and answers: what mechanism satisfies it, who owns that mechanism, and what artifact proves it works. Build this table during design, not after launch. It turns vague worries ("is this GDPR compliant?") into a list of concrete, checkable items, and gaps show up as empty cells.
+Start from the controls, not the regulations. Five architectural controls carry almost every compliance obligation an LLM system meets. Each answers **one** question, and confusing them is the most common design error.
+
+| Control | The question it answers | Obligations it typically evidences | Evidence artifact |
+|---|---|---|---|
+| **Data residency and deployment surface** | Where is data processed and stored, and which company processes it? | Contractual in-region processing; a cloud compliance boundary; government authorization | Route and region configuration; workspace `allowed_inference_geos` export; `usage.inference_geo` in the logs; processor contracts |
+| **Retention and ZDR configuration** | How long does data persist, at the provider and in your own stores? | "No vendor storage" clauses; storage limitation; erasure rights | ZDR confirmation; a client-wrapper guard plus CI test that blocks ineligible features; retention schedules; erasure confirmations per store |
+| **PII detection and redaction** | Which personal data enters prompts, logs and indexes at all? | Data minimization; minimum necessary; "no card numbers in logs" | Redaction test suite with its pass rate on labeled data; sampled prompt audits |
+| **Audit logging** | Can you reconstruct who or what decided, from which inputs, and who approved it? | Accountability for consequential decisions; auditor and regulator requests | Append-only decision records (model ID, prompt version, document IDs, reviewer); log retention config; one reconstructed sample decision |
+| **Tenant isolation** | Can one customer's data reach another customer's context, cache or output? | Customer confidentiality terms; multi-tenant SaaS contracts; different data arrangements per tenant | Per-tenant indexes or namespaces; tenant ID taken from the authenticated session; cross-tenant retrieval tests; separate workspaces or organizations |
+
+Two rules follow. First, **a control can't evidence an obligation that asks a different question.** ZDR governs how long data is kept, not where it's processed, so it never satisfies a residency requirement. Redaction doesn't isolate tenants, and an audit log doesn't minimize anything. Second, **most obligations need a set.** "EU customer data is processed only in the EU and deleted on request" needs residency (the route), retention (lineage and erasure) and audit logging (proof that both happened). The right answer is the smallest set that covers every clause.
+
+Auditors and security reviewers record this in a **control matrix**. Each row takes one obligation and answers: what mechanism satisfies it, who owns that mechanism, and what artifact proves it works. Build this table during design, not after launch. It turns vague worries ("is this GDPR compliant?") into a list of concrete, checkable items, and gaps show up as empty cells. A worked example, with obligations drawn from GDPR, HIPAA and common contract terms:
 
 | Obligation | Control | Owner | Evidence |
 |---|---|---|---|
@@ -30,7 +42,7 @@ Auditors and security reviewers think in **control matrices**. Each row takes on
 The "evidence" column is what separates a real control from an intention. "We redact PII" is an intention. "Here's the redaction test suite, its pass rate on 2,000 labeled examples, and last month's sampled audit" is evidence.
 
 <ExamTip>
-The exam's prep objective says: **map each compliance obligation to a named control, owner and evidence artifact.** When an answer option offers a policy statement ("the team will be trained not to paste PHI"), and another offers a technical control with evidence ("a HIPAA-enabled org with a BAA, and the API rejects ineligible features"), the second is almost always the better answer. Policies matter, but controls you can prove are what pass audits.
+The v1.1 skill reads: given an obligation, **select the control set that evidences it.** Map the obligation's clauses to the five controls, then check each option. Common distractors: a control that answers a different question (ZDR offered for a residency clause, redaction offered for tenant isolation); a policy statement in place of a control ("staff will be trained not to paste PHI"); and one strong control where the obligation has two clauses. The official v1.1 sample makes the first point explicitly: when inputs must stay inside the firm's cloud boundary, ZDR doesn't help, because it governs retention, not where data is processed.
 </ExamTip>
 
 ## Who processes the data depends on the route
@@ -156,7 +168,9 @@ For workspace-level policy, enforce residency in configuration, not in code. A d
 - **Certifications:** Anthropic lists SOC 2 Type I and Type II, ISO/IEC 27001:2022 (information security management) and ISO/IEC 42001:2023 (AI management systems), plus the HIPAA-ready configuration, for its commercial offerings. Reports and documentation are on the **Anthropic Trust Center** (trust.anthropic.com), some under NDA. Security reviewers will ask for them, so point them there early.
 - **DPA:** Anthropic's Data Processing Addendum, with Standard Contractual Clauses, is incorporated into its Commercial Terms.
 
-## The regulations, from an architect's seat
+## Worked examples: regulations as obligations
+
+The v1.1 exam names controls, not laws. Read this section as practice in the method: each regulation is a bundle of obligations, and each obligation maps to one or more of the five controls. You will still meet these names in every real engagement.
 
 ### GDPR
 
@@ -200,12 +214,14 @@ FedRAMP authorizes **cloud services** for US federal use at Low, Moderate or Hig
 
 The architectural lesson is the durable part: **a government workload typically reaches Claude through an authorized cloud environment**, and the specific model and region must be on that environment's authorized list. Check the provider's current service list and the agency's authorization boundary, and expect fewer features than on the first-party API.
 
-### Other frameworks you'll meet
+<Deep title="Other frameworks you'll meet">
 
 - **SOC 2:** an auditor's report on a vendor's controls (Type I: designed correctly at a point in time; Type II: operating effectively over a period). Customers ask for the vendor's report, and your own system may need one.
 - **ISO/IEC 27001 and 42001:** certified management systems for information security and for AI governance respectively. 42001 is increasingly requested for AI vendors and is a useful framework for your own AI governance.
 - **EU AI Act:** a risk-tiered regulation. Some practices are **prohibited** outright (in force since February 2025). **High-risk** systems, including AI used in employment decisions, credit scoring, education and access to essential services, face requirements for risk management, data governance, documentation, logging, human oversight and accuracy. **Transparency obligations** require telling people they're interacting with AI and labeling certain AI-generated content. **General-purpose AI model** providers such as Anthropic have their own obligations (since August 2025), separate from those of companies deploying the models. Application dates for high-risk obligations were pushed back by the EU's 2026 "Digital Omnibus" agreement (to December 2027 for standalone high-risk systems under the provisional deal), so check the current timeline.
 - **Sectoral rules:** PCI DSS for card data (keep card numbers out of prompts and logs entirely), GLBA for US financial data, FERPA for student records, state privacy laws such as CCPA/CPRA.
+
+</Deep>
 
 ## Data handling architecture
 
@@ -335,7 +351,8 @@ Pulling it together:
 | Enterprise standardized on AWS IAM and billing, needing first-party features | Claude Platform on AWS (remember: no HIPAA readiness there) |
 
 <KeyTakeaways>
-- Build a control matrix: obligation → control → owner → evidence. Evidence is what makes a control real.
+- Lead with the five controls: residency and surface, retention and ZDR, PII redaction, audit logging, tenant isolation. Each answers one question; ZDR never satisfies residency.
+- Select the control set that covers every clause of an obligation, and record it in a matrix: obligation → control → owner → evidence. Evidence is what makes a control real.
 - The route decides the processor: Anthropic on the Claude API, Claude Platform on AWS, the Anthropic-managed Google Cloud route and Foundry; AWS or Google on Bedrock and Vertex AI.
 - Commercial data isn't used for training by default. ZDR covers only eligible features, and under ZDR the API does not block ineligible ones (Batches, Files, code execution, MCP connector, Skills, threads, Managed Agents), so enforce it in your client.
 - Covered Models (Fable 5.x, Mythos 5.x) need 30-day retention: a ZDR org gets a 400 unless a non-default workspace enables retention.

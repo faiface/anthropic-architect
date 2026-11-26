@@ -61,4 +61,22 @@ export const scenarios: ExamScenario[] = [
     description:
       "A fintech card issuer handles about 18,000 transaction disputes a month with 40 analysts, who spend an average of 35 minutes per case gathering evidence from the transaction ledger, merchant data, customer messages and prior disputes, then writing a dispute packet. Regulation E and card-network rules set hard deadlines and formulas for provisional credit, which an existing rules engine already computes. Wrongful denials create regulatory exposure. The company uses the first-party Claude API, and dispute records live in a Postgres data warehouse.",
   },
+  {
+    id: 'expense-payments',
+    title: 'Software company: expense and payments agent on Managed Agents',
+    description:
+      "A 6,000-employee software company runs its expense process on an agent built with Claude Managed Agents on the Claude API, using a cloud environment. Each submitted claim starts a session: the agent reads the receipt images, checks them against the travel and expense policy, and pays approved claims through a pay_expense tool. That tool calls the company's payments provider through an internal client library that retries timed-out requests with exponential backoff. The company handles about 26,000 claims a month, with heavy peaks in the last two business days of each month. Claims over $2,500 need a finance approver, payouts can't be recalled once sent, and internal audit requires every payout to trace to exactly one claim.",
+  },
+  {
+    id: 'foundry-manufacturer',
+    title: 'HVAC manufacturer: Azure-only, on Microsoft Foundry',
+    description:
+      "A US manufacturer of commercial HVAC equipment buys software only through Azure Marketplace, uses Microsoft Entra ID for all identity and keeps its engineering data in Azure. It is building a maintenance analyst on Claude in Microsoft Foundry: an agent that reads equipment maintenance logs and warranty claims, runs Python over sensor exports and writes weekly reports for plant managers. Contracts with several large customers require that inference on their equipment data stay in the United States. The three-person platform team already runs Azure Container Apps, and operations has asked for an agent loop 'hosted for us, so nobody has to run servers'. A parts supplier that co-funds warranty repairs runs its own claims-adjudication agent.",
+  },
+  {
+    id: 'plugin-rollout',
+    title: 'Logistics software company: Claude Code plugin rollout',
+    description:
+      "The developer-experience team at a 700-engineer logistics software company has packaged a workflow proven on one team as a Claude Code plugin: skills for dependency upgrades and flaky-test triage, a PreToolUse hook that checks a change-freeze calendar before shell commands, a ci-log-reader subagent, and MCP configuration for the CI system and the issue tracker. The plugin will reach 45 teams through an internal marketplace, and the same workflow runs nightly and unattended on each team's CI runners using headless Claude Code against the Claude API. Several teams want to add third-party Skills from public marketplaces. Security requires that safety controls be enforced centrally rather than left to each repository.",
+  },
 ]

@@ -1,6 +1,6 @@
 A well-configured Claude Code setup for one engineer is a personal productivity win. The same tool across 300 engineers and 400 repositories is a platform. It needs policy that holds on every laptop, shared knowledge that stays current, distribution of skills and tooling, cost controls, unattended runs in CI, review practices that keep AI-written code trustworthy, and a credible answer when a VP asks whether any of it is working.
 
-Domain 7 is small on the exam (7%), but the questions are recognizable: a CI job hangs, an org-wide rule is being enforced per repo, large-PR reviews are inconsistent, a team wants to share skills. The previous lesson, *Claude Code, configured properly*, covered the configuration model. This one is about operating it for an organization.
+Domain 7 is small on the exam (8% in v1.1), but the questions are recognizable: a CI job hangs, an org-wide rule is being enforced per repo, large-PR reviews are inconsistent, a team wants to share skills. The previous lesson, *Claude Code, configured properly*, covered the configuration model. This one is about operating it for an organization.
 
 <Callout type="mental">
 **Policy flows down, knowledge lives with the code, and unattended runs must be explicit.** What must hold everywhere goes in managed settings, which nobody can override. How a codebase works goes in the repository, versioned and reviewed like code. A headless run has nobody to answer a prompt or notice a mistake, so everything it may do, how long it may run and what counts as done has to be stated up front.
@@ -128,6 +128,27 @@ There are three ways to get plugins onto machines:
 Lock down where plugins may come from with `strictKnownMarketplaces` (an allowlist of sources), `blockedMarketplaces`, and `disableSideloadFlags`. For CI images that can't clone at runtime, pre-populate a plugin directory and point `CLAUDE_CODE_PLUGIN_SEED_DIR` at it.
 
 One distribution caveat from *Prompt caching, modular prompts & Skills*: skills don't sync across surfaces automatically. Filesystem skills in Claude Code, skills uploaded to the API, and skills on claude.ai are separate, so a skill library that must work everywhere needs a deliberate publishing step for each surface.
+
+## Central or team-owned: deciding for unattended runs
+
+When a workflow proven on one team goes org-wide, every control has to land on one side of a line. **Centralize what must hold when nobody is watching**: what code may execute, where data may go, and what can never be overridden. **Leave to teams what encodes how their codebase works.** Unattended runs make the line sharper. In a nightly job nobody answers a prompt, and anyone with commit access can edit a repo-level hook.
+
+| Control | Enforced centrally (managed settings, org plugin) | Left to teams (repo, pipeline) |
+|---|---|---|
+| Secrets and destructive commands | Managed `permissions.deny` (lists merge, so teams can add but not remove) | Extra repo-specific deny and `ask` rules |
+| Permission mode | `disableBypassPermissionsMode` | Mode per job: `dontAsk` with an explicit `--allowedTools` list for unattended runs |
+| MCP servers | `allowedMcpServers` (plus `allowManagedMcpServersOnly` for a strict fleet) | Which allowed servers a repo's `.mcp.json` uses |
+| Plugin sources | `strictKnownMarketplaces`; the guardrail plugin force-enabled through `enabledPlugins` | Which approved workflow plugins to enable per repo |
+| Safety hooks (protected paths, secret scanning) | Shipped in the managed-enabled guardrail plugin; `allowManagedHooksOnly` where repo hooks must not run | Convenience hooks: formatters, test runs |
+| Models, effort, sandbox, telemetry | `availableModels`, `maxEffortLevel`, `sandbox`, the OpenTelemetry `env` block | Model and effort choice within the allowed set |
+| Run limits | Workspace spend limits and rate limits as the backstop | `--max-turns`, `--max-budget-usd`, `--bare` in the pipeline definition, reviewed via CODEOWNERS |
+| Workflow content: skills, subagents, CLAUDE.md | Packaged and versioned in the org marketplace | Adopted, extended, and kept current by the team |
+
+CI runners get the central half through a managed settings file baked into the runner image, since it's read at startup with no MDM. Centralizing too much fails as well: teams that can't adapt a workflow copy it out of the plugin and lose the updates.
+
+<ExamTip>
+"A workflow proven on one team must go org-wide and run nightly without supervision" → package the skills, hooks, subagents and MCP configuration as a **plugin in an org marketplace**, and enforce the safety-critical subset in **managed settings**: deny rules, allowed MCP servers, a marketplace allowlist, a force-enabled guardrail plugin, bypass mode disabled. Teams keep workflow content and per-job limits. Distractors: copying `.claude/` into every repo; putting the rules in CLAUDE.md; `bypassPermissions` "because nobody is there to approve"; enforcing every setting centrally so teams can't adapt.
+</ExamTip>
 
 ## Spend and access controls
 

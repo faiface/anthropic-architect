@@ -1,6 +1,6 @@
 Customers rarely arrive asking for an orchestrator-workers system with contextual retrieval. They arrive with "our support team is drowning", "contract review takes three weeks", or "we want to use AI in claims". The architect's job is to turn that into a system where every piece of work goes to the worker best suited to it, wired together so it can be measured and improved.
 
-This lesson is about that translation: framing the business problem, decomposing it into Claude work, system work and human work, laying out the end-to-end flow including the feedback loops, choosing a reference architecture, and tying the result to business value the sponsor can measure. It covers blueprint objectives 1.1, 1.2, 1.5 and 1.6. The previous lesson gave you the patterns. This one is about deciding where they go.
+This lesson is about that translation: framing the business problem, decomposing it into Claude work, system work and human work, laying out the end-to-end flow including the feedback loops, choosing a reference architecture, and tying the result to business value the sponsor can measure. It covers the exam's skills on task delegation between Claude and humans, end-to-end architecture evaluation, decomposition and value-based decisions, plus the SLA half of unsupportable commitments. The previous lesson gave you the patterns. This one is about deciding where they go.
 
 <Callout type="mental">
 **Design from the job outward, and give each unit of work to the cheapest worker that can do it reliably.** Deterministic code takes anything that must be exact, transactional or reproducible. Claude takes language, judgment against clear criteria, and synthesis. Humans take accountability, irreversible decisions and genuine ambiguity. The architecture is the plumbing between those three workers, **plus the feedback loop that makes the system better every week.**
@@ -115,6 +115,46 @@ Walk the stages:
 
 Every improvement driven by the loop goes through the same gate: **change, run the evals, compare, ship or revert** (*Evals: success criteria to test suite*). And the loop itself needs governance: corrections can carry personal data, and a few reviewers' habits can bias the examples. Decide who curates what flows back.
 
+### Stress-testing a proposed architecture
+
+Designing a flow and evaluating someone else's are different skills. The exam hands you an architecture, usually as a diagram, plus a load or trust condition, and asks which component **fails first**. Walk the condition through every box and ask what each one runs out of.
+
+```text title="contract-review assistant: proposed design"
+[Upload portal] -> [Queue] -> [Workers x50] -> [Claude Opus 5.5, ~60K input tokens/contract]
+                                    |                         |
+                                    v                         v
+                     [Vector index, all clients]    [Flagged -> 6 reviewing lawyers]
+
+Today:   2,000 contracts/day, 5% flagged = 100 reviews/day; lawyers clear ~150/day
+         peak 0.4M ITPM against a 2M ITPM limit; peak 12 busy workers
+Access:  one service API key in the worker env; one index for all clients;
+         "only cite the requesting client's contracts" is a line in the system prompt
+```
+
+**Load condition: volume grows 10×.** Compute headroom per component. The smallest headroom fails first.
+
+| Component | Headroom today | At 10× |
+|---|---|---|
+| Reviewer queue | 150 / 100 = **1.5×** | 1,000 reviews/day against 150: the backlog grows without bound. **Fails first** |
+| Worker pool | 50 / 12 ≈ 4× | Saturates next. Stateless, so it scales by adding workers |
+| Rate limits | 2M / 0.4M = 5× | At about 4M ITPM, over the limit. Cache reads don't count toward ITPM, so the cache hit rate is a lever (*Production reliability patterns*) |
+
+People are components with capacity too, and they're the hardest to scale. The fixes are architectural: route review by risk, raise the flagging threshold where evals support it, or sample instead of reviewing everything.
+
+**Trust condition: a second client onboards, and its contracts must never reach the first client.** The first control to break is the one that depends on the model behaving: the prompt line. A retrieval of the wrong client's chunk, or an injection in an uploaded contract, defeats it. The fix is deterministic: a client filter in the retrieval query, enforced from the authenticated session, or a separate index per client. The shared API key is the next weak point. One leaked key exposes every client's traffic, so split keys or workspaces per environment and keep them in a secrets manager (*Auth & security of integrations*).
+
+Evaluate along the three axes the exam names:
+
+| Axis | What to check | Usual first failure |
+|---|---|---|
+| **Scalability** | Headroom per component at the stated load: ITPM and OTPM, concurrency, tool backend capacity, human review throughput. Check whether the change lowers the cache hit rate (new tenants, new prefixes) | A human queue or a slow tool backend, rarely the model itself |
+| **Maintainability** | How many places a change touches: prompts copied across services, unpinned model IDs, no eval suite to gate a change, per-tenant glue code | A model deprecation or prompt edit that nothing catches |
+| **Access control** | Where each permission is enforced, under which identity, with which credential | An access rule stated in the prompt; a shared credential; a tool with more rights than the user |
+
+<ExamTip>
+"Which component fails first?" is a headroom question. Estimate capacity over demand for each component under the stated condition, and pick the smallest. Under a **trust** change, pick the control that relies on model behavior (an access rule in the prompt, a self-reported confidence gate) over the deterministic ones. Common distractors: the most expensive component, the model "getting confused at scale", and stateless parts that scale by adding instances.
+</ExamTip>
+
 ## Step 4: Start from a reference architecture
 
 Most enterprise use cases fall into a handful of shapes. Recognizing the shape gets you most of the architecture and, just as useful, its typical risks.
@@ -135,7 +175,7 @@ Two cross-cutting checks apply to every shape:
 
 ## Step 5: Tie the architecture to business value
 
-Blueprint objective 1.6 names five value pillars. Each one implies different metrics and different architectural priorities:
+The exam's value-based decisions skill names five value pillars. Each one implies different metrics and different architectural priorities:
 
 | Pillar | What the business wants | Metrics | Architectural lever |
 |---|---|---|---|
@@ -163,6 +203,23 @@ State quality floors as **rates over samples**, because a non-deterministic syst
 <ExamTip>
 When a question asks how to "guarantee" a quality outcome, separate the two kinds. Hard guarantees (never exceed a refund limit, never expose another customer's data) come from **deterministic controls**. Quality targets (draft accuracy, groundedness) are **statistical SLOs measured by evals and production sampling**. An answer that promises "100% accuracy through better prompting" is wrong, and so is one that has no quality metric in the SLA at all.
 </ExamTip>
+
+### Spotting unsupportable commitments
+
+You'll often review someone else's draft: discovery notes, a requirements list, an SLA. Read each commitment and ask **what mechanism delivers it**. A commitment with no mechanism is unsupportable, and the fix is a clarified requirement or an architectural change, not a better prompt.
+
+| Commitment in the draft | Why it can't be met as written | Clarification or change |
+|---|---|---|
+| "100% accurate", "zero hallucinations" | Quality is statistical | A sampled quality floor over a window, plus invariants enforced in code |
+| "Same answer every time for the same question" | Outputs vary between runs, and current models don't accept sampling parameters | Structured outputs for format; cached or templated answers where identical wording matters |
+| p95 below the floor of the critical path | Sequential model and tool calls set a minimum latency | Parallelize, cut steps, stream, lower effort, or relax the target |
+| Uptime above the provider's, with no degraded mode | A system can't be more available than its dependency without a fallback | Define degraded mode (for example, the manual process) and count it as "served" |
+| Data stays in a region the chosen route can't guarantee | Residency is a property of the route | A route that offers it, or a changed requirement (*Choosing a surface and a runtime*) |
+| A feature that isn't on the chosen route, or "ZDR for everything" while using a feature that isn't ZDR-eligible | Availability and eligibility vary by route and feature | Check every feature against the route and the data arrangement; drop the feature or change the route |
+| "Real-time" results from Message Batches | Batches have no latency guarantee (up to 24 hours) | Synchronous calls for the real-time path; batches for the rest |
+| A fixed cost per task with unbounded input size or agent loops | Cost scales with tokens and turns | Caps on input size, turns and budget, with a defined behavior when a cap is hit |
+
+*Reading the artifact* drills this on full draft SLAs.
 
 ## Step 6: Draw explicit boundaries
 
@@ -231,7 +288,9 @@ Scenario stems often describe a business goal and ask for the "best initial arch
 - Prefer decompositions with known structure (task breakdown, pipelines, divide and conquer). Hand structure to the model (hierarchical planning) only when the problem demands it.
 - Design end to end: input, processing, validation, risk-gated output, and feedback loops from corrections, outcomes and sampled grading, with every change gated by evals.
 - Start from a reference architecture for the problem shape, and replace retrieval with live calls for changing state.
+- Evaluate a proposed architecture by walking a load or trust condition through each component. The smallest headroom fails first; under a trust change, the control that relies on model behavior breaks first.
 - Tie the design to value pillars with cost per completed task. Write SLAs with latency percentiles, availability including degraded modes, and statistical quality floors, separating invariants from targets.
+- Read draft SLAs and requirements for commitments with no mechanism behind them (perfect accuracy, identical outputs, latency below the floor, residency or features the route lacks). Fix them with a clarified requirement or an architectural change.
 - State explicit scope boundaries and expand them with evidence.
 </KeyTakeaways>
 
@@ -289,6 +348,23 @@ Scenario stems often describe a business goal and ask for the "best initial arch
     { text: "Report accuracy to more decimal places, with confidence intervals from a larger eval set.", why: "Rigor helps, but a model metric alone still isn't a business outcome." },
     { text: "All-in cost per triage versus today's cost per case, plus cycle time and key error rates.", correct: true, why: "Value pillars (cost, efficiency, SLAs) in business units, including LLM, infrastructure and remaining human review, tied to the process being replaced, give the CFO a decision." },
     { text: "Stress that AI is strategically transformative and that early adopters gain a lasting edge.", why: "Without numbers, it's a pitch, not a justification." },
+  ]}
+/>
+
+<Quiz
+  artifact={{ kind: "diagram", title: "claims intake: current design", body: `[Email intake] -> [Haiku 5.5: classify] -> [Opus 5.5: extract fields]
+      -> [Policy-system API, capped at 20 req/s] -> [Adjuster review: 10% of claims]
+
+Today: 3,000 claims/day, peak 2 claims/s, one policy-API call per claim
+       Opus ITPM at peak: 30% of the org limit
+       Adjusters: 8 people x 60 reviews/day` }}
+  scenario="Storm season is forecast to bring four times the usual claim volume for two weeks."
+  question="Which component fails first under that load?"
+  options={[
+    { text: "The extraction model's rate limit, which reaches about 120% of ITPM at four times the volume.", why: "It does break at 4×, but its headroom is about 3.3×. The review step runs out sooner." },
+    { text: "The policy-system API, because every claim makes a synchronous call against a 20 req/s cap.", why: "Peak demand goes from 2 to 8 req/s, still well under the cap: 10× headroom." },
+    { text: "Adjuster review: 1,200 flagged claims a day at 4× against a capacity of 480.", correct: true, why: "Headroom today is 480 / 300 = 1.6×, the smallest of any component, so it fails first. The fix is architectural: risk-based routing or a recalibrated flag threshold, checked with evals." },
+    { text: "The Haiku classifier, because a small model's accuracy drops when the request rate spikes.", why: "Model quality doesn't depend on traffic. Load affects rate limits and latency, not what a model answers." },
   ]}
 />
 

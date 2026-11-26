@@ -363,7 +363,7 @@ The rest is light configuration. **Output styles** (`/output-style`: Default, Pr
 
 ## When configuration doesn't take effect
 
-Debugging config is part of the D7 blueprint. Work from "did it load?" to "is something overriding it?" to "is it advisory?":
+Debugging config falls under the exam's Agent SDK and Claude Code Configuration skill. Work from "did it load?" to "is something overriding it?" to "is it advisory?":
 
 - **`/status`** shows which settings files loaded (and whether managed settings apply). **`claude doctor`** in the shell lists invalid entries Claude Code dropped.
 - **`/context`** (or `/context all`) lists memory files actually in context. A subdirectory CLAUDE.md won't appear until it loads on demand. **`/memory`** opens them.

@@ -69,7 +69,7 @@ With the 5-minute TTL, a prefix pays for itself on the **second** request (1.25 
 There's a latency win too. Reading a cached prefix skips most of prefill, so time to first token drops substantially on long prompts. For a chat product with a large system prompt, that's often the more visible benefit. On the Claude API, cache reads also don't count toward input-token rate limits on most models, so caching raises effective throughput as well.
 
 <ExamTip>
-This is the official sample question for D2: "the same 8K-token system prompt and policy document go with every request, followed by a short, varying user message; costs and latency are too high." The answer is to **put the static content first and enable prompt caching** with a breakpoint at the end of the static part. Distractors include shortening the policy (loses information), switching to a smaller model (changes quality, needs evals), fine-tuning (not the tool for this), and batching (adds latency to a user-facing flow).
+This was the v1.0 guide's D2 sample question (it's not in the Dec 2026 guide, but cache-breakpoint placement is still tested): "the same 8K-token system prompt and policy document go with every request, followed by a short, varying user message; costs and latency are too high." The answer is to **put the static content first and enable prompt caching** with a breakpoint at the end of the static part. Distractors include shortening the policy (loses information), switching to a smaller model (changes quality, needs evals), fine-tuning (not the tool for this), and batching (adds latency to a user-facing flow).
 </ExamTip>
 
 ## Designing for cache hits

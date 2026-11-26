@@ -1,6 +1,6 @@
 # Lesson authoring guide
 
-This course prepares one specific learner for **Claude Certified Architect – Professional (CCAR-P)**. The goal is real understanding first; passing the exam should follow from it. Read `docs/exam-blueprint.md` before writing anything.
+This course prepares one specific learner for **Claude Certified Architect – Professional (CCAR-P)**. The goal is real understanding first; passing the exam should follow from it. Read `docs/exam-blueprint-v2.md` (the current v1.1 blueprint, effective 7 Dec 2026) before writing anything. `docs/exam-blueprint.md` is the older v1.0, kept for reference. Cite objectives by v1.1 skill names (the guide doesn't number them officially; the numbering in `exam-blueprint-v2.md` is ours).
 
 ## The learner
 - An experienced programmer who uses AI coding agents (Claude Code) every day. They have built MCP tools and Skills. They have little experience designing AI-powered *systems and workflows*.
@@ -149,3 +149,16 @@ Run `npx vite build` from the project root (it compiles every MDX file; ignore c
 - Also written now: safety/guardrails, safety/human-in-the-loop, safety/compliance, safety/responsible-ai. Verified facts from that batch: `inference_geo` values are only `us` and `global` (there is no EU value). Under ZDR the API does not block ineligible features, but HIPAA readiness returns a 400 for them. HIPAA readiness is not available on Claude Platform on AWS. Never put PHI in JSON schemas. The first-party Claude API is not FedRAMP authorized; FedRAMP workloads go through authorized cloud routes. Managed Agents' `auto` permission policy is not a human checkpoint.
 - Also written now: lifecycle/discovery, lifecycle/communicating, lifecycle/production-lifecycle (shared running example: accounts-payable invoice exception handling; artifacts: question bank, sizing, ADR, outcome doc, PoC→prod checklist, SLA, iterate-vs-re-architect).
 - Also written now: devprod/claude-code, devprod/team-enablement. Verified recent Claude Code facts: custom commands are merged into skills (`.claude/commands/` still works; a skill wins on a name clash); `CLAUDE.local.md` is still supported; `AGENTS.md` is read natively; auto mode is the default interactive mode (`default` is now labeled "Manual"); `-p`/SDK runs start in Manual and deny anything that needs approval; hooks fail open unless `onFailure: "block"`; `--bare` is recommended for `-p`; managed settings can be delivered from the server, MDM, a file or HKCU.
+
+## v1.1 update (Dec 2026 exam guide)
+- **Artifact-style questions.** The v1.1 exam presents an artifact (trace, config, eval table, ADR, SLA, architecture, code) and asks for the fix or decision. Both `<Quiz>` and exam-bank items take an optional `artifact`:
+  ```mdx
+  <Quiz
+    artifact={{ kind: "trace", title: "agent run 4812", body: `step 3  tool_use  refund(order=A17)\nstep 4  tool_result is_error: timeout\nstep 5  tool_use  refund(order=A17)` }}
+    question="..."
+    options={[...]}
+  />
+  ```
+  `kind` ∈ trace | config | log | adr | sla | eval | diagram | code | table | doc. `body` is plain text rendered monospaced (use `\n` or a template literal; no `${`). Bank items (`src/exam/bank/*.ts`) use the same `artifact` object and can carry `objective: '3.8'` (v1.1 numbering from `docs/exam-blueprint-v2.md`).
+- The practice-exam simulation draws 70 items by v1.1 weight (largest remainder), 10 of them hidden as unscored.
+- The new lessons for v1.1 are agents/deployment-runtime, evals/model-migration and capstone/artifact-review. Their outlines are in `docs/curriculum-gap-analysis-v1.1.md` §6a.

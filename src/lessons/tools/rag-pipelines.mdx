@@ -456,7 +456,7 @@ An index is a **derived copy** of your documents, and derived copies drift. Most
 - **Monitor the index itself:** document and chunk counts per source over time (a sudden drop means a failed ingest), staleness (time since last successful sync), empty-retrieval rate, and the share of answers with no citations.
 
 <ExamTip>
-The official sample question: after a **document refresh**, a RAG assistant gives **confident wrong answers**, and latency and the model are unchanged. Look at **retrieval and the index first**: a partial or failed re-index, stale chunks left next to new ones, or an embedding model mismatch between the index and the queries. Distractors aim at the generation side: "switch to a more capable model", "add 'only answer if sure' to the prompt", "lower the effort". Nothing changed on the generation side, so the cause is almost certainly in what was retrieved.
+The v1.0 guide's D4 sample question (dropped from the Dec 2026 guide, still a classic): after a **document refresh**, a RAG assistant gives **confident wrong answers**, and latency and the model are unchanged. Look at **retrieval and the index first**: a partial or failed re-index, stale chunks left next to new ones, or an embedding model mismatch between the index and the queries. Distractors aim at the generation side: "switch to a more capable model", "add 'only answer if sure' to the prompt", "lower the effort". Nothing changed on the generation side, so the cause is almost certainly in what was retrieved.
 </ExamTip>
 
 ## Evaluating a RAG system in two halves
@@ -493,6 +493,7 @@ The diagnostic logic is simple. **Low recall** means fix retrieval (chunking, co
 | A user sees content from a team they're not on | ACLs enforced in the prompt, not in retrieval | Pre-filter by permissions in the store |
 | Correct passages retrieved but the answer ignores them | Too many noisy chunks, poor ordering, or a weak instruction | Rerank and lower top-k; order coherently; answer-only-from-sources policy |
 | Answers with no citations | Model answering from memory | Check for empty retrieval; flag uncited answers |
+| Fluent answers on questions the corpus doesn't cover | No retrieval fallback: weak results go straight to generation | A calibrated score threshold, then a fallback ladder that ends in abstention (*Retrieval strategies for real data*) |
 
 <ExamTip>
 Map symptoms to pipeline stages. "Exact-term queries fail" → **hybrid search**. "Chunks cut tables or clauses in half" → **structure-aware chunking**. "Chunks don't make sense on their own" → **contextual retrieval** or parent-child. "Users see documents they shouldn't" → **filter at retrieval time**. "Corpus is 80 pages and rarely changes" → maybe **no RAG at all**: put it in a cached prompt. A bigger model is almost never the first answer to a retrieval problem.

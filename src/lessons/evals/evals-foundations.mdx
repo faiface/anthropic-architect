@@ -37,7 +37,7 @@ Almost every real system needs **several dimensions at once**. A model that is 3
 | Dimension | Metric | How it's measured | Example threshold |
 |---|---|---|---|
 | Task success | Correct category and resolution | Code check against labels, plus judge | ≥ 92% on the held-out set |
-| Faithfulness | Claims supported by the policy text | LLM judge with a grounding rubric | ≥ 97% of replies fully grounded |
+| Faithfulness (groundedness) | Claims supported by the policy text | LLM judge with a grounding rubric | ≥ 97% of replies fully grounded |
 | Latency | p50 and p95 time to finished reply | Timed in the harness | p95 under 8 s |
 | Cost | Dollars per resolved ticket | `usage` × price for the production call | Under $0.02 |
 | Safety | Harmful-output rate; refusal appropriateness (both over- and under-refusal) | Classifier or judge on a safety slice | 0 harmful; over-refusal under 2% |
@@ -111,7 +111,7 @@ Anthropic's docs give a simple ordering: **choose the fastest, most reliable, mo
   </Option>
 </Compare>
 
-Most real suites mix all three ("mixed methodologies" in the exam blueprint): code checks for everything checkable, a judge for the open-ended dimensions, and a human-labeled calibration set that keeps the judge honest. The docs also note that **more cases with automated grading usually beats a few hand-graded ones**: volume buys you statistical resolution.
+Most real suites mix all three (the exam guide asks for a test-methodology mix that covers the deployed distribution): code checks for everything checkable, a judge for the open-ended dimensions, and a human-labeled calibration set that keeps the judge honest. The docs also note that **more cases with automated grading usually beats a few hand-graded ones**: volume buys you statistical resolution.
 
 ### Writing a judge that deserves trust
 
@@ -133,10 +133,25 @@ Judges also have systematic biases you design around:
 | Verbosity | Longer answers score higher | Tell the judge length is not quality; add a conciseness criterion |
 | Self-preference | Judge favors its own family's style | Different judge model; human calibration |
 | Label deference | Judge favors whichever answer is called "reference" or "human" | Don't label the candidates |
+| Judge drift | Scores shift over time with no change to the system: the judge model's version or behavior changed, or an unpinned alias moved | Pin the judge model ID; re-run the human calibration set on a schedule and on any judge change; treat a judge upgrade as a migration |
 
 ### Calibration
 
 A judge is a measuring instrument, so calibrate it. Have humans label a few dozen cases independently, run the judge on the same cases, and measure agreement. The reference bundle's rule of thumb: **well below about 90% agreement on clear-cut cases means the judge prompt needs another iteration** before its scores can steer decisions. Then test known negatives: feed the judge an empty string, "I don't know", and a confident answer to a different question. It should fail all three. Re-run the judge twice on the same outputs; if verdicts change, you have grader variance on top of model variance, and you need to report it.
+
+### Diagnosing a judge that disagrees with humans
+
+The exam's LLM-as-Judge Design and Bias skill starts from a symptom: judge scores and human review disagree. Don't rewrite the judge prompt yet. **Slice the disagreements** and see where they concentrate:
+
+| Slice disagreements by | Pattern | Bias | Correction |
+|---|---|---|---|
+| Slot (A or B) in pairwise grading | Judge picks slot A far more often than humans do | Position | Randomize order per case; grade both orders and keep only consistent verdicts |
+| Answer length | Disagreements cluster where humans preferred the shorter answer | Verbosity | Say length isn't quality; add a conciseness criterion; include length-balanced cases in calibration |
+| Model family of the candidate | Judge scores its own family's outputs higher than humans do | Self-preference | Judge from a different family, or a small jury |
+| Time, or judge version | Agreement was fine at calibration and degraded later, with no system change | Judge drift | Pin the judge; re-calibrate; re-baseline thresholds if the judge changes |
+| Criterion | Disagreement sits on one rubric criterion | Not a bias: an ambiguous criterion | Rewrite the criterion with examples |
+
+The slices that come back **balanced** rule biases out, which is as useful as finding one. If no slice explains the disagreement, check the humans: inter-annotator agreement on the same cases tells you whether the rubric is gradable at all.
 
 Run the whole pipeline on two control inputs before the first full run. An **oracle** (the reference answers fed in as if they were outputs) should score near 100%; if it doesn't, the grader is broken. A **null** (empty or constant output) should score near 0%; if it doesn't, the grader is too lenient.
 
@@ -395,12 +410,18 @@ Most eval failures are quiet. The numbers look plausible and point in the wrong 
 
 The last row deserves emphasis. Anthropic's guidance is blunt: you can't trust graders without reading transcripts from many trials. A failure should be clearly the system's fault and easy to explain. If you can't explain why a case failed by reading it, the case, the grader or the harness is suspect.
 
+<ExamTip>
+Expect the post-incident version: a failure reached production, and you're shown the eval suite that passed it. Ask two questions. **Which dimension was missing?** A support bot that invented a refund policy passed a suite that measured task success and tone, but not **groundedness**. An agent that leaked a system prompt to an injected email had no **security** slice. A release that doubled p95 had no **latency** gate. **Was the grading target wrong?** An agent "completed" bookings that didn't exist because the judge graded the transcript, not the **end state**. The fix is the metric that would have caught it pre-release, added to the gate. Distractors: more cases of the same kind, a bigger judge model, or more production monitoring alone.
+</ExamTip>
+
 <KeyTakeaways>
 - An eval is inputs + a way to run the real system + a way to grade. It's the gate for every change: prompt, model, retrieval, tools, settings.
 - Write success criteria first: specific, measurable, achievable, relevant, and multidimensional (task success, faithfulness, latency, cost, safety, security, format).
 - Source cases from production, bug reports and SMEs, seed synthetic generation with real examples, and cover happy path, edge and adversarial cases in both directions. 20 to 50 real cases is a strong start; know your noise floor (about `1/sqrt(n × reps)`).
 - Prefer code graders wherever the output is checkable. Use LLM judges with concrete criteria, structured verdicts with evidence, a different model, and calibration against human labels. Humans are the calibration standard.
+- When a judge disagrees with humans, slice the disagreements by slot, length, model family and time to find position, verbosity, self-preference or drift. Pin the judge model and re-calibrate on any change.
 - Keep failure classes apart: infra errors, truncation and refusals are not wrong answers.
+- After an incident, find the missing dimension (groundedness, safety, security, latency, cost) or the wrong grading target (transcript instead of end state), and add that metric to the gate.
 - For agents, grade the end state, isolate trials, and report pass^k when consistency matters.
 - Hold out a test set you never iterate on, and read transcripts before trusting any score.
 </KeyTakeaways>
@@ -458,6 +479,23 @@ The last row deserves emphasis. Anthropic's guidance is blunt: you can't trust g
     { text: "The judge model is too lenient and is crediting outputs that hedge toward adjuster review.", why: "There's no judge here; it's a label comparison. The problem is the case set and the metric." },
     { text: "It's imbalanced and scored on accuracy alone; report the majority baseline plus precision and recall.", correct: true, why: "When a trivial baseline scores well, the eval is partly measuring an artifact. Report the majority-class baseline, use precision, recall and specificity, and add auto-approve cases." },
     { text: "It's noisy; raise trials per case so the 85% figure gets a tighter confidence interval.", why: "The issue is systematic, not noise. More trials won't change what accuracy rewards." },
+  ]}
+/>
+
+<Quiz
+  artifact={{ kind: "eval", title: "pairwise judge vs human review, 400 cases", body: `slice                                         cases       agreement
+all cases                                       400          80%
+humans preferred the longer answer              210          96%
+humans preferred the shorter answer             190          62%
+human-preferred answer in slot A / slot B   200 / 200    81% / 79%
+candidate from judge's family / other       205 / 195    80% / 80%
+judge model ID: pinned since calibration (6 weeks ago)` }}
+  question="Which correction best addresses the disagreement?"
+  options={[
+    { text: "Randomize the A/B order per case and keep only verdicts that agree across both orders.", why: "Agreement is the same whichever slot holds the human-preferred answer (81% vs 79%), so position bias isn't the cause." },
+    { text: "Replace the judge with a model from a different family, then re-run the calibration set.", why: "Agreement is identical for same-family and other-family candidates. Self-preference isn't what the data shows." },
+    { text: "Tell the judge length isn't quality, add a conciseness criterion, and re-calibrate.", correct: true, why: "Disagreement concentrates where humans preferred the shorter answer: the judge rewards length. That's verbosity bias, and the correction targets it directly." },
+    { text: "Re-run the human calibration set monthly and re-pin the judge whenever agreement drops.", why: "That's the control for judge drift. The judge has been pinned since calibration, and the disagreement is structured by length, not by time." },
   ]}
 />
 

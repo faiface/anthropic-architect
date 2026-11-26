@@ -1,6 +1,10 @@
 Most generative AI proofs of concept never reach production. Usually the model was fine. The PoC answered the wrong question. It proved that Claude *can* do the task on twenty friendly examples, and left every question that blocks a launch unanswered: what quality on real traffic, at what cost per case, under which SLA, with whose sign-off, run by which team, rolled back how. Then a model upgrade, a document refresh or a quiet change in the inputs degrades quality, and nobody notices for a month.
 
-This lesson covers the lifecycle from proof of concept to a system that improves while it runs: phase exit criteria, the production-readiness checklist, handoff to operations, SLAs and the feedback loops around them, the decision to iterate or re-architect, model deprecations, and choosing a deployment route. It covers blueprint objectives 6.3 and 6.5 with their D4 overlap. The running example is the accounts-payable (AP) exception assistant from *Discovery & requirements* and *Communicating trade-offs & documenting*.
+This lesson covers the lifecycle from proof of concept to a system that improves while it runs: phase exit criteria, the production-readiness checklist, handoff to operations, SLAs and the feedback loops around them, the decision to iterate or re-architect, model deprecations, and choosing a deployment route. It feeds four exam skills: unsupportable commitments in SLAs, operational handoff completeness, model version migration, and the route half of deployment surface selection. The running example is the accounts-payable (AP) exception assistant from *Discovery & requirements* and *Communicating trade-offs & documenting*.
+
+<Callout type="exam" title="Exam weight">
+D6 is **7%** of the v1.1 exam (about 4 of 60 scored items), down from 14%. **Exam-core here:** *SLAs and expectation alignment* (unsupportable commitments), *Handoff to operations* with its completeness checklist and runbook (handoff completeness), and the short sections on model deprecations and deployment routes, which point to their full lessons. *Iterate or re-architect?* supports root-cause and architecture-evaluation items. The phase-by-phase material, the PoC trap, piloting and the governance cadence are depth for real practice, folded into deep dives.
+</Callout>
 
 <Callout type="mental">
 **Each lifecycle phase exists to retire a specific risk, and its exit criterion is evidence that the risk is retired.** A PoC retires "can this work on our data?", a pilot retires "does it deliver the outcome with real users?", production readiness retires "can we run it safely?". Launch isn't the end: in production the same loop keeps running (measure, change, eval-gate, release), and the model under you changes on a schedule you don't control.
@@ -37,7 +41,7 @@ stateDiagram-v2
 
 The arrows back to Design matter as much as the forward ones. A PoC that fails its exit criterion is a success of the process: it cost weeks instead of a year. Say so in advance, so that a failed assumption is treated as information and not as a failed project.
 
-### The PoC trap
+<Deep title="The PoC trap">
 
 A demo is built to persuade. A PoC is built to retire a risk. Confusing the two produces the most common failure in this field:
 
@@ -55,6 +59,8 @@ For the AP assistant, the riskiest assumptions were the ERP read API (it could b
 <ExamTip>
 Scenarios where "the PoC impressed everyone but the project stalled" usually want you to spot the missing production evidence: no eval suite on representative data, no cost model against budget, no security or compliance review, no owner. The right move is to define success criteria and run evals on real data, then work through readiness. Distractors: switch to a more capable model, add features to impress further, or launch broadly and fix issues as they appear.
 </ExamTip>
+
+</Deep>
 
 ## Production readiness: the PoC-to-production checklist
 
@@ -82,7 +88,7 @@ Readiness is broader than engineering. *Production reliability patterns* has the
 Readiness questions often offer a single heroic fix ("use the most capable model", "add more prompt instructions") against a boring, complete process. Prefer the answer that produces **evidence across quality, cost, latency, security, compliance, operations and ownership**. And watch for the trap of launching without a **rollback path**: a prompt or model change that can't be reverted in minutes is an incident waiting to happen.
 </ExamTip>
 
-### Piloting without fooling yourself
+<Deep title="Piloting without fooling yourself">
 
 A pilot is the first time the system meets real users, so it's also the first time adoption and over-trust show up. Three practices keep it honest:
 
@@ -91,6 +97,8 @@ A pilot is the first time the system meets real users, so it's also the first ti
 - **Audit acceptance, not just accuracy.** High acceptance can mean good recommendations or rubber-stamping. A weekly sample where a senior clerk re-checks accepted recommendations distinguishes the two.
 
 Write the go/no-go criteria before the pilot starts, in the same terms as the requirements: minutes per exception, audited error rate, acceptance rate, cost per exception, p95 latency.
+
+</Deep>
 
 ## Handoff to operations
 
@@ -145,9 +153,29 @@ Trigger: 7-day judge-graded "correct" rate < 85%, or "misleading" > 2%
 4. Do NOT switch model or route ad hoc: fallbacks must be pre-evaluated.
 ```
 
+### Handoff completeness checklist
+
+When you review a handoff package, yours or someone else's, ask one question of every item: **could the receiving team operate the system at 3 a.m. without calling the people who built it?** These are the gaps that most often block them:
+
+| Area | The package must state | What breaks when it's missing |
+|---|---|---|
+| **Assumptions** | The assumptions register: each assumption, its owner, and the metric that shows it still holds (volume and peak, language mix, review time, input formats) | Nobody can tell when traffic has left the envelope the design was sized and evaluated for |
+| **Model** | Model ID and effort per step, **per route**, with each route's retirement date and who receives deprecation notices | A retirement arrives as an outage |
+| **Capacity and spend** | Workspace, rate-limit tier, spend limits, and who can raise them | 429s or a spend-cap stop that nobody on call is authorized to fix |
+| **Cache layout** | What sits in each cached prefix, and which edits invalidate it | A harmless-looking prompt edit multiplies cost |
+| **Integrations** | Every MCP server and tool backend: owner, pinned version or tool list, credentials in the vault, rotation owner | A credential expires or a server changes its tools, and nobody owns the fix |
+| **Data arrangement** | ZDR or HIPAA configuration, `inference_geo`, and the features that must not be used | A new feature quietly steps outside the arrangement |
+| **Evals** | Where the eval set lives, graders and thresholds, the pinned judge model, and how to run the gate | Nobody can change a prompt safely, so changes skip the gate |
+| **Runbook** | Alerts with thresholds and a first action for each; degraded mode and how to enable it; tested rollback; the model-migration procedure; escalation contacts, provider support included | The first incident is improvised |
+| **Ownership** | The RACI above, filled in for every LLM-specific asset | Prompts, evals and content decay with no owner |
+
+<ExamTip>
+v1.1 handoff items show you an excerpt of a package and ask which missing element would block the receiving team. Look for what an on-call engineer would need first and couldn't work out alone: the rollback or degraded-mode step, the model's retirement date on *this* route, the owner of an MCP server's credentials, the eval gate. Distractors add volume, not operability: a longer architecture document, more training sessions, or keeping the build team on call indefinitely.
+</ExamTip>
+
 ## SLAs and expectation alignment
 
-Objective 6.3 is about keeping what you promised aligned with what the system can deliver, and reacting well when it doesn't. *From business problem to architecture* introduced the four SLA dimensions for LLM systems (latency, availability, quality floor, cost ceiling). Here's how to turn them into a definition operations can run and a sponsor can hold you to.
+The exam's Unsupportable Commitments in Requirements and SLAs skill is about keeping what you promised aligned with what the system can deliver, and reacting well when it doesn't. *From business problem to architecture* introduced the four SLA dimensions for LLM systems (latency, availability, quality floor, cost ceiling). Here's how to turn them into a definition operations can run and a sponsor can hold you to. To review someone else's draft for commitments the architecture can't meet, use the checklist in *From business problem to architecture* › Spotting unsupportable commitments.
 
 Three terms first, because conversations go wrong when they're mixed up:
 
@@ -213,7 +241,7 @@ A few things in this definition do real work:
 SLA questions test two instincts. First, **quality belongs in the SLA as a measured statistical floor**, separate from invariants enforced in code. Promising "100% accuracy" is wrong, and so is an SLA with no quality term at all. Second, **a breach triggers a defined response**: investigate with data, then fix, roll back or re-scope. A repeated breach goes to a governance checkpoint. Distractors: quietly relaxing the target, adding prompt instructions after every miss, or switching models without running evals.
 </ExamTip>
 
-### Feedback loops and governance checkpoints
+<Deep title="Feedback loops and governance checkpoints">
 
 Expectation alignment is a rhythm, not a meeting. Each loop has its own cadence, audience and decision rights:
 
@@ -225,6 +253,8 @@ Expectation alignment is a rhythm, not a meeting. Each loop has its own cadence,
 | **Governance checkpoint** | Quarterly, and on trigger | Risk register, compliance evidence, incidents, ADR revisit triggers, model deprecations | Expand or narrow scope, approve autonomy changes, re-architect, retire |
 
 Define **review triggers** that pull a governance checkpoint forward: a quality SLA missed twice, an invariant breach, a new data category or regulation, a request to increase autonomy (e.g. auto-posting a type, per the ADR's revisit trigger), a model deprecation notice, or cost per unit drifting above the business case. Triggers keep governance proportionate: quiet when the system is healthy, immediate when it isn't.
+
+</Deep>
 
 ## Iterate or re-architect?
 
@@ -267,37 +297,18 @@ The opposite case: the weekly review shows "misleading" errors spread across unr
 
 ## Model upgrades and deprecations are lifecycle events
 
-The model under your system has its own lifecycle. Anthropic's deprecation policy (current docs) defines four states: **active**, **legacy** (no longer updated, may be deprecated later), **deprecated** (still works, has a recommended replacement and a retirement date) and **retired** (requests fail). Anthropic notifies customers with active deployments and gives **at least 60 days' notice before retiring a publicly released model**. The docs also note that deprecated models are likely to be less reliable than active ones, so don't wait until the last week to move.
-
-Two operational details matter for planning:
-
-- **Dates differ by route.** The published dates apply to Anthropic-operated platforms (the Claude API, Claude Platform on AWS, Claude Models on Google Cloud with Anthropic management, and Microsoft Foundry). Amazon Bedrock and the Google-managed Vertex AI route set their own retirement schedules. A cross-platform system can face two different deadlines for the same model.
-- **Active models have a published floor.** The model status table lists a "not sooner than" retirement date for active models (for example, Opus 5.5 lists not sooner than September 2027). Use it for roadmap planning. And use the Console's usage export, broken down by API key and model, to find every workload still calling a deprecated model.
-
-A live example as of this writing: Claude Sonnet 4.5 (`claude-sonnet-4-5-20250929`) was deprecated on September 30, 2026 and retires on November 30, 2026, with `claude-sonnet-5-5` as the recommended replacement. Any system still pinned to it has an upgrade project with a hard deadline.
-
-Handle deprecations as planned releases, not emergencies. *Models, thinking & platforms* covers the migration steps (baseline, port API changes, re-tune prompts, compare, roll out gradually). The lifecycle additions:
+The model under your system has its own lifecycle: active, legacy, deprecated, retired, with at least 60 days' notice on Anthropic-operated routes and separate schedules on Bedrock and Vertex AI. *Model version migration* covers deprecation timelines, finding every caller, reading a regression report, and choosing between pinning, re-tuning, re-baselining and deferring. What belongs on the operations calendar:
 
 | Moment | What to do |
 |---|---|
 | **When you launch** | Pin model IDs in config; route deprecation emails to the owning team, not one person's inbox; record the model's "not sooner than" date in the risk register |
-| **When a new model ships** | Run the eval suite on it in the background. If it wins on quality or cost, plan a migration on your schedule rather than the deprecation's |
-| **When a deprecation notice arrives** | Open a migration ticket with the retirement date; inventory affected workloads (usage export); schedule evals, re-tuning and a canary well before the date |
-| **After a model change** | Watch online evals and the drift dashboard closely for two to four weeks; keep the old ID deployable until the retirement date |
-| **If quality drops after an upgrade** | Roll back to the pinned previous ID if it's still available, compare both on the eval suite, find which cases regressed, fix forward (often by removing prompt workarounds written for the older model) |
+| **When a new model ships** | Run the eval suite on it in the background, and migrate on your schedule rather than a deprecation's |
+| **After a model change** | Watch online evals and the drift dashboard closely for two to four weeks; keep the old ID deployable until its retirement date |
+| **If quality drops after an upgrade** | Roll back to the pinned previous ID if it's still available, compare both on the eval suite, find which cases regressed, fix forward |
 
 ## Choosing a deployment route, and cross-platform strategy
 
-The route your API traffic takes (the Claude API directly, Claude Platform on AWS, Amazon Bedrock, Claude Models on Google Cloud, Vertex AI, Microsoft Foundry) is a lifecycle decision because it determines feature availability, compliance boundaries, billing and retirement dates for the life of the system. *Models, thinking & platforms* maps the routes and *Compliance & data governance* maps them to regulatory situations. Here's how to make the decision:
-
-| Criterion | Questions to answer | How it tends to decide |
-|---|---|---|
-| **Compliance and data** | Who must be the processor? Is there a BAA, ZDR or residency requirement? FedRAMP? | Often decisive. Regulated or government workloads may be limited to particular routes and regions |
-| **Identity and procurement** | Must traffic use existing cloud IAM? Is spend drawn from a cloud commitment or marketplace? | Pushes toward the customer's cloud: Bedrock or Claude Platform on AWS, Vertex AI or Claude on Google Cloud, Foundry |
-| **Feature availability** | Does the design need Batches, the Files API, Managed Agents, Skills via the API, the MCP connector, or betas? | First-party and Anthropic-operated routes get these first; check each needed feature on the route before committing |
-| **Latency** | Where are the users and the data? Which regional endpoints exist? | Measure p95 from your region on each candidate route. Don't assume |
-| **Cost** | List price, residency premiums (`inference_geo: "us"` at 1.1×; regional endpoints on Bedrock and Vertex at a premium), batch availability | Usually second-order unless volume is very high or batch eligibility differs |
-| **Lifecycle** | Whose deprecation schedule applies? How quickly do new models arrive? | Partner-operated routes follow their own schedules |
+The route your API traffic takes is a lifecycle decision: it fixes feature availability, compliance boundaries, billing and retirement dates for the life of the system. *Choosing a surface and a runtime* covers the decision, together with the agent runtime it constrains: find the binding constraint (residency, compliance arrangement, cloud IAM and billing, model availability), pick the route it forces, check every needed feature there, and record the trade-offs. Two criteria are easy to under-weigh: **latency** (measure p95 from your region on each candidate route rather than assuming) and **cost**, where residency premiums (`inference_geo: "us"` at 1.1×; regional endpoints on Bedrock and Vertex AI at a premium) and batch availability matter more than list price.
 
 For the AP assistant, the company already runs on AWS and wants AWS IAM and billing. The design needs nothing exotic (no Batches, no Managed Agents), so both Bedrock and Claude Platform on AWS qualify on features. The privacy team's position on EU processing then decides it, and the decision goes into an ADR with the revisit trigger "phase 2 needs a feature unavailable on the chosen route".
 
@@ -319,7 +330,7 @@ Route questions usually turn on one decisive constraint. **Existing cloud IAM an
 - Each phase retires a risk and exits on evidence: discovery (right problem), design (feasible architecture), PoC (works on our data), pilot (delivers the outcome), production (runs safely), then a permanent monitor-and-iterate loop.
 - A PoC should test the riskiest assumption on representative data with pre-agreed eval thresholds, not persuade with a happy-path demo.
 - Production readiness needs evidence and an owner for quality, outcome, cost, latency, reliability, security, compliance, oversight, observability, runbooks, rollback, change management, model lifecycle and users.
-- Hand off with explicit ownership of prompts, evals, model versions and content. Every change, including prompt edits and model upgrades, is a versioned, eval-gated, gradually rolled-out release with a fast way back.
+- Hand off with explicit ownership of prompts, evals, model versions and content, and check the package for completeness: assumptions, per-route model IDs and retirement dates, capacity and spend limits, integration owners, eval gate, degraded mode and rollback. Every change, including prompt edits and model upgrades, is a versioned, eval-gated, gradually rolled-out release with a fast way back.
 - Define SLIs, SLOs and SLAs with quality as a sampled rate over a window, invariants enforced in code, degraded mode, exclusions and an escalating breach response. Run feedback loops at operational, weekly, monthly and quarterly cadence, with triggers that pull governance forward.
 - Iterate while failures are diverse and scores improve; re-architect when failures are structural, scores plateau, or costs and latency scale with the model's choices.
 - Treat deprecations as planned releases: at least 60 days' notice on Anthropic-operated platforms, different schedules on Bedrock and Vertex AI, pinned IDs, background evals on new models, rollback after a bad upgrade.
