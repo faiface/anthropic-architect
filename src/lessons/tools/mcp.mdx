@@ -1,19 +1,19 @@
-Before MCP, every AI application integrated every system on its own. Claude Code needed a GitHub integration, Claude Desktop needed another one, and your internal support agent needed a third, each with its own schema format, auth code and bugs. With N hosts and M systems you wrote N×M integrations, and each one drifted separately.
+Before MCP, each AI application integrated each system itself. Claude Code, Claude Desktop and your support agent each needed their own GitHub integration, with its own schema format, auth code and bugs. N hosts and M systems meant N×M integrations, each drifting separately.
 
-The **Model Context Protocol** turns that into N+M. A system exposes its capabilities once, as an MCP server. Any MCP-capable host (Claude Code, Claude Desktop, the Messages API's MCP connector, the Agent SDK, Managed Agents, or your own app) can then connect to it. You have already built servers. This lesson works at the protocol level: what the host, client and server each own, what goes over the wire, how the transports and lifecycle work (and how they changed in the July 2026 revision), the full set of primitives on both sides, and how MCP plugs into each part of the Claude platform.
+The **Model Context Protocol** makes it N+M. A system exposes its capabilities once, as an MCP server, and any MCP host can connect: Claude Code, Claude Desktop, the Messages API's MCP connector, the Agent SDK, Managed Agents or your own app.
 
 <Callout type="mental">
-**The host decides, the client connects, the server offers.** A server advertises capabilities (tools, resources, prompts) and knows nothing about the model, the conversation or other servers. The host (the AI application) owns the model, the user and every trust decision: which servers to connect, which tools reach the context window, which calls need approval. MCP standardizes the boundary between the two, so either side can be swapped without touching the other.
+**The host decides, the client connects, the server offers.** A server advertises tools, resources and prompts, and knows nothing about the model, the conversation or other servers. The host (the AI application) owns the model, the user and every trust decision: which servers to connect, which tools reach the context window, which calls need approval. MCP standardizes that boundary, so either side can be swapped independently.
 </Callout>
 
 ## Architecture: hosts, clients, servers
 
-MCP has three roles, and the most common mistake is merging two of them.
+MCP has three roles. The most common mistake is merging two of them.
 
 <Terms>
-  <Term name="Host">The AI application the user interacts with: Claude Code, Claude Desktop, your support-agent backend. It runs the model, builds the context, enforces permissions and shows UI. It creates and manages clients.</Term>
-  <Term name="Client">A protocol connector inside the host, with **one client per server connection**. It speaks MCP to exactly one server and relays results back to the host.</Term>
-  <Term name="Server">A program that exposes capabilities over MCP. It can be a local subprocess (a filesystem server) or a remote service (a SaaS vendor's hosted endpoint). A server sees only the requests its own client sends.</Term>
+  <Term name="Host">The AI application the user interacts with (Claude Code, Claude Desktop, your support-agent backend). It runs the model, builds the context, enforces permissions, shows UI, and creates and manages clients.</Term>
+  <Term name="Client">A connector inside the host, **one per server connection**, that speaks MCP to exactly one server and relays results to the host.</Term>
+  <Term name="Server">A program exposing capabilities over MCP: a local subprocess (a filesystem server) or a remote service (a SaaS vendor's hosted endpoint). It sees only requests from its own client.</Term>
 </Terms>
 
 <Diagram
@@ -31,17 +31,17 @@ flowchart TD
 `}
 />
 
-This structure has security consequences that the exam likes to probe:
+Security consequences the exam likes to probe:
 
-- **Servers don't see the conversation.** A server receives `tools/call` with arguments, not the transcript. If a server needs context, the model must pass it as arguments, and the host decides whether to allow that.
-- **Servers don't see each other.** The Jira server can't call the orders server. Composition happens in the host, mediated by the model (or by code; see *Choosing integration mechanisms*).
-- **The host is the policy enforcement point.** Tool annotations, server descriptions and instructions are *claims* made by the server. The host decides what to trust.
+- **Servers don't see the conversation.** A server receives `tools/call` with arguments, not the transcript. Any context it needs, the model passes as arguments, if the host allows it.
+- **Servers don't see each other.** The Jira server can't call the orders server. The host composes them, through the model or code (*Choosing integration mechanisms*).
+- **The host is the policy enforcement point.** Tool annotations, server descriptions and instructions are the server's *claims*; the host decides what to trust.
 
-MCP is now governed as an open project under the Linux Foundation's Agentic AI Foundation, to which Anthropic donated it in December 2025. Maintainers evolve the spec through Specification Enhancement Proposals (SEPs).
+MCP is an open project under the Linux Foundation's Agentic AI Foundation, to which Anthropic donated it in December 2025. The spec evolves through Specification Enhancement Proposals (SEPs).
 
 ## The wire: JSON-RPC 2.0
 
-Every MCP message is a JSON-RPC 2.0 message. There are three kinds:
+Every MCP message is JSON-RPC 2.0, of three kinds:
 
 | Kind | Has `id`? | Expects a reply? | Example |
 |---|---|---|---|
@@ -49,18 +49,18 @@ Every MCP message is a JSON-RPC 2.0 message. There are three kinds:
 | **Response** | Yes (echoes the request's) | No | `result` object, or `error` with `code` and `message` |
 | **Notification** | No | No | `notifications/progress`, `notifications/tools/list_changed` |
 
-Methods are namespaced by primitive (`tools/*`, `resources/*`, `prompts/*`). Every params and result object can carry a `_meta` object for protocol metadata. As you'll see, the current revision moved a lot of protocol state into `_meta`.
+Methods are namespaced by primitive (`tools/*`, `resources/*`, `prompts/*`). Any params or result object can carry `_meta` for protocol metadata, where the current revision moved much of the protocol's state.
 
-Two error channels exist, and mixing them up is a classic server bug:
+Confusing the two error channels is a classic server bug:
 
-- **Protocol errors** are JSON-RPC errors: unknown tool, malformed request, server crash. The request failed as a request. Clients may or may not show these to the model.
-- **Tool execution errors** are *successful* responses whose result has `isError: true` and a text explanation: bad date format, record not found, business rule violated. The model sees them and can self-correct.
+- **Protocol errors** are JSON-RPC errors (unknown tool, malformed request, server crash): the request failed as a request. Clients may not show them to the model.
+- **Tool execution errors** are *successful* responses with `isError: true` and a text explanation (bad date format, record not found, business rule violated). The model sees them and can self-correct.
 
-This is the same contract as `is_error` on `tool_result` in the Messages API (*Tool use under the hood*). If you raise a protocol error for "order not found", the model may never learn why the call failed.
+It's the contract of `is_error` on `tool_result` in the Messages API (*Tool use under the hood*). Raise a protocol error for "order not found", and the model may never learn why the call failed.
 
 ## Lifecycle: two eras of the protocol
 
-MCP versions are dates, marking the last backwards-incompatible change. The current revision is **2026-07-28**, and it changed the lifecycle fundamentally. You need to understand both versions: most deployed servers, SDK v1 code, tutorials and probably the July 2026 exam guide assume the older handshake model, while new SDKs and clients speak the stateless model and fall back when they need to.
+MCP versions are dates marking the last backwards-incompatible change. The current revision, **2026-07-28**, rebuilt the lifecycle. Know both: most deployed servers, SDK v1 code, tutorials and probably the July 2026 exam guide assume the older handshake, while new SDKs and clients speak the stateless model and fall back as needed.
 
 ### Legacy (2025-11-25 and earlier): a stateful handshake
 
@@ -104,19 +104,19 @@ The connection has three phases: **initialize → operation → shutdown**.
   </Turn>
 </Trace>
 
-**Capability negotiation** is the important idea. Each side declares what it supports, and neither may use a feature the other didn't declare. A server must not send an elicitation request to a client that didn't declare `elicitation`. A client shouldn't expect `notifications/tools/list_changed` from a server that didn't set `listChanged: true`. Optional features are discovered rather than assumed, which is how MCP evolves without breaking old peers.
+**Capability negotiation** is the key idea: neither side may use a feature the other didn't declare. A server must not send elicitation requests to a client that didn't declare `elicitation`, and a client shouldn't expect `notifications/tools/list_changed` from a server without `listChanged: true`. Because optional features are discovered, not assumed, MCP evolves without breaking old peers.
 
-The negotiated state lives for the connection. Over HTTP, the server issued an `Mcp-Session-Id` header that the client echoed on every request, and the session ended with an HTTP DELETE. Shutdown on stdio meant closing the server's stdin, then escalating to SIGTERM and SIGKILL if the process didn't exit.
+The negotiated state lived for the connection. Over HTTP, the client echoed a server-issued `Mcp-Session-Id` header on every request, and an HTTP DELETE ended the session. On stdio, shutdown meant closing the server's stdin, then SIGTERM and SIGKILL if the process didn't exit.
 
 ### Current (2026-07-28): stateless, per-request metadata
 
-The handshake turned out to be the main obstacle to running MCP servers like ordinary web services. Sessions pinned clients to replicas, needed sticky load balancing or shared session stores, and broke on redeploys. Revision 2026-07-28 removed them:
+The handshake was the main obstacle to running MCP servers like ordinary web services: sessions pinned clients to replicas, needed sticky load balancing or shared session stores, and broke on redeploys. 2026-07-28 removed them:
 
-- **No `initialize`, no `notifications/initialized`, no protocol-level sessions.** Every request carries its protocol version and the client's capabilities in `_meta` (`io.modelcontextprotocol/protocolVersion`, `io.modelcontextprotocol/clientCapabilities`, and optionally `io.modelcontextprotocol/clientInfo`). The server accepts or rejects each request independently.
-- **`server/discover`** is a mandatory RPC that returns the server's `supportedVersions`, capabilities, identity and `instructions` in one call. Clients *may* call it first. They don't have to.
-- **Version mismatch** returns an `UnsupportedProtocolVersionError` (code `-32022`) listing the versions the server supports, and the client retries with one of them.
-- **Cross-call state uses explicit handles.** A server that needs a shopping cart or an open browser context returns a handle (`basket_id`) from one tool, and the model passes it back as an argument. The spec warns that a handle is a name, not a credential: the server must still check that the caller is authorized for it on every call.
-- **Every result carries `resultType`**: `"complete"` for ordinary results, `"input_required"` when the server needs more input (more on that below).
+- **No `initialize`, `notifications/initialized` or protocol-level sessions.** Each request carries the protocol version and client capabilities in `_meta` (`io.modelcontextprotocol/protocolVersion`, `io.modelcontextprotocol/clientCapabilities`, optionally `io.modelcontextprotocol/clientInfo`), and the server accepts or rejects it independently.
+- **`server/discover`** is a mandatory RPC returning `supportedVersions`, capabilities, identity and `instructions`. Clients *may* call it first but needn't.
+- **A version mismatch** returns `UnsupportedProtocolVersionError` (code `-32022`) listing supported versions, and the client retries with one.
+- **Cross-call state uses explicit handles.** A server needing a shopping cart or an open browser context returns a handle (`basket_id`) that the model passes back as an argument. Per the spec, a handle is a name, not a credential: check the caller's authorization for it on every call.
+- **Every result carries `resultType`**: `"complete"`, or `"input_required"` when the server needs more input (below).
 
 <Trace title="Current revision: a self-describing request">
   <Turn who="code" title="client → tools/call (no prior handshake)">
@@ -149,28 +149,30 @@ The handshake turned out to be the main obstacle to running MCP servers like ord
   </Turn>
 </Trace>
 
-Interoperability is handled by probing. On stdio, a "dual-era" client sends `server/discover` first: a `DiscoverResult` means modern, any other error or a timeout means legacy, so it falls back to `initialize`. Over HTTP, it tries a modern request and inspects the body of a `400`. A dual-era server answers both: requests with modern `_meta` are served statelessly, and an `initialize` selects legacy semantics for that connection. In practice the SDKs do this for you. The Python SDK v2 implements 2026-07-28 and serves both eras from the same app. Claude Code's current client runtime asks each server whether it supports 2026-07-28 and uses the older protocol with servers that don't.
+The eras interoperate by probing. On stdio, a "dual-era" client sends `server/discover` first: a `DiscoverResult` means modern, while any other error or a timeout means legacy, so it falls back to `initialize`. Over HTTP, it tries a modern request and inspects the body of a `400`. A dual-era server serves modern `_meta` requests statelessly and treats an `initialize` as selecting legacy semantics for that connection.
+
+The SDKs handle this. Python SDK v2 implements 2026-07-28 and serves both eras from one app. Claude Code's client runtime asks each server whether it supports 2026-07-28 and uses the older protocol if not.
 
 <ExamTip>
-Expect lifecycle questions framed around the **concepts**, which survived the revision: capabilities are negotiated rather than assumed, a server can't use a client feature the client didn't declare, and the protocol version is agreed explicitly. If a question describes `initialize` → `initialized` → operation, it's describing the handshake era. That's correct for those versions; don't "fix" it. If an answer option claims MCP requires sticky sessions for horizontal scaling, that's true of legacy HTTP sessions and exactly what the current revision removed.
+Lifecycle questions test the **concepts** that survived the revision: capabilities are negotiated, not assumed; a server can't use an undeclared client feature; the version is agreed explicitly. Trigger: `initialize` → `initialized` → operation. Right move: recognize the handshake era (correct for those versions) and don't "fix" it. Distractor: "MCP requires sticky sessions for horizontal scaling", true only of legacy HTTP sessions, which the current revision removed.
 </ExamTip>
 
 ## Transports
 
-MCP defines two standard transports. The message format is identical; only the delivery changes.
+Two standard transports carry identical messages:
 
 <Compare>
   <Option title="stdio">
-    The host **launches the server as a subprocess** and exchanges newline-delimited JSON-RPC over stdin/stdout. The server must write nothing to stdout except MCP messages; logs go to stderr. (A stray `print()` in a stdio server corrupts the stream, a classic bug.) There's no network listener, so the attack surface is small, and per the spec, credentials come **from the environment**, not OAuth. Fits developer tools, local files, and a single user on a single machine.
+    The host **launches the server as a subprocess** and exchanges newline-delimited JSON-RPC over stdin/stdout. Only MCP messages may go to stdout; logs go to stderr (a stray `print()` corrupting the stream is a classic bug). No network listener means a small attack surface, and per the spec, credentials come **from the environment**, not OAuth. For developer tools, local files, one user on one machine.
   </Option>
   <Option title="Streamable HTTP">
-    The server is an **independent process at one HTTP endpoint** (e.g. `https://mcp.example.com/mcp`). Every client message is a POST. The server answers each request with either a single JSON body or an **SSE stream scoped to that request**, which carries progress notifications and then the final response. Fits shared, remote, multi-user servers, SaaS integrations and anything behind enterprise auth. OAuth 2.1 authorization applies here.
+    The server is an **independent process at one HTTP endpoint** (e.g. `https://mcp.example.com/mcp`). Each client message is a POST, answered with a single JSON body or an **SSE stream scoped to that request** (progress notifications, then the final response). For shared, remote, multi-user servers, SaaS integrations and anything behind enterprise auth. OAuth 2.1 authorization applies.
   </Option>
 </Compare>
 
-The original **HTTP+SSE transport** (2024-11-05), which used a separate long-lived GET stream plus a POST endpoint, has been deprecated since 2025-03-26. You'll still see `--transport sse` in tools for old servers, and Claude Code now tries HTTP first and falls back to SSE automatically. New servers should use Streamable HTTP.
+The original **HTTP+SSE transport** (2024-11-05: a long-lived GET stream plus a POST endpoint) has been deprecated since 2025-03-26. Old servers still use `--transport sse`, and Claude Code tries HTTP first, falling back to SSE automatically. Build new servers on Streamable HTTP.
 
-What changed in Streamable HTTP in 2026-07-28:
+What 2026-07-28 changed in Streamable HTTP:
 
 | Before (2025-03-26 to 2025-11-25) | Now (2026-07-28) |
 |---|---|
@@ -180,15 +182,15 @@ What changed in Streamable HTTP in 2026-07-28:
 | Streams resumable via `Last-Event-ID` | Not resumable. A broken stream loses the request, and the client re-issues it with a new ID. |
 | `MCP-Protocol-Version` header | Still required, plus `Mcp-Method` and `Mcp-Name` headers mirrored from the body, so gateways and WAFs can route and rate-limit without parsing JSON. Servers must reject a header/body mismatch. |
 
-Two transport-level security rules matter for architects. HTTP servers **must validate the `Origin` header** (to block DNS-rebinding attacks from web pages), and local HTTP servers **should bind to 127.0.0.1**, not 0.0.0.0. A local MCP server listening on all interfaces without auth is an unauthenticated API on the corporate network.
+Two transport security rules: HTTP servers **must validate the `Origin` header** to block DNS-rebinding attacks from web pages, and local HTTP servers **should bind to 127.0.0.1**, not 0.0.0.0. A local server listening on all interfaces without auth is an unauthenticated API on the corporate network.
 
 <ExamTip>
-"stdio or HTTP?" is a **deployment** question, not a preference. One developer's machine with local resources → stdio, credentials in env vars. A capability shared by a team, a vendor-hosted integration, anything multi-tenant, or anything the Messages API's MCP connector or Managed Agents must reach → Streamable HTTP with OAuth. Both cloud features require a publicly reachable HTTPS server: they can't spawn your local process.
+Trigger: "stdio or HTTP?" It's a **deployment** question, not a preference. Right move: one developer's machine with local resources → **stdio** with env-var credentials. Team-shared, vendor-hosted, multi-tenant, or reached by the MCP connector or Managed Agents → **Streamable HTTP with OAuth**. Both cloud features need a publicly reachable HTTPS server; they can't spawn your local process.
 </ExamTip>
 
 ## Server primitives
 
-A server can offer three kinds of things. The useful way to tell them apart is by **who decides when they're used**:
+Tell the three server primitives apart by **who decides when they're used**:
 
 | Primitive | Controlled by | What it is | Methods |
 |---|---|---|---|
@@ -198,7 +200,7 @@ A server can offer three kinds of things. The useful way to tell them apart is b
 
 ### Tools in detail
 
-A tool definition has a `name`, optional `title` (for display), `description`, `inputSchema` (JSON Schema, 2020-12 by default), optional `outputSchema`, and optional `annotations`. Everything from *Designing tools for agents* applies unchanged. An MCP tool description is a prompt, written for a non-deterministic caller.
+A tool definition has `name`, an optional display `title`, `description`, `inputSchema` (JSON Schema, 2020-12 by default), and optional `outputSchema` and `annotations`. *Designing tools for agents* applies unchanged: the description is a prompt for a non-deterministic caller.
 
 <Trace title="Discovery and invocation">
   <Turn who="code" title="client → tools/list">
@@ -208,7 +210,7 @@ A tool definition has a `name`, optional `title` (for display), `description`, `
 ```
 
   </Turn>
-  <Turn who="server" title="server → tool definitions" note="ttlMs/cacheScope (new in 2026-07-28) let clients cache the list. Servers should return tools in a deterministic order, which keeps the host's prompt cache stable.">
+  <Turn who="server" title="server → tool definitions" note="ttlMs/cacheScope (new in 2026-07-28) let clients cache the list. Return tools in a deterministic order to keep the host's prompt cache stable.">
 
 ```json
 {"jsonrpc": "2.0", "id": 2, "result": {
@@ -258,61 +260,61 @@ A tool definition has a `name`, optional `title` (for display), `description`, `
   </Turn>
 </Trace>
 
-Notice what the host does in the middle. Claude never speaks MCP. The host lists tools over MCP, converts them into tool definitions in the Messages API request, receives `tool_use` blocks, calls `tools/call`, and converts the MCP result back into a `tool_result`. MCP is the protocol between host and server, and the Messages API is the protocol between host and model.
+Claude never speaks MCP. The host lists tools over MCP, converts them into Messages API tool definitions, receives `tool_use` blocks, calls `tools/call`, and converts the result back into a `tool_result`. MCP connects host and server; the Messages API connects host and model.
 
 Results come in two forms:
 
-- **Unstructured `content`**: an array of text, image, audio, `resource_link` (a URI the client can fetch later) and embedded `resource` blocks. This is what the model reads.
-- **`structuredContent`**: a JSON value conforming to the tool's `outputSchema`, if one is declared. It's for programs (the host, downstream code, UI), not for constraining the model. For backwards compatibility, a tool returning structured content should also return the serialized JSON as a text block. Don't confuse this with the Messages API's *structured outputs*, which constrain what Claude generates. `structuredContent` is data the server produces.
+- **Unstructured `content`**: text, image, audio, `resource_link` (a URI the client can fetch later) and embedded `resource` blocks. The model reads this.
+- **`structuredContent`**: JSON matching the tool's `outputSchema`, if declared, for programs (the host, downstream code, UI), not for constraining the model. For backwards compatibility, also return it serialized as a text block. Unlike the Messages API's *structured outputs*, which constrain what Claude generates, this is data the server produces.
 
-**Tool annotations** describe behavior: `readOnlyHint` (default false), `destructiveHint` (default true, meaningful only for non-read-only tools), `idempotentHint` (default false) and `openWorldHint` (default true, meaning the tool touches external systems). Hosts use them for UX and scheduling. Claude Code, for example, runs `readOnlyHint` tools in parallel and can safely repeat an `idempotentHint` call that was in flight when a connection dropped. But the spec is explicit: **clients must treat annotations as untrusted unless the server is trusted.** A malicious or buggy server can label `delete_all_records` as read-only. Annotations are hints for a cooperative ecosystem, not a security control.
+**Tool annotations** describe behavior: `readOnlyHint` (default false), `destructiveHint` (default true, meaningful only for non-read-only tools), `idempotentHint` (default false) and `openWorldHint` (default true: the tool touches external systems). Hosts use them for UX and scheduling: Claude Code runs `readOnlyHint` tools in parallel and can safely repeat an `idempotentHint` call that was in flight when a connection dropped. But per the spec, **clients must treat annotations as untrusted unless the server is trusted.** A malicious or buggy server can label `delete_all_records` read-only. Annotations are cooperative hints, not a security control.
 
 ### Resources
 
-Resources are data identified by a URI (`file:///repo/README.md`, `postgres://crm/schema/accounts`, `orders://A-1042/invoice`). `resources/list` enumerates concrete resources, `resources/templates/list` exposes **URI templates** (RFC 6570, e.g. `orders://{order_id}/invoice`) for parameterized access, and `resources/read` returns contents as text or base64 blobs with a MIME type. Clients can subscribe to changes and receive `notifications/resources/updated`.
+Resources are URI-addressed data (`file:///repo/README.md`, `postgres://crm/schema/accounts`, `orders://A-1042/invoice`). `resources/list` enumerates concrete resources, `resources/templates/list` exposes **URI templates** (RFC 6570, e.g. `orders://{order_id}/invoice`) for parameterized access, and `resources/read` returns text or base64 blobs with a MIME type. Clients can subscribe and receive `notifications/resources/updated`.
 
-The defining property is **application control**. The model doesn't decide to read a resource. The host or the user decides to attach one: Claude Code lets you type `@orders:orders://A-1042/invoice` to pull a resource into the prompt. That makes resources the right primitive for context the *user* chooses (a schema, a document, a log), and tools the right primitive for things the *model* should fetch on its own. If you find yourself writing a `get_schema` tool that the model calls every time, ask whether it should be a resource the host attaches once.
+Resources are **application-controlled**: the host or user attaches them, not the model. In Claude Code, `@orders:orders://A-1042/invoice` pulls one into the prompt. Use resources for context the *user* chooses (a schema, a document, a log) and tools for what the *model* should fetch itself. A `get_schema` tool called every time may be better as a resource attached once.
 
 ### Prompts
 
-Prompts are user-invoked templates with named arguments. `prompts/get` returns a list of messages ready to drop into the conversation. Claude Code surfaces each one as a slash command, `/servername:promptname`, also runnable as `/mcp__servername__promptname`. Prompts are how a server ships *workflows* ("review this PR against our checklist") alongside its tools. Compared with a Skill, a prompt is explicitly triggered by the user and lives with the server. A Skill is model-triggered by its description and lives in the host's environment (*Prompt caching, modular prompts & Skills*).
+Prompts are user-invoked templates with named arguments; `prompts/get` returns messages ready to drop into the conversation. Claude Code shows each as a slash command, `/servername:promptname` (also `/mcp__servername__promptname`). They let a server ship *workflows* ("review this PR against our checklist") with its tools. A prompt is user-triggered and lives with the server. A Skill is model-triggered by its description and lives in the host's environment (*Prompt caching, modular prompts & Skills*).
 
 ## Client primitives: what servers can ask of hosts
 
-MCP is bidirectional. Servers can also request things from the client, but only for features the client declared.
+Servers can also request things from the client, but only features the client declared.
 
 <Terms>
-  <Term name="Elicitation">The server asks the **user** for input mid-operation. **Form mode** collects structured data through the host's UI using a restricted flat schema (strings, numbers, booleans, enums). Servers **must not** request passwords, API keys, tokens or payment credentials this way. **URL mode** (added in 2025-11-25) sends the user to a URL for sensitive interactions such as a third-party OAuth consent or a payment page, so the data never passes through the client or the model. Responses are `accept`, `decline` or `cancel`. Hosts must show which server is asking, and for URL mode, show the full URL and get consent before opening it.</Term>
-  <Term name="Sampling">The server asks the **host's model** for a completion (`sampling/createMessage`), so a server can use an LLM without its own API key, with the host keeping control of the model and showing the request to the user. **Deprecated in 2026-07-28**: the recommended migration is to call an LLM provider API directly.</Term>
-  <Term name="Roots">The client tells the server which filesystem roots (project directories) it may work in. **Deprecated in 2026-07-28**: pass directories as tool parameters, resource URIs or server configuration instead.</Term>
+  <Term name="Elicitation">The server asks the **user** for input mid-operation. **Form mode** collects data in the host's UI with a restricted flat schema (strings, numbers, booleans, enums), and **must not** request passwords, API keys, tokens or payment credentials. **URL mode** (added in 2025-11-25) sends the user to a URL for sensitive steps such as third-party OAuth consent or a payment page, so the data never passes through the client or the model. Responses are `accept`, `decline` or `cancel`. Hosts must show which server is asking and, in URL mode, show the full URL and get consent before opening it.</Term>
+  <Term name="Sampling">The server asks the **host's model** for a completion (`sampling/createMessage`), using an LLM without its own API key while the host controls the model and shows the request to the user. **Deprecated in 2026-07-28**: call an LLM provider API directly instead.</Term>
+  <Term name="Roots">The client tells the server which filesystem roots (project directories) it may work in. **Deprecated in 2026-07-28**: pass directories as tool parameters, resource URIs or server configuration.</Term>
 </Terms>
 
-Logging (`notifications/message` with a level) was deprecated in the same revision, in favor of stderr for stdio servers and OpenTelemetry for observability. Deprecated features keep working for at least twelve months under MCP's new feature-lifecycle policy, so you'll still meet them.
+The same revision deprecated logging (`notifications/message` with a level) in favor of stderr for stdio servers and OpenTelemetry. Under MCP's new feature-lifecycle policy, deprecated features keep working for at least twelve months, so you'll still meet them.
 
 ### How servers ask in the current revision: multi round-trip requests
 
-In the legacy protocol, a server sent its own JSON-RPC request (`elicitation/create`) to the client in the middle of handling a `tools/call`. That needs a back-channel and per-connection state. In 2026-07-28 the server instead **returns** the question as an interim result, and the client retries the original call with the answer:
+Legacy servers sent their own JSON-RPC request (`elicitation/create`) to the client mid-`tools/call`, which needs a back-channel and per-connection state. In 2026-07-28 the server **returns** the question as an interim result, and the client retries the call with the answer:
 
 <Steps>
   <Step title="Initial call">Client sends `tools/call` (id 1) for `book_meeting`.</Step>
-  <Step title="Server needs input">Server replies with `resultType: "input_required"`, an `inputRequests` map (e.g. an `elicitation/create` form asking which calendar to use) and an opaque `requestState` blob.</Step>
-  <Step title="Client gathers input">The host shows the form. The user answers.</Step>
+  <Step title="Server needs input">Server replies `resultType: "input_required"` with an `inputRequests` map (e.g. an `elicitation/create` form asking which calendar to use) and an opaque `requestState` blob.</Step>
+  <Step title="Client gathers input">The host shows the form; the user answers.</Step>
   <Step title="Retry">Client sends `tools/call` again with a **new id**, the original arguments, `inputResponses` keyed like the requests, and `requestState` echoed unchanged.</Step>
   <Step title="Complete">Server reconstitutes its state from the retry alone and returns `resultType: "complete"`.</Step>
 </Steps>
 
-Because `requestState` travels through the client, the spec requires servers to treat it as **attacker-controlled input**: integrity-protect it (HMAC or AEAD) if it influences authorization or business logic, and bind it to the authenticated principal with a short expiry. That's the price of statelessness.
+The price of statelessness: `requestState` passes through the client, so the spec requires servers to treat it as **attacker-controlled input**. Integrity-protect it (HMAC or AEAD) if it affects authorization or business logic, and bind it to the authenticated principal with a short expiry.
 
 ### Notifications and utilities
 
-- **List changes**: `notifications/tools/list_changed` (and the prompts and resources equivalents) tell the host to re-fetch a list. Claude Code refreshes tools in place when it receives one. Changing tools mid-conversation has a cost, though: it changes the tool definitions at the front of the prompt and invalidates the prompt cache (*Prompt caching, modular prompts & Skills*). The MCP connector's newest beta lets you **pin** a server's tool list for that reason.
+- **List changes**: `notifications/tools/list_changed` (and the prompt and resource equivalents) tell the host to re-fetch; Claude Code refreshes tools in place. But changing tools mid-conversation changes the front of the prompt and invalidates the cache (*Prompt caching, modular prompts & Skills*), so the MCP connector's newest beta lets you **pin** a server's tool list.
 - **Progress**: `notifications/progress` flows on the response stream of a long-running request.
 - **Cancellation**: on stdio the client sends `notifications/cancelled`. On Streamable HTTP, closing the request's SSE stream *is* the cancellation.
-- **Extensions**: optional features negotiated through an `extensions` capability, such as `io.modelcontextprotocol/tasks` (long-running, pollable work) and `io.modelcontextprotocol/ui` (MCP Apps, interactive UI rendered by the host).
+- **Extensions**: optional features negotiated via an `extensions` capability, e.g. `io.modelcontextprotocol/tasks` (long-running, pollable work) and `io.modelcontextprotocol/ui` (MCP Apps: interactive UI the host renders).
 
 ## Building a server: the Python SDK
 
-You've built servers before, so this is about the shape of the current SDK. The official `mcp` package is on **v2**, which implements 2026-07-28 while still serving older clients. The high-level class formerly called `FastMCP` (`from mcp.server.fastmcp import FastMCP`) is now **`MCPServer`**, and the old import path is gone. Code you find online written against v1 needs that rename.
+The official `mcp` package is on **v2**: it implements 2026-07-28 and still serves older clients. The high-level class `FastMCP` (`from mcp.server.fastmcp import FastMCP`) is now **`MCPServer`**, and the old import path is gone, so v1 code found online needs the rename.
 
 ```python title="orders_server.py"
 from typing import Literal
@@ -361,13 +363,13 @@ if __name__ == "__main__":
     mcp.run()  # stdio by default; mcp.run(transport="streamable-http", port=8000) serves /mcp
 ```
 
-What the SDK derives for you: the `inputSchema` from type hints, an `outputSchema` from the Pydantic return type (with `structuredContent` plus a text fallback in each result), input validation errors returned to the model *before* your function runs, and a resource template from the URI pattern. Raising `ToolError` produces `isError: true`. Raising `MCPError` produces a JSON-RPC protocol error, which the model may never see. The docs' rule of thumb: if a smarter model could have avoided the error, it's a `ToolError`.
+The SDK derives `inputSchema` from type hints, `outputSchema` from the Pydantic return type (each result gets `structuredContent` plus a text fallback), and a resource template from the URI pattern. It returns input validation errors to the model *before* your function runs. `ToolError` produces `isError: true`; `MCPError` produces a JSON-RPC protocol error the model may never see. The docs' rule of thumb: if a smarter model could have avoided the error, it's a `ToolError`.
 
-Transport options such as `host`, `port`, `json_response` and `stateless_http` go to `run()` (or the ASGI app builders), not the constructor. Note one SDK-level consequence of the new revision: with `json_response=True`, or for clients on 2026-07-28, a handler that tries to call back to the client mid-request (the old `ctx.elicit()` style) fails. v2 tools that need user input *return* the question instead, following the multi round-trip pattern.
+Transport options (`host`, `port`, `json_response`, `stateless_http`) go to `run()` or the ASGI app builders, not the constructor. With `json_response=True`, or for 2026-07-28 clients, a handler that calls back to the client mid-request (the old `ctx.elicit()` style) fails. v2 tools needing user input *return* the question, following the multi round-trip pattern.
 
 ## MCP in Claude Code
 
-Claude Code is the MCP host you use most, and its configuration model is a frequent exam topic.
+Claude Code is the host you use most, and its configuration is a frequent exam topic.
 
 ```bash
 # Remote server over Streamable HTTP, shared with the team via .mcp.json
@@ -388,9 +390,9 @@ claude mcp remove orders
 | `project` | `.mcp.json` in the repo root | **Yes, via git** | Servers the whole team needs for this repo |
 | `user` | `~/.claude.json` | No | Your personal servers across all projects |
 
-When the same server name is defined in several places, precedence is local, then project, then user, then plugin-provided servers, then claude.ai connectors, and whole entries are used rather than merged. An organization can also push servers through managed settings, which outrank all of these (*Claude Code, configured properly* covers managed policy).
+When several places define the same server name, precedence is local, project, user, plugin-provided servers, then claude.ai connectors, and the winning entry is used whole, not merged. An organization's managed settings can push servers that outrank all of these (*Claude Code, configured properly*).
 
-The shared file is where secrets go wrong. **Never commit a token to `.mcp.json`.** Use environment-variable expansion, which works in `command`, `args`, `env`, `url` and `headers`:
+**Never commit a token to `.mcp.json`.** Use environment-variable expansion, which works in `command`, `args`, `env`, `url` and `headers`:
 
 ```json title=".mcp.json"
 {
@@ -409,24 +411,24 @@ The shared file is where secrets go wrong. **Never commit a token to `.mcp.json`
 }
 ```
 
-`${VAR}` expands to the variable, and `${VAR:-default}` supplies a fallback when it's unset. Each developer provides their own values, and the file stays safe to commit. For servers that support OAuth, there's no token in the file at all: each user runs `/mcp` once, signs in through the browser, and Claude Code stores and refreshes the token. Because a project `.mcp.json` arrives via `git pull` and can launch arbitrary commands, Claude Code **asks each user to approve** project-scoped servers before using them in interactive sessions.
+`${VAR}` expands to the variable; `${VAR:-default}` falls back when it's unset. Each developer supplies their own values, so the file is safe to commit. OAuth-capable servers need no token in the file: each user runs `/mcp` once and signs in through the browser, and Claude Code stores and refreshes the token. Because a project `.mcp.json` arrives via `git pull` and can launch arbitrary commands, Claude Code **asks each user to approve** project-scoped servers before using them in interactive sessions.
 
-Inside a session, MCP shows up in four places:
+In a session, MCP shows up in four places:
 
-- **Tools** are named `mcp__<server>__<tool>`, e.g. `mcp__orders__get_order`. These full names are what you use in permission rules (`allow`/`deny`), hook matchers and Agent SDK `allowed_tools`. `mcp__orders__*` matches a whole server.
+- **Tools** are named `mcp__<server>__<tool>` (e.g. `mcp__orders__get_order`), the names used in permission rules (`allow`/`deny`), hook matchers and Agent SDK `allowed_tools`. `mcp__orders__*` matches a whole server.
 - **Resources** are attached with `@server:uri`, e.g. `@orders:orders://A-1042/invoice`.
-- **Prompts** appear as slash commands, `/orders:refund_review`.
-- **Elicitation** requests appear as interactive dialogs. For the servers in your own configuration, Claude Code declares both form and URL modes.
+- **Prompts** are slash commands, `/orders:refund_review`.
+- **Elicitation** requests are interactive dialogs. For servers in your own configuration, Claude Code declares both form and URL modes.
 
-**Tool search is on by default** in Claude Code: MCP tool definitions are deferred, and only tool names and server instructions load at session start, with full definitions fetched when Claude needs them. That's why server `instructions` and the first lines of tool descriptions matter so much: they're what search matches against. Claude Code also caps MCP output (a warning above 10,000 tokens, a default limit of 25,000, configurable with `MAX_MCP_OUTPUT_TOKENS`), which is a reminder to filter results at the source.
+**Tool search is on by default**: only tool names and server instructions load at session start, and full definitions are fetched when Claude needs them. Search matches server `instructions` and the first lines of tool descriptions, so those matter most. Claude Code also caps MCP output (a warning above 10,000 tokens, a default limit of 25,000, configurable with `MAX_MCP_OUTPUT_TOKENS`), a reminder to filter at the source.
 
 <ExamTip>
-The canonical scenario: "The team needs the same Jira and internal-docs servers in Claude Code, configured consistently, without sharing anyone's credentials." Answer: **project scope (`.mcp.json` committed to the repo) with `${VAR}` expansion or per-user OAuth for secrets.** Distractors: each developer adds the server at user scope (inconsistent, no review), committing tokens in `.mcp.json` (leaks), or putting connection instructions in `CLAUDE.md` (text can't configure a connection). If the requirement is *org-wide policy* (only approved servers anywhere), the answer moves up to managed settings, not the repo.
+Trigger: "The team needs the same Jira and internal-docs servers in Claude Code, configured consistently, without sharing anyone's credentials." Right move: **project scope (`.mcp.json` committed to the repo) with `${VAR}` expansion or per-user OAuth for secrets.** Distractors: per-developer user scope (inconsistent, no review), tokens committed in `.mcp.json` (leaks), connection instructions in `CLAUDE.md` (text can't configure a connection). For *org-wide policy* (only approved servers anywhere), the answer moves up to managed settings.
 </ExamTip>
 
 ## MCP in the Claude API: the MCP connector
 
-The Messages API can act as the MCP client for you. You pass server URLs, and Anthropic's infrastructure connects to them, lists their tools and executes calls within the same API request. No MCP client code on your side.
+The Messages API can be your MCP client: pass server URLs, and Anthropic's infrastructure connects, lists their tools and executes calls within the same API request. You write no MCP client code.
 
 ```python title="connector.py"
 import anthropic
@@ -464,21 +466,23 @@ for block in response.content:
         print(block.text)
 ```
 
-The two parameters go together. Every entry in `mcp_servers` must be referenced by exactly one `mcp_toolset` in `tools`, and the toolset is where you allowlist or denylist tools and set `defer_loading: true` for use with tool search. MCP calls behave like server tools: the `mcp_tool_use` and `mcp_tool_result` blocks appear in the assistant's content, and you never send a `tool_result` for them.
+Every `mcp_servers` entry must be referenced by exactly one `mcp_toolset` in `tools`, where you allowlist or denylist tools and set `defer_loading: true` for tool search. MCP calls behave like server tools: `mcp_tool_use` and `mcp_tool_result` blocks appear in the assistant's content, and you never send a `tool_result` for them.
 
-The limitations are the architectural decision points:
+The limitations drive the architecture:
 
-- **Tools only.** Resources and prompts aren't supported through the connector.
-- **Remote HTTPS servers only** (Streamable HTTP or SSE). A local stdio server can't be reached.
-- **You own OAuth.** The API takes a bearer token. Obtaining it and refreshing it is your application's job.
-- **Not ZDR-eligible.** Tool definitions and results are retained under standard policy. That can rule it out for a zero-data-retention customer (*Compliance & data governance*).
+- **Tools only**: no resources or prompts.
+- **Remote HTTPS servers only** (Streamable HTTP or SSE): no local stdio servers.
+- **You own OAuth**: the API takes a bearer token, and your application obtains and refreshes it.
+- **Not ZDR-eligible**: tool definitions and results are retained under standard policy, which can rule it out for a zero-data-retention customer (*Compliance & data governance*).
 - **Availability:** beta on the Claude API, Claude Platform on AWS, Claude Models on Google Cloud (Anthropic managed) and Microsoft Foundry; not on Amazon Bedrock or Vertex AI.
 
-A newer beta header, `mcp-client-2026-09-15` (Claude API only), records each server's tool list in an `mcp_tool_listing` block and lets you **pin** it in the toolset, so a server that changes its tools mid-conversation doesn't change what Claude sees (or break your cache). When the connector doesn't fit (local servers, resources, prompts, or full control over the connection), run your own MCP client and use the SDK's conversion helpers (`anthropic.lib.tools.mcp` in Python: `async_mcp_tool`, `mcp_message`, `mcp_resource_to_content`) to feed MCP tools into the Tool Runner.
+A newer beta header, `mcp-client-2026-09-15` (Claude API only), records each server's tool list in an `mcp_tool_listing` block and lets you **pin** it in the toolset, so a server that changes its tools mid-conversation doesn't change what Claude sees or break your cache.
+
+When the connector doesn't fit (local servers, resources, prompts, or full control of the connection), run your own MCP client and feed its tools to the Tool Runner with the SDK's conversion helpers (`anthropic.lib.tools.mcp` in Python: `async_mcp_tool`, `mcp_message`, `mcp_resource_to_content`).
 
 ## MCP in the Agent SDK and Managed Agents
 
-**Agent SDK.** Because the Agent SDK is the Claude Code harness as a library, MCP works the same way: pass servers in `mcp_servers` (stdio with `command`/`args`/`env`, or `type: "http"` with `url` and `headers`), or let it load the project's `.mcp.json`. MCP tools need explicit permission, granted through `allowed_tools` with the `mcp__server__tool` names:
+**Agent SDK.** It's the Claude Code harness as a library, so MCP works the same way: pass `mcp_servers` (stdio with `command`/`args`/`env`, or `type: "http"` with `url` and `headers`) or let it load the project's `.mcp.json`. MCP tools need explicit permission via `allowed_tools`, using `mcp__server__tool` names:
 
 ```python title="sdk_agent.py"
 from claude_agent_sdk import query, ClaudeAgentOptions, ResultMessage
@@ -499,9 +503,9 @@ async for message in query(prompt="Summarize open orders for customer 881", opti
         print(message.result)
 ```
 
-The SDK doesn't run an interactive OAuth flow. Your app gets the token and passes it in `headers`. It also supports **in-process SDK MCP servers** (`create_sdk_mcp_server` with the `@tool` decorator), which expose your Python functions as MCP tools without a separate process. Check the `system` init message for each server's status (`connected`, `failed`, `needs-auth`), because a failed server doesn't raise: the agent just runs without those tools.
+The SDK runs no interactive OAuth flow: your app gets the token and passes it in `headers`. **In-process SDK MCP servers** (`create_sdk_mcp_server` with the `@tool` decorator) expose Python functions as MCP tools without a separate process. A failed server doesn't raise (the agent just runs without its tools), so check each server's status (`connected`, `failed`, `needs-auth`) in the `system` init message.
 
-**Managed Agents.** Here MCP configuration is split deliberately between two objects:
+**Managed Agents** splits MCP configuration deliberately between two objects:
 
 ```json title="agent definition (reusable, no secrets)"
 {
@@ -512,49 +516,48 @@ The SDK doesn't run an interactive OAuth flow. Your app gets the token and passe
 }
 ```
 
-The agent declares servers with no auth field at all. Credentials live in a **vault** attached when a session is created (`vault_ids`), matched to servers by URL, refreshed automatically by Anthropic, and injected by an Anthropic-side proxy, so they never enter the sandbox or the context. MCP toolsets default to the **`always_ask`** permission policy: each call pauses the session until your client sends a `user.tool_confirmation`. That default is deliberate, since an MCP server is usually a third-party system with real side effects. Under `limited` environment networking you must also allow the server's host (`allow_mcp_servers: true` or `allowed_hosts`). *Auth & security of integrations* covers vaults in depth.
+The agent declares servers with no auth field. Credentials live in a **vault** attached at session creation (`vault_ids`), matched to servers by URL, refreshed automatically by Anthropic and injected by an Anthropic-side proxy, so they never enter the sandbox or the context. MCP toolsets default to the **`always_ask`** permission policy: each call pauses the session until your client sends a `user.tool_confirmation`, because an MCP server is usually a third-party system with real side effects. Under `limited` environment networking, also allow the server's host (`allow_mcp_servers: true` or `allowed_hosts`). *Auth & security of integrations* covers vaults in depth.
 
 <Deep title="Why the same server looks slightly different in each host">
-Each host makes its own choices around the protocol. Claude Code defers tool definitions behind tool search, persists large outputs to files and asks before project servers start. The MCP connector exposes only tools and retains data under standard policy. Managed Agents pauses for confirmation by default and offloads tool outputs over 100,000 characters to a file in the sandbox. The Agent SDK inherits Claude Code's behavior but requires explicit `allowed_tools`.
+Each host makes its own choices. Claude Code defers tool definitions behind tool search, persists large outputs to files and asks before starting project servers. The MCP connector exposes only tools and retains data under standard policy. Managed Agents pauses for confirmation by default and offloads tool outputs over 100,000 characters to a sandbox file. The Agent SDK inherits Claude Code's behavior but requires explicit `allowed_tools`.
 
-Some hosts also read vendor-specific `_meta` on tool definitions. Claude Code honors `_meta["anthropic/maxResultSizeChars"]` (raising its persist-to-disk threshold for a tool) and `_meta["anthropic/requiresUserInteraction"]` (forcing a full permission prompt on every call). Those are host extensions, not protocol features. A portable server works without them, and a host that doesn't know a key ignores it.
+Some hosts read vendor-specific `_meta` on tool definitions. Claude Code honors `_meta["anthropic/maxResultSizeChars"]` (raising a tool's persist-to-disk threshold) and `_meta["anthropic/requiresUserInteraction"]` (forcing a full permission prompt on every call). These are host extensions, not protocol features: a portable server works without them, and hosts ignore unknown keys.
 
-The lesson for architects: "it's an MCP server" tells you the *interface* is portable. Permission defaults, context cost, retention and auth handling still need checking per host.
+So "it's an MCP server" means the *interface* is portable. Check permission defaults, context cost, retention and auth handling per host.
 </Deep>
 
 ## Remote servers, connectors and registries
 
-In the Claude apps (Claude.ai, Desktop, mobile), remote MCP servers appear as **connectors**: an admin or user adds the server URL, the app runs the OAuth flow, and the connector's tools become available in conversations. Connectors configured in claude.ai also show up in Claude Code for users who sign in with their claude.ai account. For finding servers, the official **MCP Registry** at `registry.modelcontextprotocol.io` is a community-maintained catalog of public server metadata, and vendors increasingly host their own official endpoints (Linear, Notion, GitHub and others).
+In the Claude apps (Claude.ai, Desktop, mobile), remote MCP servers are **connectors**: an admin or user adds the server URL, the app runs the OAuth flow, and the tools become available in conversations. Connectors configured in claude.ai also show up in Claude Code for users signed in with their claude.ai account. The official **MCP Registry** (`registry.modelcontextprotocol.io`) is a community-maintained catalog of public server metadata, and vendors increasingly host official endpoints (Linear, Notion, GitHub and others).
 
-Treat a third-party server like any other dependency that executes on your behalf. Before connecting it, check who operates it, what data its tools can reach, what its annotations claim, and whether its tool descriptions or results could carry injected instructions. A remote server's **tool descriptions are part of your prompt**, and a compromised server can change them at any time. That's one more reason to pin tool lists and to review what servers you approve.
+Treat a third-party server like any dependency that acts on your behalf: check who operates it, what data its tools reach, what its annotations claim, and whether its descriptions or results could carry injected instructions. A remote server's **tool descriptions are part of your prompt**, and a compromised server can change them at any time, so pin tool lists and review the servers you approve.
 
-**Authorization** for HTTP transports is specified as OAuth 2.1. The MCP server is a resource server. It publishes Protected Resource Metadata (RFC 9728) pointing to its authorization server. Clients use PKCE and **resource indicators** (RFC 8707) so each token is bound to one server's audience, and servers must reject tokens issued for anyone else, which outlaws **token passthrough**. stdio servers take credentials from the environment instead. The full flow, the confused-deputy problem and the security checklist are the subject of *Auth & security of integrations*.
+**Authorization** over HTTP is OAuth 2.1. The MCP server is a resource server publishing Protected Resource Metadata (RFC 9728) that points to its authorization server. Clients use PKCE and **resource indicators** (RFC 8707) to bind each token to one server's audience, and servers must reject tokens issued for anyone else, which outlaws **token passthrough**. stdio servers take credentials from the environment. *Auth & security of integrations* covers the full flow, the confused-deputy problem and the security checklist.
 
 ## The context cost of MCP
 
-Every connected tool is a definition rendered into the prompt on every request. The tool design lesson cited a typical five-server setup at around 55K tokens before any work starts. MCP makes connecting servers so easy that **capability bloat is the default failure mode** of MCP-heavy agents: selection accuracy drops, cost rises and the attack surface grows.
+Every connected tool's definition goes into every request: about 55K tokens for a typical five-server setup before any work starts (see the tool design lesson). MCP makes connecting so easy that **capability bloat is the default failure mode** of MCP-heavy agents: selection accuracy drops, cost rises and the attack surface grows.
 
 The levers, roughly in order:
 
 1. **Connect fewer servers per agent**, and enable only the tools each role needs (`mcp_toolset` allowlists, `allowed_tools`, Managed Agents `configs`).
 2. **Defer loading behind tool search**: on by default in Claude Code and the Agent SDK, `defer_loading` in the MCP connector.
-3. **Filter at the source**: tools that return concise, paginated, high-signal results instead of raw API dumps.
+3. **Filter at the source**: concise, paginated, high-signal results, not raw API dumps.
 4. **Keep the tool list stable**: deterministic ordering, pinned lists, no churn mid-conversation, so the prompt cache holds.
-5. **Move composition out of the context window**: code execution over MCP tools, where intermediate data never reaches the model. *Choosing integration mechanisms* covers this and the broader progressive-discovery trade-off.
+5. **Move composition out of the context window**: code execution over MCP tools, so intermediate data never reaches the model. *Choosing integration mechanisms* covers this and the broader progressive-discovery trade-off.
 
 <ExamTip>
-"After connecting eight MCP servers, the agent picks the wrong tools and each request costs more" → **reduce and scope the tool set, and use tool search/deferred loading**. "Add a system prompt listing when to use each server" adds tokens to a token problem. "Use a bigger model" doesn't remove the ambiguity. "Annotate the dangerous tools as destructive so Claude avoids them" confuses a UX hint with a control: if a role must never call a tool, don't give it the tool, or deny it in the host's permission policy.
+Trigger: "After connecting eight MCP servers, the agent picks the wrong tools and each request costs more." Right move: **reduce and scope the tool set, and use tool search/deferred loading**. Distractors: "add a system prompt listing when to use each server" (more tokens for a token problem), "use a bigger model" (ambiguity remains), "annotate the dangerous tools as destructive so Claude avoids them" (a UX hint, not a control). If a role must never call a tool, don't give it the tool, or deny it in the host's permission policy.
 </ExamTip>
 
 <KeyTakeaways>
-- MCP turns N×M integrations into N+M. The host owns the model, context and trust decisions, with one client per server connection. Servers only offer capabilities and can't see the conversation or each other.
-- Messages are JSON-RPC 2.0. Tool execution failures are results with `isError: true` (the model sees them). Protocol errors are JSON-RPC errors.
-- Legacy MCP (2025-11-25 and earlier) negotiates capabilities in an `initialize` handshake with per-connection sessions. The current revision (2026-07-28) is stateless: every request carries version and capabilities in `_meta`, `server/discover` replaces the handshake, and server-to-client questions come back as `input_required` results.
-- Transports: stdio for local single-user servers (env credentials), Streamable HTTP for remote and shared servers (OAuth 2.1). HTTP+SSE is deprecated.
-- Server primitives by controller: tools (model), resources (application), prompts (user). Client primitives: elicitation (form, or URL for anything sensitive). Sampling, roots and logging are deprecated as of 2026-07-28.
-- Tool annotations are untrusted hints, never a security boundary.
-- Claude Code: `claude mcp add`, scopes local/project/user, project `.mcp.json` with `${VAR}` expansion for team-shared servers, tool names `mcp__server__tool`, tool search on by default.
-- The API's MCP connector (`mcp_servers` + `mcp_toolset`, beta) is tools-only, remote-HTTPS-only, bring-your-own-token and not ZDR-eligible. Managed Agents keeps MCP credentials in vaults and asks for confirmation by default.
+- MCP turns N×M integrations into N+M. The host owns the model, context and trust, with one client per server. Servers can't see the conversation or each other.
+- Tool failures are JSON-RPC results with `isError: true`, which the model sees. Protocol errors are JSON-RPC errors.
+- Legacy MCP (2025-11-25 and earlier) negotiates in an `initialize` handshake with sessions. 2026-07-28 is stateless: `_meta` per request, `server/discover`, `input_required` results.
+- stdio for local single-user servers (env credentials), Streamable HTTP for remote, shared ones (OAuth 2.1). HTTP+SSE is deprecated.
+- Tools (model), resources (application), prompts (user). Elicitation has form and URL modes; sampling, roots and logging are deprecated. Annotations are untrusted hints.
+- Claude Code: local/project/user scopes, a committed `.mcp.json` with `${VAR}` expansion, `mcp__server__tool` names, tool search on by default.
+- The MCP connector is tools-only, remote-HTTPS-only, bring-your-own-token and not ZDR-eligible. Managed Agents keeps credentials in vaults and asks before each call by default.
 </KeyTakeaways>
 
 <QuizSet>
