@@ -1,18 +1,16 @@
-A prompt is the only specification the model gets. Everything Claude knows about your product, your users, your quality bar and your rules arrives as text in the request. When a system misbehaves, the cause is very often that the prompt said something different from what the team meant, or didn't say it at all.
+A prompt is the only specification the model gets. Everything Claude knows about your product, users, quality bar and rules arrives as text in the request. When a system misbehaves, the prompt often said something other than what the team meant, or nothing at all.
 
-Prompt engineering has a reputation for magic phrases. On current models that reputation is mostly out of date. What works now is closer to writing a good spec for a capable contractor: be clear, give reasons, show examples where the format or judgment is subtle, structure the input so nothing is ambiguous, and test changes like code. This lesson covers the techniques that hold up in production, which old habits now backfire, and where prompting stops and code has to take over.
+Magic phrases matter little on current models. A good prompt reads like a spec for a capable contractor: clear, with reasons, with examples where format or judgment is subtle, and structured so nothing is ambiguous. Test changes to it like code.
 
 <Callout type="mental">
-**Write for a brilliant new employee who has zero context.** They're highly capable and will do exactly what you ask, but they don't know your product, your customers, your edge cases or why your rules exist. Anthropic's test: show the prompt to a colleague with no background on the task. If they'd be confused, Claude will be too.
+**Write for a brilliant new employee with zero context**: highly capable and doing exactly what you ask, but ignorant of your product, customers, edge cases and the reasons behind your rules. Anthropic's test: if a colleague with no background on the task would be confused by the prompt, Claude will be too.
 </Callout>
 
 ## Prompting as specification
 
-Three habits do most of the work.
+**Be clear and direct.** Say what you want, including what seems obvious. Current Claude models follow instructions precisely and fairly literally, so ask explicitly for more than the minimum (a fully featured implementation, a thorough review, action rather than suggestions). "Can you suggest some changes?" gets suggestions. "Change this function to improve its performance" gets changes.
 
-**Be clear and direct.** Say what you want, including the parts you'd consider obvious. Current Claude models follow instructions precisely and fairly literally. If you want more than the minimum (a fully featured implementation, a thorough review, action rather than suggestions), ask for it explicitly. "Can you suggest some changes?" gets suggestions; "Change this function to improve its performance" gets changes.
-
-**Give context and motivation.** A rule with a reason generalizes; a bare rule gets applied mechanically. Anthropic's own example:
+**Give context and motivation.** A rule with a reason generalizes. A bare rule gets applied mechanically. Anthropic's example:
 
 <Compare>
   <Option title="Bare rule" verdict="bad">
@@ -23,29 +21,29 @@ Three habits do most of the work.
   </Option>
 </Compare>
 
-The second version also teaches the model to avoid *other* things a TTS engine can't pronounce, like tables or emoji, without you listing them.
+The reason also steers the model away from *other* things a TTS engine can't pronounce, like tables or emoji, without you listing them.
 
-**Define success.** Say what a good output looks like: the audience, the length, the format, what must be included, and how it will be used. "Summarize this incident" is underspecified. "Summarize this incident for the on-call engineer who takes over at 9am: what broke, current state, what's been tried, and the next step, in under 200 words of plain text" is a spec.
+**Define success:** audience, length, format, required content, and how the output will be used. "Summarize this incident" is underspecified. "Summarize this incident for the on-call engineer who takes over at 9am: what broke, current state, what's been tried, and the next step, in under 200 words of plain text" is a spec.
 
 ## Anatomy of a system prompt
 
-The system prompt carries the stable, operator-level instructions. A production system prompt usually has these parts, though not every prompt needs all of them:
+The system prompt carries stable, operator-level instructions. A production one usually has some or all of these parts:
 
 | Section | What goes in it |
 |---|---|
 | **Role and audience** | Who Claude is in this product, who it's talking to, what they need. One or two sentences is enough for the role itself. |
-| **Context** | Product facts, environment, policies the model can't know: the things only you know. |
+| **Context** | Product facts, environment, policies: the things only you know. |
 | **Task** | What to do with each request, and what done looks like. |
 | **Constraints, with reasons** | Scope limits, policy rules, what not to promise, each with its "because". |
-| **Tool guidance** | When to reach for tools versus answer directly. (Tool-specific contracts belong in the tool descriptions themselves.) |
+| **Tool guidance** | When to use tools versus answer directly. (Tool-specific contracts belong in the tool descriptions.) |
 | **Output format** | Structure, length, tone, markup, and anything downstream code depends on. |
 | **Escalation and refusal** | Explicit criteria for handing off to a human or declining, plus examples. |
 
-Anthropic's context engineering guidance describes the target as the **right altitude**: specific enough to give the model real signals about the desired behavior, but not so rigid that you've hard-coded brittle if-else logic in prose. A prompt that scripts every step for a judgment task fails in the cases its author didn't anticipate. A prompt of vague virtues ("be helpful and accurate") gives the model nothing to work with.
+Aim for what Anthropic's context engineering guidance calls the **right altitude**: specific enough to give the model real signals, not so rigid that it hard-codes brittle if-else logic in prose. Scripting every step of a judgment task fails on cases the author didn't anticipate. Vague virtues ("be helpful and accurate") give the model nothing to work with.
 
 ### A real template
 
-Production prompts are templates: a **stable** system prompt that's identical across requests, and **per-request variables** injected into the user turn, each wrapped in a descriptive XML tag. Keeping the stable part byte-identical is what later makes prompt caching work.
+Production prompts are templates: a **stable** system prompt, byte-identical across requests so prompt caching can work, plus per-request variables injected into the user turn, each in a descriptive XML tag.
 
 ```python title="support_prompt.py"
 PROMPT_VERSION = "support-reply@2026-11-04"   # logged with every call
@@ -96,35 +94,27 @@ def build_user_turn(ticket, customer, articles) -> str:
     )
 ```
 
-Notice the shape: long reference material first, the specific ticket after it, the instruction last. Every rule that might look arbitrary carries its reason. Nothing that varies per request (the customer, the date, the ticket) appears in the system prompt.
+Reference material comes first, the ticket next, the instruction last. Rules that might look arbitrary carry reasons. Nothing per-request (customer, date, ticket) is in the system prompt.
 
 ## XML tags: structure and separation
 
-When a prompt mixes instructions, reference documents, examples and user input, the model has to work out which text is which. **XML tags** make that unambiguous. There's nothing magic about specific tag names. What matters is that they're descriptive, consistent across your prompts, and nested when the content is hierarchical (a `<documents>` block holding `<document index="n">` elements, each with `<source>` and `<document_content>`).
-
-Tags also let you **refer to content by name** ("using the articles in the knowledge_base tags...") and let downstream code pull sections out of an answer when you ask for tagged output.
+When a prompt mixes instructions, documents, examples and user input, **XML tags** tell the model which text is which. Tag names aren't magic: make them descriptive, consistent across prompts, and nested for hierarchical content (a `<documents>` block holding `<document index="n">` elements, each with `<source>` and `<document_content>`). Tags also let you refer to content by name ("using the articles in the knowledge_base tags...") and let code pull sections out of tagged output.
 
 <Callout type="warn" title="Tags separate; they don't secure">
-Wrapping a retrieved web page in `<document>` tags tells Claude "this is data", and Claude is trained to treat it that way. That reduces the chance instructions inside it get followed. It doesn't make prompt injection impossible. Untrusted content still needs architectural defenses: limited tool permissions, approval for risky actions, output checks. The guardrails lesson covers them.
+`<document>` tags around a retrieved web page mark it as data, and Claude is trained to treat it that way. That lowers the chance that instructions inside get followed, but doesn't rule out prompt injection. Untrusted content still needs architectural defenses (limited tool permissions, approval for risky actions, output checks), covered in the guardrails lesson.
 </Callout>
 
 ## Zero-shot vs few-shot
 
-A **zero-shot** prompt describes the task and lets the model do it. A **few-shot** (multishot) prompt also includes worked examples. Examples are one of the strongest signals in a prompt: the model tends to match their length, tone, structure and level of detail.
+A **zero-shot** prompt describes the task. A **few-shot** (multishot) prompt adds worked examples, among the strongest signals in a prompt: the model tends to match their length, tone, structure and level of detail.
 
-Use examples when:
+Use examples when the format is subtle and easier to show than describe (a citation style, a summary layout), when edge-case judgment matters (exactly where "escalate" ends), or when style must match an existing body of writing. Skip them for simple, well-described tasks: they cost tokens on every request and narrow the model's behavior.
 
-- **The format is subtle** and easier to show than describe (a specific citation style, a summary layout).
-- **Edge-case judgment** matters: where exactly the line falls between "escalate" and "don't".
-- **Style or voice** needs to match an existing body of writing.
+Per Anthropic's guidance, make them:
 
-Skip them when the task is simple and well described. Examples cost tokens on every request and narrow the model's behavior.
-
-How to pick them, per Anthropic's guidance:
-
-- **Relevant:** they mirror real inputs from your use case, not toy ones.
-- **Diverse:** they cover different cases (including at least one hard or negative case) and vary in length and surface features, so the model doesn't learn an unintended pattern.
-- **Structured:** each in `<example>` tags, the set in `<examples>`, clearly separate from instructions.
+- **Relevant:** mirror real inputs from your use case, not toy ones.
+- **Diverse:** cover different cases, including at least one hard or negative case, and vary length and surface features so the model doesn't learn an unintended pattern.
+- **Structured:** each in `<example>` tags, the set in `<examples>`, separate from instructions.
 - **Three to five** is a good default.
 
 ```text title="few-shot escalation examples (excerpt)"
@@ -147,25 +137,22 @@ How to pick them, per Anthropic's guidance:
 </examples>
 ```
 
-**Overfitting to examples** is the main risk. If all three examples are two sentences long, replies get short. If every example reply opens with "Thanks for reaching out", so will every real one. If you include a single "gold" output, the model copies its structure even where it doesn't fit. Vary the examples deliberately, say they're illustrative, and check eval outputs for patterns copied from examples rather than from the instructions.
+**Overfitting to examples** is the main risk. Three two-sentence examples make every reply short. If each opens with "Thanks for reaching out", so will each real reply. A single "gold" output gets its structure copied even where it doesn't fit. Vary examples deliberately, call them illustrative, and check eval outputs for patterns copied from examples rather than instructions.
 
 <ExamTip>
-A classic scenario: an agent escalates inconsistently, sending angry-but-routine tickets to humans while missing quiet but serious ones. The right fix is **explicit escalation criteria plus a few contrasting examples** around the boundary. Distractors include "ask the model to rate its confidence and escalate below 0.7" (self-reported confidence is poorly calibrated), "tell it to use its best judgment", "add IMPORTANT in capitals", and "train a separate classifier" (over-engineering before fixing the cheap root cause).
+Trigger: an agent "escalates inconsistently", sending angry-but-routine tickets to humans while missing quiet but serious ones. Right move: **explicit escalation criteria plus a few contrasting examples** around the boundary. Distractors: "rate your confidence and escalate below 0.7" (self-reported confidence is poorly calibrated), "use your best judgment", "add IMPORTANT in capitals", and "train a separate classifier" (over-engineering before the cheap fix).
 </ExamTip>
 
 ## Reasoning: prompted reasoning vs native thinking
 
-Classic **chain-of-thought** prompting (the exam guide now calls it **prompted reasoning**) asked the model to "think step by step" or reason inside `<thinking>` tags before answering. It worked because reasoning tokens give the model more computation and a scratch space before it commits to an answer.
+Classic **chain-of-thought** prompting (**prompted reasoning** in the exam guide) asked the model to "think step by step" or reason inside `<thinking>` tags before answering, giving it more computation and a scratch space before it commits. Current models build this in: **adaptive thinking** reasons first when the task warrants it, and **effort** sets how much.
 
-On current models, that capability is built in. **Adaptive thinking** generates reasoning before the answer when the task warrants it, and **effort** controls how much. So:
-
-- **Drop "think step by step" and scratchpad-tag scaffolds** on current models. They're redundant at best. Control depth with effort, not prose.
-- **You can still guide thinking** where it helps, for example: "After receiving tool results, reflect on their quality and decide the best next step before acting."
-- **For a hard problem at low effort**, raising effort beats asking for more thinking in the prompt.
+- **Drop "think step by step" and scratchpad-tag scaffolds.** They're redundant at best. Control depth with effort: for a hard problem at low effort, raise effort rather than asking for more thinking in the prompt.
+- **You can still guide thinking**, for example: "After receiving tool results, reflect on their quality and decide the best next step before acting."
 
 ### Choosing the technique from the failure
 
-The exam's Prompting Technique Selection skill gives you an observed failure and asks for the technique that fixes it without paying for tokens you don't need. Structured output is on that list too:
+The exam's Prompting Technique Selection skill gives an observed failure and asks for the cheapest technique that fixes it, structured output included:
 
 | Observed failure | Technique | Why not the alternatives |
 |---|---|---|
@@ -176,26 +163,26 @@ The exam's Prompting Technique Selection skill gives you an observed failure and
 | Content is right, but the format drifts: missing fields, invalid JSON, extra prose | **Structured outputs** (`output_config.format`, or `strict: true` on tools) | The schema is enforced at decoding. More format instructions or examples only lower the drift rate |
 
 <ExamTip>
-"Format drift → structured outputs, not more instructions." When the stem says the content is correct but downstream parsing fails a few percent of the time, the answer is schema enforcement. Distractors: capitalized format rules, more few-shot examples, a retry-on-parse-error loop as the primary fix, or a bigger model.
+Trigger: "the content is correct, but downstream parsing fails a few percent of the time." Right move: **schema enforcement with structured outputs**, not more instructions. Distractors: capitalized format rules, more few-shot examples, a retry-on-parse-error loop as the primary fix, or a bigger model.
 </ExamTip>
 
 ### When you need visible reasoning
 
-Sometimes you need reasoning you can audit: a reviewer must see why a claim was flagged, or a regulator expects an explanation of a decision. Two approaches work on current models, and one doesn't.
+When a reviewer must see why a claim was flagged, or a regulator expects an explanation, two approaches work on current models and one doesn't.
 
 <Compare>
   <Option title="Read summarized thinking" verdict="good">
     Set `thinking: {"type": "adaptive", "display": "summarized"}` and log the summaries. Good for debugging and internal review.
   </Option>
   <Option title="Ask for a structured decision with evidence" verdict="good">
-    Ask for the criteria that matched, the evidence (short quotes from the input) for each, and a one- or two-sentence explanation of the decision. That's auditable, easy to evaluate with code, and gives reviewers what they actually need.
+    Ask for the criteria that matched, evidence (short quotes from the input) for each, and a one- or two-sentence explanation. It's auditable, checkable by code, and what reviewers actually need.
   </Option>
   <Option title="Demand the full reasoning in the response" verdict="bad">
-    Prompts (or JSON fields) asking the model to reproduce its internal step-by-step reasoning in the answer text can be declined on current models with `stop_reason: "refusal"` and category `reasoning_extraction`. Ask for a short explanation of the answer instead.
+    Current models can decline prompts or JSON fields that ask them to reproduce their internal step-by-step reasoning, with `stop_reason: "refusal"` and category `reasoning_extraction`. Ask for a short explanation of the answer instead.
   </Option>
 </Compare>
 
-**Structured decisions** are the most useful pattern for classification. Instead of "Is this claim fraudulent? Explain", define the criteria and ask the model to evaluate each against the evidence:
+**Structured decisions** are the most useful pattern for classification. Instead of "Is this claim fraudulent? Explain", define criteria and have the model evaluate each against the evidence:
 
 ```text title="structured classification instruction"
 Evaluate the claim against each criterion in <criteria>. For each one, state whether it applies
@@ -204,16 +191,16 @@ Then give the decision (approve / review / deny) and a one-sentence explanation 
 the criteria it rests on.
 ```
 
-This turns a fuzzy judgment into a checklist the model is good at, makes failures diagnosable (which criterion was misjudged?), and lets code verify that each quoted sentence really appears in the claim. Combine it with structured outputs (next lesson) to get it back as validated JSON.
+This turns a fuzzy judgment into a checklist the model handles well, makes failures diagnosable (which criterion was misjudged?), and lets code verify that each quote appears in the claim. Add structured outputs (next lesson) to get it as validated JSON.
 
 ## Prompt chaining
 
-Some tasks are better as **several calls** than one big prompt: extract, then analyze, then draft; or draft, then review against criteria, then revise. Anthropic's guidance is that with adaptive thinking, Claude handles most multi-step reasoning inside one call, so chain when you have a reason:
+Some tasks work better as **several calls**: extract, analyze, draft; or draft, review against criteria, revise. Adaptive thinking handles most multi-step reasoning in one call, so Anthropic advises chaining only when:
 
-- **You need to inspect or validate intermediate outputs** (a gate in code between steps).
+- **You need to inspect or validate intermediate outputs** with a gate in code.
 - **The pipeline structure must be enforced**, not left to the model.
 - **Steps need different configurations**: a cheap model to classify, a strong one to analyze; low effort for extraction, high for synthesis.
-- **Each step's context should be small and focused**, rather than one prompt juggling five jobs.
+- **Each step needs a small, focused context**, not one prompt juggling five jobs.
 
 <Diagram
   caption="A self-correction chain. Each arrow is a separate API call, so you can log, evaluate or branch at any point."
@@ -228,16 +215,16 @@ flowchart LR
 `}
 />
 
-The cost is latency and tokens: each step re-reads its inputs. The agents/patterns lesson treats chaining, routing and evaluator-optimizer loops as architectural patterns.
+The cost is latency and tokens: each step re-reads its inputs. The agents/patterns lesson covers chaining, routing and evaluator-optimizer loops.
 
 ## Long-context prompting
 
-For prompts with large documents (tens of thousands of tokens and up), layout matters:
+With large documents (tens of thousands of tokens and up), layout matters:
 
-- **Documents first, query last.** Put long material at the top, above instructions, examples and the question. Anthropic reports that queries at the end can improve response quality by up to 30% in tests, especially with complex multi-document inputs.
-- **Wrap each document with its metadata**: `<document index="n">` with `<source>` and `<document_content>` subtags, so the model can tell documents apart and refer to them.
-- **Ground the answer in quotes.** Ask Claude to first extract the passages relevant to the question into `<quotes>` tags, then answer based on those quotes. This focuses attention on the relevant parts of a long input and gives you a checkable trail from answer to source.
-- **Allow "not in the documents".** Explicitly tell the model to say so when the documents don't contain the answer, rather than filling the gap from general knowledge.
+- **Documents first, query last.** Put long material above the instructions, examples and question. Anthropic reports that a query at the end can improve response quality by up to 30% in tests, especially with complex multi-document inputs.
+- **Wrap each document with metadata** (`<document index="n">` with `<source>` and `<document_content>` subtags) so the model can tell documents apart and cite them.
+- **Ground the answer in quotes.** Have Claude copy the relevant passages into `<quotes>` tags, then answer from them. This focuses attention and leaves a checkable trail from answer to source.
+- **Allow "not in the documents"**, so the model says so instead of filling the gap from general knowledge.
 
 ```text title="quote-then-answer instruction (placed after the documents)"
 Find the passages in the contracts above that are relevant to the question below and copy them
@@ -248,18 +235,18 @@ name what's missing.
 <question>Can either party terminate for convenience, and with how much notice?</question>
 ```
 
-For machine-checkable traceability, the Citations API returns exact cited spans with document locations; the retrieval lessons cover it.
+For machine-checkable traceability, the Citations API returns exact cited spans with document locations (see the retrieval lessons).
 
 ## Guardrails in the prompt, and their limits
 
-Prompts are where you state scope, refusal behavior, escalation criteria and output constraints:
+The prompt states:
 
-- **Scope:** what the assistant handles and what it redirects ("questions about Northwind products and accounts; for anything else, say it's out of scope and suggest where to go").
+- **Scope:** what the assistant handles and redirects ("questions about Northwind products and accounts; for anything else, say it's out of scope and suggest where to go").
 - **Refusal and safe completion:** how to decline gracefully in your domain.
-- **Escalation:** explicit, observable criteria, with examples near the boundary.
-- **Output constraints:** what may never appear in a reply (internal ticket IDs, other customers' data) and why.
+- **Escalation:** explicit, observable criteria, with boundary examples.
+- **Output constraints:** what may never appear in a reply (internal ticket IDs, other customers' data), and why.
 
-All of this works well most of the time. **None of it is a guarantee.** A prompt instruction shifts probabilities; it doesn't enforce anything. A long conversation, an unusual input or a prompt injection can push behavior past any instruction.
+**None of it is a guarantee.** An instruction shifts probabilities, and a long conversation, an unusual input or a prompt injection can push behavior past it.
 
 <Compare>
   <Option title="Prompt-level guardrail" verdict="neutral">
@@ -270,56 +257,56 @@ All of this works well most of the time. **None of it is a guarantee.** A prompt
   </Option>
 </Compare>
 
-The split: **prompts shape judgment and tone; code enforces invariants.** Use both. The prompt explains the policy so Claude doesn't attempt the over-limit refund and can explain the process to the customer; the tool guarantees the policy holds when it does.
+**Prompts shape judgment and tone. Code enforces invariants.** Use both. The prompt keeps Claude from attempting the over-limit refund and lets it explain the process to the customer. The tool guarantees the policy holds when it does try.
 
 <ExamTip>
-When a scenario says a rule "must never" be violated (permissions, financial limits, data boundaries, required ordering of steps), answers that only strengthen the prompt ("add CRITICAL to the instruction", "repeat the rule at the end of the prompt", "add more examples") are distractors. Look for the option that enforces it in code: a check inside the tool, a hook, a permission policy or an approval gate.
+Trigger: a rule that "must never" be violated (permissions, financial limits, data boundaries, a required order of steps). Right move: **enforce it in code**: a check inside the tool, a hook, a permission policy or an approval gate. Distractors that only strengthen the prompt: "add CRITICAL", "repeat the rule at the end", "add more examples".
 </ExamTip>
 
 ## Prompting current models: what changed
 
-Current Claude models follow instructions more closely and more literally than the models many prompting habits were built for. Text written to push a reluctant older model now pushes too hard.
+Current models follow instructions more closely and literally than the models many prompting habits were built for. Text that pushed a reluctant older model now pushes too hard.
 
 | Old habit | Problem on current models | Instead |
 |---|---|---|
 | `CRITICAL: You MUST use this tool when...` | Over-triggering: the tool gets used where it shouldn't. | `Use this tool when...` |
 | Many `NEVER`/`ALWAYS`/`IMPORTANT` markers | When everything is critical, nothing is; an anxious prompt produces cautious, rigid output. | State the one or two real constraints plainly, with reasons. |
 | "If in doubt, use X" / "Default to X" | Over-application. | Say when X helps. |
-| "Don't be lazy. Be thorough. Don't stop early." | Over-exploration and scope creep. | Delete; describe the expected scope instead. |
+| "Don't be lazy. Be thorough. Don't stop early." | Over-exploration and scope creep. | Delete it. Describe the expected scope instead. |
 | Lists of "don't do X" | Can anchor the model toward the named behavior. | Say what to do: "Write in flowing prose paragraphs" beats "Don't use markdown". |
 | "Think step by step", scratchpad tags | Redundant with built-in thinking. | Adaptive thinking plus effort. |
 | Assistant prefill to force JSON | Returns a 400 on current models. | Structured outputs. |
-| Step-by-step scripts for judgment tasks | The model's own plan is usually better; scripts fail on unanticipated cases. | Describe goals, constraints and how to verify; keep numbered steps only where order truly matters. |
+| Step-by-step scripts for judgment tasks | The model's own plan is usually better; scripts fail on unanticipated cases. | Describe goals, constraints and how to verify. Keep numbered steps only where order truly matters. |
 
-A few positive habits to adopt:
+Habits to adopt:
 
-- **Request the length and format you want.** "Three short paragraphs", "a table with these columns", "plain text, no markdown". Your prompt's own style also bleeds into the output: a prompt written in heavy markdown gets markdown back.
-- **Say whether you want action or advice.** "Fix it" and "suggest how to fix it" produce different behavior, as they should.
-- **Keep emphasis for tested fixes.** If evals show one specific instruction is genuinely underweighted, a targeted emphasis is fine. It shouldn't be the default register.
+- **Request the length and format you want**: "three short paragraphs", "a table with these columns", "plain text, no markdown". The prompt's own style bleeds into the output: heavy markdown in, markdown out.
+- **Say whether you want action or advice:** "fix it" versus "suggest how to fix it".
+- **Save emphasis for tested fixes.** If evals show one specific instruction is underweighted, targeted emphasis is fine, but not as the default register.
 
 ## Prompts are code
 
-A prompt change can alter behavior across thousands of cases as surely as a code change. Treat it that way:
+A prompt change shifts behavior across thousands of cases, like a code change:
 
-- **Version control.** Prompts live in the repository (or a prompt registry with history), not in a dashboard text box. Each deployed prompt has a version ID, logged with every call alongside the model ID.
-- **Review.** Prompt changes go through code review, with the reason for each new rule in the commit message.
-- **Eval-gated changes.** Every prompt change runs against the eval suite before it ships: the gold set, edge cases, adversarial cases. Compare against the current version, not against memory.
-- **One change at a time.** Changing the prompt, the model and the retrieval settings together makes it impossible to attribute a gain or a regression.
-- **Regular audits.** On every model migration, review prompts for workarounds written for the old model and remove them one at a time with evals. Anthropic's migration guidance repeatedly finds that removing old text improves results.
-- **Modular composition.** Large systems compose system prompts from shared modules (brand voice, safety policy, product facts) plus task-specific parts. The caching lesson covers how to compose them without breaking cache hits.
+- **Version control.** Prompts live in the repository (or a prompt registry with history), not a dashboard text box. Each deployed prompt has a version ID, logged with every call alongside the model ID.
+- **Review.** Prompt changes go through code review, with each new rule's reason in the commit message.
+- **Eval gates.** Every change runs against the eval suite (gold set, edge cases, adversarial cases) before shipping, compared with the current version, not memory.
+- **One change at a time.** Changing prompt, model and retrieval settings together makes gains and regressions impossible to attribute.
+- **Audits.** On every model migration, remove workarounds written for the old model one at a time, with evals. Anthropic's migration guidance repeatedly finds that removing old text improves results.
+- **Modular composition.** Large systems build system prompts from shared modules (brand voice, safety policy, product facts) plus task-specific parts, without breaking cache hits (see the caching lesson).
 
 <ExamTip>
-If a scenario shows the model picking the **wrong tool**, the first fix is usually the tool descriptions (purpose, when to use it, when not to), not the system prompt and not a routing layer. The tool design lesson owns this, but recognize the pattern here: fix the specification closest to the decision.
+Trigger: the model picks the **wrong tool**. Right move: **fix the tool descriptions** (purpose, when to use it, when not to), the specification closest to the decision. The tool design lesson owns this. Distractors: rewriting the system prompt, adding a routing layer.
 </ExamTip>
 
 <KeyTakeaways>
-- A prompt is a spec for a brilliant new employee with no context: be clear and direct, explain why each rule exists, and define what success looks like.
-- Keep the system prompt stable and inject per-request data into the user turn, each piece in a descriptive XML tag.
-- Use 3 to 5 relevant, diverse examples when format, style or edge-case judgment matters, and watch for outputs that copy the examples' surface features.
-- On current models, built-in adaptive thinking plus effort replaces "think step by step". For auditability, read summarized thinking or ask for a structured decision with evidence. Don't demand the model's full internal reasoning in the answer.
-- For long inputs: documents first, question last, quotes before answers, and explicit permission to say "not found".
-- Prompt guardrails are probabilistic. Enforce invariants in code; use the prompt to explain them.
-- Dial back ALL-CAPS emphasis and anti-laziness text written for older models; say what to do rather than what not to do.
+- Write a spec for a brilliant new hire with no context: direct, each rule with its reason, success defined.
+- Stable system prompt. Per-request data in the user turn, in descriptive XML tags.
+- 3 to 5 relevant, diverse examples for subtle format, style or edge cases. Watch for copied surface features.
+- Adaptive thinking plus effort replaces "think step by step". Audit with summarized thinking or structured evidence, not extracted reasoning.
+- Long inputs: documents first, question last, quotes before answers, "not found" allowed.
+- Prompt guardrails are probabilistic. Enforce invariants in code; explain them in the prompt.
+- Drop ALL-CAPS and anti-laziness text from older models. Say what to do, not what to avoid.
 - Version, review and eval-gate prompts like code, one change at a time.
 </KeyTakeaways>
 

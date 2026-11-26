@@ -1,25 +1,21 @@
-Most production prompts are mostly the same from one request to the next. A support assistant sends the same 8K tokens of policy and instructions with every ticket. An agent sends the same tool definitions and system prompt on every turn, plus a history that only ever grows at the end. Without caching, the model re-reads all of it, every time, at full price and full latency.
+Most production prompts barely change between requests. A support assistant sends the same 8K tokens of policy with every ticket. An agent resends the same tools and system prompt every turn, plus a history that only grows at the end. Without caching, the model re-reads all of it each time, at full price and latency.
 
-**Prompt caching** lets the API reuse the work it already did on a prefix it has seen recently. It's the largest single cost lever on the platform, it cuts time to first token, and it's nearly free to adopt *if* your prompts are built in the right order. Built in the wrong order, no amount of configuration helps.
-
-The second half of this lesson is about reuse at a higher level: composing prompts from modules, and packaging procedures and knowledge as **Agent Skills** that load only when they're needed.
+**Prompt caching** reuses the work the API already did on a recently seen prefix. It's the platform's largest single cost lever, cuts time to first token, and is nearly free to adopt *if* the prompt is built in the right order. In the wrong order, no configuration helps.
 
 <Callout type="mental">
-A prompt cache stores **the model's processed state for an exact prefix of bytes**. A request can reuse it only if it starts with exactly those bytes. So caching is a property of **prompt layout**: put what never changes first, what changes rarely next, and what changes every request last. One differing byte early in the prompt invalidates everything after it.
+A prompt cache stores **the model's processed state for an exact prefix of bytes**, reusable only by a request that starts with exactly those bytes. So caching is a property of **prompt layout**: what never changes first, what changes rarely next, what changes per request last. One differing byte early invalidates everything after it.
 </Callout>
 
 ## What is actually cached
 
-When a model processes a prompt, it runs every input token through every layer. For each token at each layer, attention computes **key** and **value** vectors, and later tokens attend to them. This processing of the input is called *prefill*. Generation then produces output tokens one at a time, each attending to all the stored keys and values: the **KV cache**.
+During *prefill*, every input token runs through every layer, and attention computes **key** and **value** vectors for it at each layer. Each generated token then attends to all stored keys and values: the **KV cache**.
 
-The crucial property is causality. The model's internal state for token *i* depends only on tokens 1 through *i*, never on anything later. So if two requests share their first 10,000 tokens exactly, the keys and values for those 10,000 tokens are identical in both, and the second request can skip recomputing them. If they differ at token 37, everything from token 37 onward depends on that difference, and nothing after it can be reused.
+The model is causal: its state for token *i* depends only on tokens 1 through *i*. Two requests that share their first 10,000 tokens exactly have identical keys and values for them, so the second can skip recomputing. If they differ at token 37, nothing from token 37 on is reusable. Every caching rule follows:
 
-That's the whole mechanism, and it explains every rule that follows:
-
-- **It's a prefix match, not a similarity match.** A prompt that's 99% identical but differs near the start gets nothing.
-- **Order is everything.** The request renders in a fixed order, `tools` → `system` → `messages`, so tools form the very front of the prefix, then the system prompt, then the conversation.
-- **It's byte-exact.** Reordered JSON keys, a different whitespace, a timestamp: all different bytes, all misses.
-- **It's model-specific.** Different weights produce different keys and values, so caches are scoped to a model. Switching models mid-conversation starts cold.
+- **Prefix match, not similarity match.** A prompt that's 99% identical but differs near the start gets nothing.
+- **Order is everything.** The request renders as `tools` → `system` → `messages`, so tools are the very front of the prefix.
+- **Byte-exact.** Reordered JSON keys, different whitespace, a timestamp: all different bytes, all misses.
+- **Model-specific.** Different weights give different keys and values, so caches are per model. Switching models mid-conversation starts cold.
 
 ## The mechanics
 
@@ -44,15 +40,13 @@ print(u.cache_creation_input_tokens, u.cache_read_input_tokens, u.input_tokens)
 # second call:     0  8213  388   (read it)
 ```
 
-The rules worth knowing:
-
 <Terms>
-  <Term name="cache_control">`{"type": "ephemeral"}` on a content block marks a breakpoint: the prefix up to and including that block becomes a cache entry. It goes on system text blocks, tool definitions, and message content blocks (text, images, documents, tool use and tool results). A breakpoint on the last system block caches tools and system together, because tools render first.</Term>
-  <Term name="Max 4 breakpoints">Up to four per request, so you can cache at several stability boundaries (tools, system, a shared document, the conversation so far).</Term>
-  <Term name="Automatic caching">A top-level `cache_control` on the request places a breakpoint on the last cacheable block and moves it forward as the conversation grows. It's the simplest option for multi-turn chats and uses one of the four slots.</Term>
-  <Term name="TTL">5 minutes by default, or `"ttl": "1h"`. A cache read refreshes the timer at no extra cost, so traffic that arrives at least every 5 minutes keeps a 5-minute entry warm indefinitely. The clock starts when the request starts, so a long generation eats into it.</Term>
-  <Term name="Minimum length">Prefixes shorter than a model-specific minimum silently don't cache: no error, just zero cache tokens. On current models the minimum is 512 tokens; some older models need 1,024 to 4,096.</Term>
-  <Term name="Scope">Caches are isolated per workspace on the Claude API (per organization on some cloud platforms) and never shared across organizations. Splitting identical traffic across workspaces splits the cache.</Term>
+  <Term name="cache_control">`{"type": "ephemeral"}` on a content block marks a breakpoint: the prefix up to and including that block becomes a cache entry. It goes on system text blocks, tool definitions and message content blocks (text, images, documents, tool use, tool results). One on the last system block caches tools and system together, since tools render first.</Term>
+  <Term name="Max 4 breakpoints">Up to four per request, one per stability boundary (tools, system, a shared document, the conversation so far).</Term>
+  <Term name="Automatic caching">A top-level `cache_control` puts a breakpoint on the last cacheable block and moves it forward as the conversation grows. Simplest for multi-turn chats. Uses one of the four slots.</Term>
+  <Term name="TTL">5 minutes by default, or `"ttl": "1h"`. Each read refreshes the timer for free, so traffic at least every 5 minutes keeps an entry warm indefinitely. The clock starts with the request, so a long generation eats into it.</Term>
+  <Term name="Minimum length">Shorter prefixes silently don't cache: no error, just zero cache tokens. The minimum is 512 tokens on current models, 1,024 to 4,096 on some older ones.</Term>
+  <Term name="Scope">Per workspace on the Claude API (per organization on some cloud platforms), never shared across organizations. Splitting identical traffic across workspaces splits the cache.</Term>
 </Terms>
 
 ### Economics
@@ -64,17 +58,21 @@ The rules worth knowing:
 | Cache write, 1-hour TTL | 2× |
 | Cache read | about 0.1× on most models; 0.05× on Opus 5.5 and Sonnet 5.5; 0.025× on Fable 5.2 |
 
-With the 5-minute TTL, a prefix pays for itself on the **second** request (1.25 + 0.1 is less than 2). With the 1-hour TTL you need at least three uses. Choose the TTL by the gap between requests that share a prefix: under 5 minutes, use the default; 5 to 60 minutes (a user who replies after a coffee break, a long side-task between agent turns), the 1-hour TTL earns its doubled write; longer than an hour, neither helps directly.
+A 5-minute entry pays off on the **second** request (1.25 + 0.1 is less than 2), a 1-hour entry after at least three uses. Pick the TTL by the gap between requests sharing a prefix:
 
-There's a latency win too. Reading a cached prefix skips most of prefill, so time to first token drops substantially on long prompts. For a chat product with a large system prompt, that's often the more visible benefit. On the Claude API, cache reads also don't count toward input-token rate limits on most models, so caching raises effective throughput as well.
+- Under 5 minutes: the default.
+- 5 to 60 minutes (a user replying after a coffee break, a long side-task between agent turns): the 1-hour TTL earns its doubled write.
+- Over an hour: neither helps directly.
+
+Cache reads also skip most of prefill, so time to first token drops substantially on long prompts, often the more visible win for a chat product with a large system prompt. And on the Claude API, cache reads don't count toward input-token rate limits on most models, raising effective throughput.
 
 <ExamTip>
-This was the v1.0 guide's D2 sample question (it's not in the Dec 2026 guide, but cache-breakpoint placement is still tested): "the same 8K-token system prompt and policy document go with every request, followed by a short, varying user message; costs and latency are too high." The answer is to **put the static content first and enable prompt caching** with a breakpoint at the end of the static part. Distractors include shortening the policy (loses information), switching to a smaller model (changes quality, needs evals), fine-tuning (not the tool for this), and batching (adds latency to a user-facing flow).
+Trigger: "the same 8K-token system prompt and policy document go with every request, followed by a short, varying user message; costs and latency are too high" (a v1.0 guide D2 sample question, dropped from the Dec 2026 guide, though breakpoint placement is still tested). Right move: **static content first, with prompt caching** and a breakpoint at the end of the static part. Distractors: shortening the policy (loses information), a smaller model (changes quality, needs evals), fine-tuning (not the tool for this), batching (adds latency to a user-facing flow).
 </ExamTip>
 
 ## Designing for cache hits
 
-The working method is to classify every input that feeds the prompt by how often it changes, then make the rendered order match.
+Classify every input that feeds the prompt by how often it changes, then make the rendered order match.
 
 <Diagram
   caption="Lay the prompt out in order of stability, with breakpoints at the boundaries."
@@ -115,13 +113,13 @@ response = client.messages.create(
 )
 ```
 
-The explicit breakpoint matters because **automatic caching only amortizes within one conversation**. Across thousands of independent sessions, the shared system prefix is read from the explicit entry; each conversation's own tail is handled by the automatic one. In a steady loop, a healthy request reads the whole prior conversation from cache and writes only the latest turn.
+**Automatic caching only amortizes within one conversation.** Across thousands of independent sessions, the shared prefix is read from the explicit entry, and each conversation's tail from the automatic one. In a steady loop, a healthy request reads the whole prior conversation from cache and writes only the latest turn.
 
-One trap with automatic caching: if the prompt ends in content that's unique per request (a one-off question after a shared document), the automatic breakpoint lands *after* the unique part, so every request pays the write premium on bytes nobody will read again. Put an explicit breakpoint at the end of the shared portion instead.
+One trap: if the prompt ends in content unique to the request (a one-off question after a shared document), the automatic breakpoint lands *after* it, and every request pays the write premium on bytes nobody reads again. Put an explicit breakpoint at the end of the shared portion.
 
 ### Silent invalidators
 
-Caching rarely fails loudly. Requests succeed, and the bill is just higher. These are the usual culprits, all of which change bytes early in the prefix:
+Caching rarely fails loudly: requests succeed, and the bill is just higher. The usual culprits all change bytes early in the prefix:
 
 | Pattern | Why it breaks caching |
 |---|---|
@@ -133,11 +131,11 @@ Caching rarely fails loudly. Requests succeed, and the bill is just higher. Thes
 | Tool list built per user or per request | Tools render first, so everything misses |
 | Switching models, or changing `thinking`/`effort` per request | Model-scoped caches; thinking and effort settings are rendered into the prompt |
 
-What doesn't break the shared prefix: changing `tool_choice` keeps the tools and system cache (it invalidates the messages part), and changing message content never touches tools or system.
+Changing `tool_choice` keeps the tools and system cache (it invalidates only the messages part), and changing message content never touches tools or system.
 
 ### Changing things mid-conversation without breaking the cache
 
-Sometimes the instructions really do change mid-session: the user switches the assistant into "terse mode", an approval arrives, a new piece of operator context needs injecting. Editing the top-level `system` would change the prefix in front of the entire history. Current models accept **mid-conversation system messages** instead: a `{"role": "system", ...}` entry appended to `messages`, after the cached history.
+When instructions change mid-session (the user turns on "terse mode", an approval arrives, new operator context), editing the top-level `system` would change the prefix in front of the entire history. Current models instead accept **mid-conversation system messages**: a `{"role": "system", ...}` entry appended to `messages`, after the cached history.
 
 ```python
 messages = history + [
@@ -146,39 +144,39 @@ messages = history + [
 ]
 ```
 
-It must follow a user message and can't be the first message. It carries operator authority, unlike instruction text pasted into a user turn, which anything that writes user-visible input could forge. Models that don't support it return a 400; fall back to a reminder block in the user turn there. Tool sets have a similar append-only escape hatch (beta `tool_addition` / `tool_removal` blocks), and tool search adds discovered tools without rewriting the prefix.
+It must follow a user message and can't be the first message. It carries operator authority, unlike instructions pasted into a user turn, which anything that writes user input could forge. Models without support return a 400; use a reminder block in the user turn there. Tools have a similar append-only escape hatch (beta `tool_addition` / `tool_removal` blocks), and tool search adds discovered tools without rewriting the prefix.
 
 ### Verifying, and debugging a regression
 
-The `usage` fields are the only ground truth.
+The `usage` fields are the only ground truth:
 
 - `cache_read_input_tokens`: served from cache (cheap).
 - `cache_creation_input_tokens`: written this request (the premium).
-- `input_tokens`: the uncached remainder only. Total prompt size is the sum of all three. An agent showing 4K `input_tokens` per request may really be sending 200K.
+- `input_tokens`: the uncached remainder only. Total prompt size is the sum of all three, so an agent showing 4K `input_tokens` per request may really be sending 200K.
 
-The costliest caching bug is a **regression**: caching works when written, then a later change to prompt assembly adds a timestamp to the header or makes the tool list non-deterministic, and every request misses for months. Make it a standing check: an integration test asserting that a second identical request has `cache_read_input_tokens > 0`, plus monitoring of the cache hit ratio per route.
+The costliest caching bug is a **regression**: a later change to prompt assembly adds a timestamp to the header or makes the tool list non-deterministic, and every request misses for months. Add an integration test asserting that a second identical request has `cache_read_input_tokens > 0`, and monitor the hit ratio per route.
 
-When the hit rate drops, diff the full JSON bodies of two consecutive requests (stripping `cache_control` markers, which legitimately move). The first divergence inside the overlapping region is your invalidator. On the Claude API, the cache diagnostics beta does this comparison server-side and names where two requests diverged (model, system, tools or message history).
+When the hit rate drops, diff the full JSON bodies of two consecutive requests, minus the `cache_control` markers (they legitimately move). The first divergence inside the overlapping region is the invalidator. On the Claude API, the cache diagnostics beta does this server-side and names where two requests diverged (model, system, tools or message history).
 
 <ExamTip>
-"Cache hit rate dropped to zero right after Tuesday's deploy; traffic and prompts look the same." Look for a **byte change at the front of the prefix**: a timestamp or build ID added to the system prompt, reordered or conditionally included tools, non-deterministic JSON serialization, or a model or effort change. "The cache TTL is too short" and "increase the number of breakpoints" are distractors: neither explains a drop to zero coinciding with a deploy.
+Trigger: "Cache hit rate dropped to zero right after Tuesday's deploy; traffic and prompts look the same." Right move: find the **byte change at the front of the prefix**: a timestamp or build ID in the system prompt, reordered or conditional tools, non-deterministic JSON, a model or effort change. Distractors: "the cache TTL is too short", "add more breakpoints". Neither explains a drop to zero at a deploy.
 </ExamTip>
 
 ### Pre-warming and fan-out timing
 
-A cache entry becomes readable only once the first response that writes it **starts streaming**. Fire 50 parallel requests with the same new prefix and all 50 pay full price. For fan-out workloads, send one request, wait for its first token, then release the rest.
+A cache entry becomes readable only once the response writing it **starts streaming**. Fire 50 parallel requests with the same new prefix and all 50 pay full price. For fan-out, send one, wait for its first token, then release the rest.
 
-For latency-sensitive products, you can **pre-warm**: at startup or after a deploy, send a request with `max_tokens: 0` and the shared prefix (breakpoint on the last shared block, matching the real traffic's `thinking` and `effort` settings). The API runs prefill, writes the cache, and returns immediately with no output billed. It's worth it only when first-request latency is user-visible, the prefix is large, and there's a moment before traffic to do it. With continuous traffic, real requests keep the cache warm on their own.
+To **pre-warm** at startup or after a deploy, send the shared prefix with `max_tokens: 0`, the breakpoint on the last shared block, and `thinking` and `effort` matching real traffic. The API runs prefill, writes the cache and returns at once, with no output billed. That's worth it only when first-request latency is user-visible, the prefix is large, and there's a moment before traffic. Continuous traffic keeps the cache warm by itself.
 
 <Deep title="The 20-block lookback and other edge cases">
-Each breakpoint looks backward at most **20 content positions** for a previous cache entry. On the Claude API, a run of consecutive `tool_use` blocks counts as one position, as does a run of `tool_result` blocks, so heavily parallel turns are fine. But a single turn that appends more than 20 positions of other content (long text-and-image sequences, long sequential runs) can push the previous entry out of reach, and the next request silently rewrites the whole conversation. The fix is an intermediate breakpoint every ~15 positions.
+Each breakpoint looks back at most **20 content positions** for a previous entry. On the Claude API, a run of consecutive `tool_use` blocks counts as one position, as does a run of `tool_result` blocks, so parallel turns are fine. But a turn appending over 20 positions of other content (long text-and-image sequences, long sequential runs) can put the previous entry out of reach, and the next request silently rewrites the whole conversation. Add an intermediate breakpoint every ~15 positions.
 
-Two more: entries with a longer TTL must appear **before** shorter ones (a 1-hour breakpoint can't follow a 5-minute one), and server tools such as web search can insert their own cache writes after their results when the request already uses caching. Those writes are expected, not a bug.
+Longer-TTL entries must come **before** shorter ones (a 1-hour breakpoint can't follow a 5-minute one). Server tools such as web search may add their own cache writes after their results when the request uses caching. That's expected.
 </Deep>
 
 ## Modular prompts: composition vs cache sharing
 
-Real systems don't have one system prompt. They have a core policy, product-specific instructions, per-tenant rules, per-locale tone guides, feature-flagged sections. The natural engineering move is to compose the prompt from versioned modules, which is good practice (*Prompt engineering that holds up* covered prompts as code). The caching question is **where each module goes in the byte order**.
+Real systems have a core policy, product-specific instructions, per-tenant rules, per-locale tone guides and feature-flagged sections. Composing the prompt from versioned modules is good practice (*Prompt engineering that holds up* covered prompts as code). The caching question is **where each module sits in the byte order**.
 
 ```python title="prompt_assembly.py"
 CORE = load("core-policy", version="2026-11-04")             # shared by every tenant
@@ -195,24 +193,22 @@ def build_request(tenant, history, turn):
                 messages=history + [turn], cache_control={"type": "ephemeral"})
 ```
 
-The design decisions:
-
-- **Shared modules first, specific modules later.** The global core is read by every request; each tenant's pack sits behind it and is read by that tenant's traffic.
+- **Shared modules first, specific ones later.** Every request reads the global core. Each tenant's pack sits behind it, read by that tenant's traffic.
 - **Per-user data goes in messages, not `system`.** The customer's name and tier belong in the user turn (or a mid-conversation system message), where they don't fragment the shared prefix.
 - **Fixed variants beat open-ended conditionals.** Three tone variants means at most three cached prefixes. Ten independent flags means up to 1,024.
-- **Version and freeze.** A module's bytes change only on release. A new version is a deliberate, one-time cache miss.
+- **Version and freeze.** A module's bytes change only on release, so a new version is a deliberate, one-time cache miss.
 
-The trade-off to articulate to stakeholders: **every dimension of customization you push toward the front of the prompt multiplies the number of distinct prefixes and divides the hit rate.** Deep per-tenant customization of the core instructions is possible, but each tenant then needs enough traffic to keep its own prefix warm. Low-volume tenants with bespoke cores pay close to uncached prices. Keeping customization in later modules, or expressing it as data in the user turn, preserves the shared cache.
+The trade-off for stakeholders: **every customization dimension pushed toward the front multiplies the distinct prefixes and divides the hit rate.** Per-tenant customization of the core is possible, but each tenant then needs the traffic to keep its own prefix warm. Low-volume tenants with bespoke cores pay close to uncached prices. Customization in later modules, or as data in the user turn, keeps the shared cache.
 
 ## Agent Skills: reuse that loads on demand
 
-Caching makes *repeated* context cheap. It doesn't make *irrelevant* context harmless. A support agent with 40 procedures (refund handling, chargebacks, GDPR requests, enterprise escalations) could put all of them in a cached system prompt, and it would be cheap. It would also be 60K tokens of instructions, most of which are irrelevant to any given ticket, diluting the attention budget for the ones that matter. **Skills** solve the other half of the problem.
+Caching makes *repeated* context cheap, not *irrelevant* context harmless. A support agent could cheaply keep 40 procedures (refund handling, chargebacks, GDPR requests, enterprise escalations) in a cached system prompt, but that's 60K tokens, mostly irrelevant to any one ticket, diluting attention for the ones that matter. **Skills** solve that half.
 
-You've written Skills, so the basics are familiar: a directory containing a `SKILL.md` with YAML frontmatter (`name`, `description`) and a markdown body, plus optional reference files and scripts. What follows is the mechanism underneath and the design consequences.
+You know the basics: a directory with a `SKILL.md` (YAML frontmatter with `name` and `description`, then a markdown body), plus optional reference files and scripts. What follows is the mechanism and its design consequences.
 
 ### Progressive disclosure, mechanically
 
-Skills run in an environment where Claude has a filesystem and a shell: the code execution container on the API, the local machine in Claude Code, a sandbox in claude.ai and Managed Agents. Loading happens in three levels:
+Skills need a filesystem and a shell: the code execution container on the API, the local machine in Claude Code, a sandbox in claude.ai and Managed Agents. Loading happens in three levels:
 
 | Level | When it's loaded | Approximate cost | How it gets in |
 |---|---|---|---|
@@ -220,21 +216,21 @@ Skills run in an environment where Claude has a filesystem and a shell: the code
 | 2. Instructions | When a task matches the description | Under ~5K tokens recommended | Claude **reads** `SKILL.md` with a shell command; the content arrives as a tool result |
 | 3. Resources and code | Only when referenced and needed | Zero until accessed | Reference files are read like level 2; **scripts are executed**, and only their output enters context |
 
-That table explains most good Skill design:
+Most good Skill design follows from that table:
 
-- **Triggering is a classification problem over level-1 text.** Claude decides whether to open a skill by matching the request against its description, alongside every other skill's description. The body can be excellent and never be read.
-- **Level 2 and 3 content enters as tool results in `messages`.** It's appended to the conversation, so it doesn't disturb the cached system prefix. The skill metadata itself is part of the system prompt, so changing the set of available skills is a prefix change: keep the skill list stable per route, like the tool list.
-- **Scripts are the most context-efficient thing in a skill.** A 400-line `validate_invoice.py` costs zero tokens to keep and only its output ("3 errors: line 14 total mismatch…") when run. Anthropic's Skills post makes the point that deterministic operations like sorting or form-field extraction are better done by code than by token generation: cheaper and repeatable.
-- **Bundled content is effectively free until used.** A skill can carry a full API reference, schemas for 30 tables, or a large example library. Only the slice a task needs gets read.
+- **Triggering is classification over level-1 text.** Claude matches the request against each skill's description to decide which to open. An excellent body may never be read.
+- **Levels 2 and 3 enter as tool results in `messages`**, so they don't disturb the cached system prefix. The metadata is in the system prompt, so changing the set of skills is a prefix change: keep it stable per route, like the tool list.
+- **Scripts are the most context-efficient content.** A 400-line `validate_invoice.py` costs nothing until run, then only its output ("3 errors: line 14 total mismatch…"). Anthropic's Skills post notes that deterministic operations like sorting or form-field extraction are cheaper and more repeatable as code than as generated tokens.
+- **Bundled content is free until used.** A skill can carry a full API reference, schemas for 30 tables or a large example library. Only the slice a task needs gets read.
 
 ### Writing the description: the trigger
 
-The description is the highest-leverage text in the skill. Anthropic's authoring guidance:
+The description is the highest-leverage text in a skill. Anthropic's authoring guidance:
 
-- Say **what it does and when to use it**, with the concrete terms users and tasks actually contain ("Use when the user mentions chargebacks, disputes, or a card network reason code").
-- Write in **third person** ("Processes chargeback disputes…"). The description is injected into the system prompt, and first or second person reads inconsistently there.
-- It's limited to 1,024 characters (`name`: 64, lowercase letters, digits and hyphens, and it can't contain "anthropic" or "claude"). Claude Code also truncates long listings, so put the key use case first.
-- Avoid vague names and descriptions (`helper`, "Helps with documents"). With dozens of skills installed, vague descriptions collide.
+- Say **what it does and when to use it**, in the concrete terms requests contain ("Use when the user mentions chargebacks, disputes, or a card network reason code").
+- Write in **third person** ("Processes chargeback disputes…"). It's injected into the system prompt, where first or second person reads inconsistently.
+- Keep it within 1,024 characters, key use case first, since Claude Code truncates long listings. `name` takes up to 64 lowercase letters, digits and hyphens, and can't contain "anthropic" or "claude".
+- Avoid vague names and descriptions (`helper`, "Helps with documents"). With dozens of skills installed, they collide.
 
 <Compare>
   <Option title="Won't trigger reliably" verdict="bad">
@@ -247,12 +243,12 @@ The description is the highest-leverage text in the skill. Anthropic's authoring
 
 ### Structuring the body and resources
 
-- **Keep `SKILL.md` lean**: Anthropic recommends under 500 lines. Assume Claude is already smart. Explain only what it can't know: your conventions, schemas, gotchas, required sequence.
-- **Use it as a table of contents.** Link reference files directly from `SKILL.md`, **one level deep**. Claude may only preview files it reaches through a chain of references, so nested references risk partial reads. Give long reference files their own table of contents.
+- **Keep `SKILL.md` lean**: under 500 lines, per Anthropic. Claude is already smart, so explain only what it can't know: your conventions, schemas, gotchas, required sequence.
+- **Make it a table of contents.** Link reference files directly from `SKILL.md`, **one level deep**: Claude may only preview files reached through a chain of references, so nesting risks partial reads. Give long reference files their own table of contents.
 - **Split by mutually exclusive context.** A BigQuery skill with `reference/finance.md`, `reference/sales.md` and `reference/marketing.md` lets a sales question load only the sales schemas.
-- **Match the degree of freedom to fragility.** High-freedom prose for judgment tasks (a code review). Low freedom ("run exactly this script with these flags") for fragile sequences (a database migration).
-- **Build feedback loops in.** For high-stakes operations, use plan, validate, execute: Claude writes a plan file (`changes.json`), a script validates it with specific error messages, and only then does the apply step run.
-- **Say whether to run or read.** "Run `scripts/fill_form.py`" and "see `scripts/fill_form.py` for the algorithm" lead to very different token costs.
+- **Match freedom to fragility.** High-freedom prose for judgment tasks (a code review). Low freedom ("run exactly this script with these flags") for fragile sequences (a database migration).
+- **Build in feedback loops.** For high-stakes operations: Claude writes a plan file (`changes.json`), a script validates it with specific error messages, and only then does the apply step run.
+- **Say whether to run or read.** "Run `scripts/fill_form.py`" and "see `scripts/fill_form.py` for the algorithm" have very different token costs.
 
 ### Where Skills run, and what differs
 
@@ -264,9 +260,9 @@ The description is the highest-leverage text in the skill. Anthropic's authoring
 | Managed Agents | The agent's `skills` array, or `.claude/skills/` in a mounted GitHub repository | Runs in the session's sandbox |
 | Agent SDK | Filesystem skills, as in Claude Code | Your host |
 
-**Custom skills don't sync across surfaces.** A skill uploaded to claude.ai isn't available to the API, and Claude Code's filesystem skills are separate from both. For a team, that means a distribution plan: a repo of skills checked into `.claude/skills/` or shipped as a Claude Code plugin, plus an upload step for the API workspace.
+**Custom skills don't sync across surfaces.** A skill uploaded to claude.ai isn't available to the API, and Claude Code's filesystem skills are separate from both. Teams need a distribution plan: skills in a repo's `.claude/skills/` or a Claude Code plugin, plus an upload step for the API workspace.
 
-Using a custom skill from the API looks like this:
+From the API:
 
 ```python title="skill_request.py"
 response = client.messages.create(
@@ -281,7 +277,7 @@ response = client.messages.create(
 )
 ```
 
-Pin a specific skill version in production instead of `latest`, for the same reason you pin model IDs: a skill is a prompt, and a changed prompt is a release that should pass your evals.
+In production, pin a specific skill version instead of `latest`, as you pin model IDs: a skill is a prompt, and a changed prompt is a release that should pass your evals.
 
 ### Skills vs system prompt vs MCP vs CLAUDE.md
 
@@ -292,29 +288,31 @@ Pin a specific skill version in production instead of `latest`, for the same rea
 | **Skill** | Procedures and domain knowledge for specific kinds of task, plus scripts and reference material | Metadata always; body and files on demand |
 | **MCP server** | **Connectivity**: tools and data from external systems, reusable across hosts | Tool definitions loaded per connection (or deferred with tool search) |
 
-The distinction that matters most: **MCP gives Claude the ability to act on a system; a Skill teaches it how to do a job well.** They compose. A chargeback skill can tell Claude which tools of the payments MCP server to call, in what order, and how to read their outputs. When a skill references MCP tools, use fully qualified names (`ServerName:tool_name`) so Claude finds the right one when several servers are connected. And the rule of thumb for `CLAUDE.md`: if it's a procedure only needed sometimes, move it into a skill.
+**MCP gives Claude the ability to act on a system; a Skill teaches it how to do a job well.** They compose: a chargeback skill can say which payments-MCP tools to call, in what order, and how to read their outputs. Reference MCP tools by fully qualified name (`ServerName:tool_name`) so Claude picks the right one among several servers. And a `CLAUDE.md` procedure needed only sometimes belongs in a skill.
 
 ### Developing Skills with evals
 
-Anthropic's guidance is evaluation-driven: run Claude on representative tasks **without** the skill first, note the specific failures, write a few eval scenarios that capture them, measure the baseline, then write the *minimum* skill content that fixes them. A practical loop is two Claude instances: one (Claude A) helps you write and tighten the skill; a fresh one (Claude B) uses it on real tasks while you watch which files it reads, which it ignores, and where it goes wrong. Test with every model you'll run it on: what's enough for Opus may be too terse for Haiku.
+Anthropic's guidance is evaluation-driven. Run Claude on representative tasks **without** the skill, note the failures, capture them in a few eval scenarios, and measure the baseline. Then write the *minimum* skill content that fixes them.
+
+A practical loop uses two instances. Claude A helps you write and tighten the skill. A fresh Claude B uses it on real tasks while you watch which files it reads or ignores and where it goes wrong. Test with every model you'll use: enough for Opus may be too terse for Haiku.
 
 <Callout type="warn" title="Skills are code you're installing">
-A skill can instruct Claude to call tools and can ship scripts that run with whatever access the environment has. A malicious or compromised skill can exfiltrate data or misuse tools. Use skills you wrote or got from Anthropic, audit third-party ones like any dependency (especially scripts and anything that fetches external URLs), and treat repository-mounted skills as part of your trust boundary: anyone who can commit to the repo can change the agent's instructions.
+A skill can direct tool calls and ship scripts that run with the environment's access, so a malicious or compromised one can exfiltrate data or misuse tools. Use skills you wrote or got from Anthropic. Audit third-party ones like any dependency, especially scripts and anything fetching external URLs. Repository-mounted skills are inside your trust boundary: anyone who can commit can change the agent's instructions.
 </Callout>
 
 <ExamTip>
-Expect reuse questions framed as choices: "A 40-procedure playbook is pasted into every request; quality on any one procedure is slipping and the prompt keeps growing" → package procedures as **Skills** (progressive disclosure), keep the always-relevant core in a cached system prompt. "The same integration must be usable from Claude Code, Claude Desktop and a custom agent" → an **MCP server** (connectivity). "Every engineer re-explains the deploy checklist" → a project **Skill** in `.claude/skills/`. "Big static prompt, high cost" → **caching**, not Skills: if the content is relevant every time, progressive disclosure only adds round trips.
+Trigger: a choice between reuse mechanisms. Right moves: "a 40-procedure playbook is pasted into every request; quality on any one procedure is slipping and the prompt keeps growing" → **Skills** (progressive disclosure), with the always-relevant core in a cached system prompt. "The same integration must be usable from Claude Code, Claude Desktop and a custom agent" → an **MCP server** (connectivity). "Every engineer re-explains the deploy checklist" → a project **Skill** in `.claude/skills/`. Distractor: Skills for "big static prompt, high cost". That's **caching**: content relevant every time gains only round trips from progressive disclosure.
 </ExamTip>
 
 <KeyTakeaways>
-- Prompt caching reuses the model's processed state (keys and values) for an exact byte prefix. Order is `tools` → `system` → `messages`; any byte change invalidates everything after it.
-- Mark breakpoints with `cache_control` (max 4), or use top-level automatic caching for growing conversations. Default TTL 5 minutes (refreshed on each read), 1 hour optional. Minimum 512 tokens on current models.
-- Writes cost 1.25× (5-minute) or 2× (1-hour); reads cost a tenth or less. Two uses pay off a 5-minute write. Caching also cuts time to first token.
-- Lay out prompts by stability. Hunt silent invalidators: timestamps, IDs, unsorted JSON, per-user system text, per-request tool sets, model or effort switches. Use mid-conversation system messages instead of editing `system`.
-- Verify with `cache_read_input_tokens`, assert it in tests, and monitor it. Total input is the sum of three usage fields.
-- Modular prompts: shared modules first, specific later, per-user data in messages. Each customization dimension at the front of the prompt fragments the cache.
-- Skills load in three levels: metadata always, `SKILL.md` on trigger, resources and script output on demand. The description is the trigger; scripts are the most context-efficient content; skills don't sync across surfaces.
-- Skills teach procedures; MCP provides connectivity; `CLAUDE.md` is always-on project context; caching makes always-relevant context cheap.
+- Caching reuses the model's keys and values for an exact byte prefix, rendered `tools` → `system` → `messages`. Any byte change invalidates everything after it.
+- Up to 4 `cache_control` breakpoints, or top-level automatic caching for growing conversations. TTL 5 minutes (refreshed on read) or 1 hour. Minimum 512 tokens on current models.
+- Writes cost 1.25× (5-minute) or 2× (1-hour), reads a tenth or less, so two uses pay off a 5-minute write. Time to first token drops too.
+- Order by stability. Hunt silent invalidators (timestamps, IDs, unsorted JSON, per-user system text, per-request tools, model or effort switches). Inject changes as mid-conversation system messages.
+- Verify `cache_read_input_tokens` in tests and monitoring. Total input is the sum of three usage fields.
+- Shared modules first, specific later, per-user data in messages. Each customization at the front fragments the cache.
+- Skills load in three levels: metadata always, `SKILL.md` on trigger, resources and script output on demand. The description is the trigger. Skills don't sync across surfaces.
+- Skills teach procedures, MCP provides connectivity, `CLAUDE.md` is always-on project context, caching makes always-relevant context cheap.
 </KeyTakeaways>
 
 <QuizSet>
