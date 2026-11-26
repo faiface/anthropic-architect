@@ -1,9 +1,9 @@
-"Connect Claude to our CRM" can mean at least six different things. A function in your pipeline can call the CRM API and paste the result into a prompt. You can define a `crm_lookup` tool. You can stand up a CRM MCP server. You can let an agent run the CRM's CLI through bash. Claude can write a script that calls CRM functions inside a code-execution sandbox. Or you can hand the job to a separate CRM agent. All six work in a demo. They differ sharply in who's in control, what each request costs in context, how reusable the integration is, how it authenticates, and how easy it is to govern.
+"Connect Claude to our CRM" can mean at least six things: your pipeline calls the CRM API and pastes the result into a prompt, a `crm_lookup` tool, a CRM MCP server, the CRM's CLI run through bash, a Claude-written script calling CRM functions in a code-execution sandbox, or a separate CRM agent. All six work in a demo. They differ in who's in control, context cost per request, reuse, authentication and governance.
 
-Two exam skills test exactly this choice. Connection Mechanism Selection asks you to pick MCP, direct API/CLI or agent-to-agent handoff under constraints on latency, security and statefulness. Progressive Discovery vs. Monolithic Context Loading asks whether to load everything up front or discover capabilities on demand. The previous lessons covered the mechanics of each mechanism. This one is about choosing between them.
+Two exam skills test this choice: **Connection Mechanism Selection** (MCP, direct API/CLI or agent-to-agent handoff, under latency, security and statefulness constraints) and **Progressive Discovery vs. Monolithic Context Loading** (load everything up front, or discover capabilities on demand).
 
 <Callout type="mental">
-**First decide who should control each step: your code or the model. Then pick the thinnest mechanism that gives the model what it needs, in the place it runs.** Deterministic steps belong in code and never become tools. Model-chosen actions become tools. MCP is how you package tools for reuse across hosts. Discovery mechanisms keep what the model sees small until it needs more.
+**First decide who controls each step: your code or the model. Then pick the thinnest mechanism that gives the model what it needs, where it runs.** Deterministic steps stay in code, model-chosen actions become tools, MCP packages tools for reuse across hosts, and discovery keeps the model's view small until it needs more.
 </Callout>
 
 ## The menu
@@ -18,18 +18,18 @@ Two exam skills test exactly this choice. Connection Mechanism Selection asks yo
 | **Server tools** (web search, web fetch, code execution) | The model | Anthropic's infrastructure | Results | Claude API | Commodity capabilities you shouldn't build |
 | **Agent-to-agent** (subagents, Managed Agents multiagent, A2A) | An orchestrator agent | Another agent with its own context and tools | Only the returned summary | Varies | Delegating whole subtasks, context isolation, cross-organization agents |
 
-The criteria that separate them, and the questions to ask:
+The criteria that separate them:
 
-- **Control and determinism.** Must this step always happen, in this order, with these inputs? Then it belongs in code. Is it a judgment about whether and how to act? Then it's a tool.
-- **Reuse.** Will more than one host (Claude Code, Claude Desktop, a backend agent, a partner's agent) need it? Then MCP is worth it. Is it used by one application? Custom tools are simpler.
-- **Ownership.** Who maintains the integration? If another team or a vendor owns the system, an MCP server they publish lets them own its tool descriptions and evolution.
+- **Control.** A step that must always happen, in a fixed order, with fixed inputs is code. A judgment about whether and how to act is a tool.
+- **Reuse.** Several hosts (Claude Code, Claude Desktop, a backend agent, a partner's agent) justify MCP. For one application, custom tools are simpler.
+- **Ownership.** If another team or a vendor owns the system, an MCP server they publish lets them own its tool descriptions and evolution.
 - **Context cost.** How many definitions does it add, and how big are its results?
-- **Latency.** Each model-directed call is a round trip through the model. Code paths and programmatic calling avoid that.
+- **Latency.** Each model-directed call is a round trip through the model. Code paths and programmatic calling avoid it.
 - **Auth model.** Whose identity does each call carry, and where does the credential live (*Auth & security of integrations*)?
-- **Governance and observability.** Can you gate, audit and trace each action? A typed tool call is easy to inspect. An opaque bash string is not.
-- **Statefulness.** Who holds the state of an interaction that spans several calls, and what survives a reconnect, a redeploy or a different replica answering?
+- **Governance.** Can you gate, audit and trace each action? A typed tool call is easy to inspect; an opaque bash string is not.
+- **Statefulness.** Who holds multi-call state, and what survives a reconnect, a redeploy or a different replica answering?
 
-Statefulness is the criterion teams forget until the first redeploy. The mechanisms differ sharply:
+Teams forget statefulness until the first redeploy:
 
 | Mechanism | Where multi-step state lives | What it means for the design |
 |---|---|---|
@@ -39,62 +39,60 @@ Statefulness is the criterion teams forget until the first redeploy. The mechani
 | **A2A** | In the remote agent's **Task**, which has its own lifecycle and produces Artifacts | Long-running, multi-turn work survives across your calls. You track task IDs and status; you can't see inside |
 | **Subagents / Managed Agents multiagent** | In the child's context window or thread, inside the parent's session | State lasts as long as the session. Managed Agents sessions persist server-side, which is also a data-custody decision |
 
-Rule of thumb: if the interaction must survive reconnects and run for minutes to days under another party's control, a task-based handoff (A2A) fits. If each call is independent, stateless MCP or a direct API is simpler to scale. If the state is yours, keep it in your store, not in a protocol session.
+Rule of thumb: work that must survive reconnects and run for minutes to days under another party's control fits a task-based handoff (A2A). Independent calls fit stateless MCP or a direct API. State that's yours belongs in your store, not a protocol session.
 
 ## When not to use an LLM tool at all
 
-The cheapest, most reliable integration is the one the model never sees. If a step is known in advance, it belongs in your code. "Every support request starts by loading the customer's plan and open tickets" is a fact about your workflow, not a decision for Claude. Fetch the data and put it in the prompt. Making it a tool costs a round trip, adds a chance the model skips it, and gains nothing.
+The cheapest, most reliable integration is one the model never sees. "Every support request starts by loading the customer's plan and open tickets" is a fact about your workflow, not a decision for Claude: fetch the data and put it in the prompt. As a tool, it costs a round trip and might be skipped, for no gain.
 
-The same goes at larger scale. A nightly job that syncs orders from the ERP to the warehouse system, reconciles counts and emails a report is a **pipeline**. Write it as code (with an LLM call only where language is genuinely involved, perhaps summarizing anomalies). An "agent that keeps the systems in sync" turns a deterministic process into a probabilistic one, with more cost, more latency and failures that are harder to debug. *Augmented LLMs, workflows & agents* frames this as workflow vs agent. Here the rule is: **don't expose as a tool what your code can simply do.**
+At larger scale, a nightly job that syncs orders from the ERP to the warehouse system, reconciles counts and emails a report is a **pipeline**. Write it as code, with an LLM call only where language is involved (perhaps summarizing anomalies). An "agent that keeps the systems in sync" makes a deterministic process probabilistic, with more cost, latency and harder-to-debug failures (*Augmented LLMs, workflows & agents* frames this as workflow vs agent). **Don't expose as a tool what your code can simply do.**
 
-A useful test: if you'd write "always call X first" or "call X, then Y, then Z" in the system prompt, X, Y and Z are probably code. Prompts can't guarantee ordering; code can.
+A quick test: if you'd write "always call X first" or "call X, then Y, then Z" in the system prompt, X, Y and Z are probably code. Prompts can't guarantee ordering; code can.
 
 <ExamTip>
-"A fixed nightly sync between two systems; the team proposes an autonomous agent with tools for both APIs" → **plain code (a scheduled workflow), not an agent.** Add an LLM step only where unstructured language needs handling. Distractors dress up the agent: "use a cheaper model to cut cost", "add a verification subagent", "use the Batches API". All of them optimize the wrong architecture.
+Trigger: "a fixed nightly sync between two systems; the team proposes an autonomous agent with tools for both APIs". Right move: **plain code (a scheduled workflow)**, with an LLM step only for unstructured language. Distractors optimize the wrong architecture: "use a cheaper model", "add a verification subagent", "use the Batches API".
 </ExamTip>
 
 ## Custom tools vs MCP servers
 
-Both put a function in front of the model. The difference is packaging and where the boundary sits.
-
 <Compare>
   <Option title="Custom tools in your app">
-    Definitions live in your code, execution happens in your loop, and auth uses your app's session directly. There's nothing extra to deploy, no network hop, and you have full control over the schema, results and authorization. The limit: only this application can use them. A second host means a second implementation.
+    Definitions live in your code, execution in your loop, and auth uses your app's session. Nothing to deploy, no network hop, full control over schema, results and authorization. But only this app can use them: a second host means a second implementation.
   </Option>
   <Option title="An MCP server">
-    One implementation serves Claude Code, Claude Desktop and apps, the Agent SDK, Managed Agents, the MCP connector and non-Anthropic hosts. The owning team publishes and versions it, and hosts discover tools at runtime. The cost: a service to run and secure (OAuth for remote servers), a protocol hop, and per-host differences in permissions and context handling (*Model Context Protocol in depth*).
+    One implementation serves Claude Code, Claude Desktop and apps, the Agent SDK, Managed Agents, the MCP connector and non-Anthropic hosts. The owning team publishes and versions it; hosts discover tools at runtime. Costs: a service to run and secure (OAuth for remote servers), a protocol hop, and per-host differences in permissions and context handling (*Model Context Protocol in depth*).
   </Option>
 </Compare>
 
-Choose **MCP** when the same capability must reach several hosts, when a different team or vendor owns the system, or when users should be able to plug it into their own tools (an internal docs server every engineer connects in Claude Code). Choose **custom tools** when the capability is specific to one product, needs tight coupling with your app's state and session, or sits on a latency-critical path. The two coexist easily. A backend agent can call its private custom tools alongside a shared MCP server, and wrapping a custom tool as an MCP server later is cheap if reuse appears.
+Choose **MCP** when several hosts need it, another team or vendor owns the system, or users should plug it into their own tools (an internal docs server every engineer connects in Claude Code). Choose **custom tools** for capabilities specific to one product, tightly coupled to your app's state and session, or on a latency-critical path. They coexist: a backend agent can use private custom tools beside a shared MCP server, and wrapping a custom tool as an MCP server later is cheap.
 
 ## CLIs through bash
 
-Agents are remarkably good at command-line tools. They've seen `git`, `gh`, `kubectl`, `aws`, `psql` and `jq` throughout training, they compose them with pipes, and they read `--help` when unsure. A single `bash` tool gives broad capability for almost no definition tokens, which is why Claude Code leans on it.
+Agents are good with CLIs. They've seen `git`, `gh`, `kubectl`, `aws`, `psql` and `jq` throughout training, compose them with pipes, and read `--help` when unsure. One `bash` tool gives broad capability for almost no definition tokens, which is why Claude Code leans on it.
 
-The trade-off is control. Anthropic's agent-design guidance puts it precisely: a bash tool gives the harness **an opaque command string, the same shape for every action**, while a dedicated tool gives it typed arguments it can intercept, gate, render or audit. The guidance is to start with bash for breadth and **promote an action to a dedicated tool** when you need to:
+The trade-off is control. Per Anthropic's agent-design guidance, bash hands the harness **an opaque command string, the same shape for every action**, while a dedicated tool gives it typed arguments to intercept, gate, render or audit. Start with bash for breadth and **promote an action to a dedicated tool** when you need to:
 
 - **Gate it**: a `send_email` tool is easy to put behind approval. A `curl -X POST` inside a bash string isn't.
 - **Enforce invariants**: a dedicated `edit` tool can refuse a write if the file changed since it was read.
 - **Render it**: custom UI, as when Claude Code turns question-asking into a modal.
 - **Schedule it**: read-only tools can run in parallel. Through bash, the harness can't tell a harmless `grep` from a `git push`.
 
-CLIs also bring their own auth (credentials in environment variables or config files the CLI reads), which works well in a sandbox with vault-injected secrets and badly anywhere the model can print the environment. CLIs are a strong choice for developer and operations agents in sandboxed environments, and a weak one for end-user-facing agents that need per-action approval and audit.
+CLIs bring their own auth (credentials in environment variables or config files). That works in a sandbox with vault-injected secrets and fails wherever the model can print the environment. CLIs suit sandboxed developer and ops agents, not end-user-facing agents that need per-action approval and audit.
 
 ## Code execution: composition outside the context window
 
-Standard tool calling sends every intermediate result through the model. To move a meeting transcript from Google Drive into a Salesforce record, the transcript enters the context when read and is generated again as the argument of the update call. Anthropic's "Code execution with MCP" post estimates that such a workflow drops from about 150,000 tokens to about 2,000 (a 98.7% reduction) when the model instead writes code that calls the tools and passes data between them in the sandbox.
+Standard tool calling routes every intermediate result through the model. Moving a meeting transcript from Google Drive into a Salesforce record puts the transcript in context when read, then generates it again as the update call's argument. Anthropic's "Code execution with MCP" post estimates the workflow drops from about 150,000 tokens to about 2,000 (98.7% less) when the model writes code that calls the tools and passes data between them in a sandbox.
 
-Two forms are available:
+Two forms:
 
 - **Programmatic tool calling** on the API (*Tool use under the hood*). Claude writes a script in the code-execution container that calls your tools as functions. The container pauses on each call, your code returns the result to the *script*, and only the script's final output reaches Claude.
-- **Tools as a code API.** Present MCP servers as files in a sandbox (`servers/salesforce/updateRecord.ts`, and so on). The agent lists directories, reads only the wrappers it needs and writes code against them. That's progressive disclosure and composition at once.
+- **Tools as a code API.** MCP servers appear as files in a sandbox (`servers/salesforce/updateRecord.ts`, and so on). The agent lists directories, reads only the wrappers it needs and writes code against them: progressive disclosure and composition at once.
 
-Use it when there are **many dependent calls, large intermediate results, or aggregation** (sum 300 invoices, filter a 10,000-row export to five rows). Skip it when there's one call, or when Claude genuinely needs to reason over each intermediate result. The cost is a sandbox to run and secure: agent-written code is arbitrary code, so it needs isolation, resource limits and egress control.
+Use it for **many dependent calls, large intermediate results, or aggregation** (sum 300 invoices, filter a 10,000-row export to five rows). Skip it for a single call, or when Claude must reason over each intermediate result. The cost is a sandbox: agent-written code is arbitrary code and needs isolation, resource limits and egress control.
 
 ## Agent-to-agent
 
-Sometimes the unit you delegate isn't a function but a **task**: "research this vendor", "triage these 40 alerts". Then the mechanism is another agent, with its own context window, tools and possibly model.
+When the unit you delegate is a **task** rather than a function ("research this vendor", "triage these 40 alerts"), the mechanism is another agent, with its own context window, tools and possibly model.
 
 | Form | What it is | Use when |
 |---|---|---|
@@ -102,9 +100,9 @@ Sometimes the unit you delegate isn't a function but a **task**: "research this 
 | **Managed Agents multiagent** | A coordinator delegates to agents in the same session. Each runs in its own context-isolated thread with its own model, tools and MCP servers, sharing the sandbox filesystem | You're on Managed Agents and want delegation without writing orchestration code, e.g. cheaper worker models for reading-heavy work |
 | **A2A (Agent2Agent protocol)** | An open protocol (v1.0, Linux Foundation-governed) for agents run by *different parties*: an Agent Card advertises skills, endpoint and auth schemes. Clients send messages and track **Tasks** that produce **Artifacts**, over JSON-RPC, gRPC or HTTP+JSON | Interoperating with an agent you don't control and can't see inside, such as a partner's or another platform's agent |
 
-The distinction from MCP is opacity. An MCP server exposes **capabilities** (tools with schemas that the calling model drives step by step). An A2A agent exposes a **peer** that accepts a goal and works autonomously, with its own reasoning and tools hidden. If you need fine-grained control and per-action authorization, tools are the right abstraction. If the other side owns the expertise and the process, agent-to-agent is.
+What separates A2A from MCP is opacity. An MCP server exposes **capabilities**: tools with schemas the calling model drives step by step. An A2A agent is a **peer** that takes a goal and works autonomously, its reasoning and tools hidden. For fine-grained control and per-action authorization, use tools. When the other side owns the expertise and process, delegate.
 
-Delegating to agents multiplies tokens and adds coordination failure modes, so it earns its place through parallelism, context isolation or organizational boundaries, not by default (*Multi-agent systems*).
+Delegation multiplies tokens and adds coordination failure modes, so it must earn its place through parallelism, context isolation or organizational boundaries (*Multi-agent systems*).
 
 <Diagram
   caption="A first-pass decision path for one capability. Real systems mix several mechanisms."
@@ -125,19 +123,19 @@ flowchart TD
 />
 
 <ExamTip>
-"The same capability must be available in Claude Code, Claude Desktop and a custom agent" → **an MCP server** (remote, with OAuth, if users on different machines or cloud agents need it). "Only our one backend agent needs this, latency matters" → custom tool. "An external partner's agent should take over claims triage end to end" → agent-to-agent (A2A-style), not exposing all your internal tools to it. Distractors often pick the most sophisticated option (a multi-agent system) for what is a tool, or a tool for what is a deterministic step.
+Trigger → right move: "the same capability in Claude Code, Claude Desktop and a custom agent" → **an MCP server** (remote, with OAuth, for users on different machines or cloud agents). "Only our one backend agent needs this, latency matters" → **custom tool**. "An external partner's agent should take over claims triage end to end" → **agent-to-agent** (A2A-style), without exposing internal tools. Distractors: a multi-agent system for what is a tool, or a tool for what is a deterministic step.
 </ExamTip>
 
 ## Progressive discovery vs monolithic context
 
-Once you've chosen mechanisms, there's a second decision: **does the model see everything up front, or discover capabilities and knowledge as it needs them?**
+The second decision: **does the model see everything up front, or discover capabilities and knowledge as it needs them?**
 
 <Compare>
   <Option title="Monolithic: load everything up front">
-    All tool definitions, instructions and reference material are in the prompt from the first request. It's simple, predictable and debuggable (the transcript shows everything the model could use), and it's cache-friendly: a big stable prefix caches well. But it costs tokens on every request whether used or not, accuracy drops as near-duplicate tools and irrelevant text pile up (context rot), and it hits a hard ceiling as catalogs grow.
+    All tool definitions, instructions and reference material sit in the prompt from the first request. Simple, predictable, debuggable (the transcript shows everything the model could use), and a big stable prefix caches well. But every request pays for all of it, accuracy drops as near-duplicate tools and irrelevant text pile up (context rot), and growing catalogs hit a hard ceiling.
   </Option>
   <Option title="Progressive: discover on demand">
-    The model starts with a small index (names, short descriptions, pointers) and loads detail when a task needs it. The context stays small and relevant and scales to hundreds of tools or documents. The costs are extra round trips (latency), a dependence on good descriptions (if search misses, the capability is invisible), more moving parts, and runs that differ in what they loaded, which makes debugging and governance harder.
+    The model starts with a small index (names, short descriptions, pointers) and loads detail when a task needs it. Context stays small and scales to hundreds of tools or documents. Costs: extra round trips, dependence on good descriptions (if search misses, the capability is invisible), more moving parts, and runs that differ in what they loaded, which complicates debugging and governance.
   </Option>
 </Compare>
 
@@ -168,16 +166,16 @@ The platform has a progressive mechanism for each kind of content:
 
 Two interactions are easy to get wrong:
 
-- **Caching.** Monolithic designs cache well only if the prefix is stable. Adding or removing tools mid-conversation invalidates the cache from the tools onward. Tool search avoids this by appending discovered definitions. Skills keep their metadata in a stable position. If you need to change tool sets per request, put the variation behind tool search or a per-role agent, not in the tool list itself.
-- **Descriptions become the routing layer.** In progressive designs, the model chooses based on short descriptions and search matches. A skill with a vague description never triggers, and a deferred tool whose description doesn't contain the words a user would use is never found. The care that *Designing tools for agents* asks for in descriptions matters even more here.
+- **Caching.** A monolithic prefix caches well only while stable. Adding or removing tools mid-conversation invalidates the cache from the tools onward. Tool search appends discovered definitions instead, and Skills keep their metadata in a stable position. Vary tool sets per request behind tool search or a per-role agent, not in the tool list.
+- **Descriptions become the routing layer.** The model chooses from short descriptions and search matches. A skill with a vague description never triggers, and a deferred tool whose description lacks the user's words is never found. The care *Designing tools for agents* asks for matters even more here.
 
 <ExamTip>
-"An enterprise wants an assistant over 200 internal APIs" → **don't expose 200 tools.** Group endpoints into task-level tools, scope tool sets per agent role, and use tool search (deferred loading) or a code-API approach for the long tail. "Put all 200 in the tool list; the 1M context fits them" is the classic distractor: it fits, but accuracy and cost suffer. "Fine-tune a model on the APIs" is heavy machinery for a configuration problem. Conversely, if a scenario has 6 tools and complains about latency, adding tool search is the wrong move.
+Trigger: "an assistant over 200 internal APIs". Right move: **don't expose 200 tools.** Group endpoints into task-level tools, scope tool sets per role, and use tool search (deferred loading) or a code API for the long tail. Distractors: "the 1M context fits all 200" (it fits, but accuracy and cost suffer) and "fine-tune on the APIs" (heavy machinery for a configuration problem). Conversely, with 6 tools and a latency complaint, adding tool search is wrong.
 </ExamTip>
 
 ## Platform entry points as integration choices
 
-The last integration decision is *where* the agent runs. That also decides where each customization lives (*Models, thinking & platforms* introduced the map).
+The last decision is *where* the agent runs, which also decides where each customization lives (*Models, thinking & platforms* introduced the map).
 
 | Entry point | You own | Integration surface | Fits |
 |---|---|---|---|
@@ -187,30 +185,28 @@ The last integration decision is *where* the agent runs. That also decides where
 | **Managed Agents** | Agent definitions and your client | Agent toolset, MCP servers + vaults, custom tools, Skills, multiagent | Long-running hosted agents with no infrastructure of your own |
 | **MCP server** (as a product) | The server | Any MCP host | Making *your* system usable by everyone else's agents |
 
-The customization belongs at the layer where it applies: a capability several hosts need goes in an **MCP server** (connectivity) or a **Skill** (procedure), not copy-pasted into each host's prompt. A policy that must hold goes in **hooks, permissions or tool code**, not in instructions.
+A capability several hosts need goes in an **MCP server** (connectivity) or a **Skill** (procedure), not copy-pasted into each host's prompt. A policy that must hold goes in **hooks, permissions or tool code**, not instructions.
 
 ## A worked example
 
-An insurance company wants an internal "claims copilot" for adjusters. The requirements, each mapped to a mechanism:
+An insurance company wants an internal "claims copilot" for adjusters. Each requirement maps to a mechanism:
 
 1. **Load the claim, policy and customer history when an adjuster opens a claim.** This always happens, so it's **code**: fetch from the claims system and put a structured summary in the prompt.
 2. **Look up coverage clauses in 4,000 pages of policy wordings.** Model-directed, unstructured, large: a **retrieval tool** with ACL filtering (*RAG pipelines: chunking & indexing*).
-3. **Query the claims data warehouse for similar past claims.** The model decides when, and the data is structured: a **typed query tool**. The analytics team already maintains an MCP server for the warehouse that their own Claude Code users connect to, so **reuse that MCP server**, scoped to read-only tools.
-4. **Draft a settlement letter.** That's the model's own output, with no tool needed. Sending it is a **custom tool** behind human approval, because it's irreversible and customer-facing.
-5. **Fraud screening by a vendor's agent** that analyzes the claim with its own data. The vendor owns the process: **agent-to-agent**, sending the claim summary and receiving a structured risk assessment, without granting the vendor access to internal tools.
-6. **Twenty claims-handling procedures** (water damage, theft, total loss) → **Skills**, loaded when the claim type matches. The core handling policy that applies to every claim stays in the cached system prompt.
+3. **Query the claims data warehouse for similar past claims.** The model decides when, and the data is structured: a **typed query tool**. The analytics team already maintains a warehouse MCP server for their own Claude Code users, so **reuse it**, scoped to read-only tools.
+4. **Draft a settlement letter.** That's the model's own output; no tool needed. Sending it is a **custom tool** behind human approval, because it's irreversible and customer-facing.
+5. **Fraud screening by a vendor's agent** with its own data. The vendor owns the process: **agent-to-agent**, sending the claim summary and receiving a structured risk assessment, with no access to internal tools.
+6. **Twenty claims-handling procedures** (water damage, theft, total loss) → **Skills**, loaded when the claim type matches. The core policy that applies to every claim stays in the cached system prompt.
 
-The tool list Claude sees is small (retrieval, warehouse query, send-letter, plus Skills metadata), stable (so it caches well) and role-scoped. The deterministic parts never depend on the model remembering to do them.
+Claude sees a small tool list (retrieval, warehouse query, send-letter, plus Skills metadata) that is stable, so it caches, and role-scoped. The deterministic parts never depend on the model remembering them.
 
 <KeyTakeaways>
-- Start by deciding who controls each step. Known, ordered steps are code. Model-chosen actions are tools. Don't expose as a tool what your code can simply do.
-- Custom tools fit one app with tight control. MCP servers fit capabilities shared across hosts or owned by another team. CLIs give breadth at low context cost but are hard to gate. Promote actions that need approval, invariants or audit to dedicated tools.
-- Code execution and programmatic tool calling move multi-step composition and large intermediate data out of the context window. Use them for chains and aggregation, inside a properly sandboxed environment.
-- Agent-to-agent delegation hands off whole tasks. Use subagents or Managed Agents multiagent inside your system, and A2A-style protocols for opaque peers run by other parties. MCP exposes capabilities; A2A exposes peers.
-- Statefulness is a selection criterion: current MCP is stateless (business state lives in the server's own store), legacy MCP needs sticky sessions, A2A keeps long-running state in remote Tasks, and custom tools keep state in your app.
-- Monolithic context is simple, debuggable and cache-friendly but bloats. Progressive discovery (tool search, Skills, just-in-time retrieval, subagents) scales, at the cost of round trips and a reliance on good descriptions.
-- Small, stable, always-relevant → load up front and cache. Large, varied, occasionally relevant → discover on demand. Scope per role before reaching for discovery.
-- Put each customization at the layer where it applies: MCP or Skills for shared capabilities, hooks and code for policy.
+- Decide who controls each step: known, ordered steps are code; model-chosen actions are tools.
+- Custom tools fit one app; MCP servers fit capabilities shared across hosts or teams. CLIs are cheap breadth but hard to gate, so promote actions needing approval or audit to dedicated tools.
+- Code execution and programmatic tool calling keep chains and large intermediate data out of context, inside a properly isolated sandbox.
+- Agent-to-agent hands off whole tasks: subagents or multiagent inside your system, A2A for opaque peers. MCP exposes capabilities; A2A exposes peers.
+- Statefulness decides too: current MCP is stateless (state in the server's store), legacy MCP needs sticky sessions, A2A keeps state in Tasks, custom tools in your app.
+- Small, stable, always-relevant → load up front and cache; large, varied, occasional → discover on demand (tool search, Skills, JIT retrieval, subagents), at the cost of round trips and reliance on descriptions.
 </KeyTakeaways>
 
 <QuizSet>
