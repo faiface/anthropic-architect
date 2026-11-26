@@ -1,14 +1,14 @@
-A single agent runs into three limits on big tasks. Its **context window** fills with search results and file contents it no longer needs, and quality decays as it does (context rot). It works **serially**, one tool round trip after another, so a task that touches forty sources takes forty sources' worth of wall-clock time. And it is a **generalist**, carrying every tool and every instruction for every kind of subtask at once.
+A single agent hits three limits on big tasks. Its **context window** fills with search results and files it no longer needs, and quality decays (context rot). It works **serially**: forty sources take forty round trips of wall-clock time. And it's a **generalist**, carrying every tool and instruction for every kind of subtask.
 
-Multi-agent systems address all three by splitting the work across several model instances, each with its own context window, tools and instructions, coordinated by an orchestrator. They also cost several times more tokens, add new ways to fail, and are the wrong answer for most tasks. The exam's Orchestrator and Subagent Decomposition skill tests both sides: when multi-agent pays, and how to design the delegation, result flow and error handling so that it works.
+Multi-agent systems split the work across several model instances, each with its own context window, tools and instructions, under an orchestrator. They also cost several times more tokens, add failure modes, and are wrong for most tasks. The exam's Orchestrator and Subagent Decomposition skill tests when they pay and how to design delegation, result flow and error handling.
 
 <Callout type="mental">
-**A subagent is a compression step you pay for in tokens.** It spends tens of thousands of tokens exploring in its own fresh context window and hands back a thousand-token conclusion. The orchestrator reasons over conclusions, never the raw exploration. Multi-agent is worth it when that compression, plus the parallelism it allows, buys more quality or speed than the extra tokens cost.
+**A subagent is a compression step you pay for in tokens.** It spends tens of thousands of tokens exploring in a fresh context window and hands back a thousand-token conclusion, so the orchestrator reasons over conclusions, never raw exploration. Multi-agent is worth it when that compression, plus the parallelism it allows, buys more quality or speed than the extra tokens cost.
 </Callout>
 
 ## The reference case: Anthropic's research system
 
-Anthropic's engineering post *How we built our multi-agent research system* describes the Research feature in Claude, and it's the source for most of what the exam expects you to know. The architecture is **orchestrator-worker**:
+Anthropic's engineering post *How we built our multi-agent research system* describes Claude's Research feature and is the source for most of what the exam expects. The architecture is **orchestrator-worker**:
 
 <Diagram
   caption="The research system's orchestrator-worker architecture, as described in Anthropic's post."
@@ -27,12 +27,12 @@ flowchart TD
 `}
 />
 
-- The **lead researcher** analyzes the query, plans an approach, and saves the plan to memory, because its context can be truncated on long runs (the post cites 200,000 tokens). It then spawns subagents with specific research tasks.
+- The **lead researcher** analyzes the query, plans, and saves the plan to memory, since its context can be truncated on long runs (the post cites 200,000 tokens). It then spawns subagents with specific research tasks.
 - **Subagents** search in parallel, each in its own context, using interleaved thinking to evaluate results and refine queries, and return condensed findings.
 - The lead **synthesizes** and decides whether to spawn more subagents or stop.
-- A separate **citation agent** processes the documents and the report to attribute each claim to a source.
+- A separate **citation agent** processes the documents and report to attribute each claim to a source.
 
-The numbers are worth knowing precisely, because they frame the whole cost-benefit argument:
+The post's numbers frame the cost-benefit argument:
 
 | Finding from the post | Figure |
 |---|---|
@@ -43,30 +43,34 @@ The numbers are worth knowing precisely, because they frame the whole cost-benef
 | Research time saved on complex queries by parallelism (lead spawns 3–5 subagents at once; subagents use 3+ tools in parallel) | **up to 90%** |
 | Task completion time saved after a Claude "tool-testing agent" rewrote poor tool descriptions | **40%** |
 
-The models are from mid-2025, but the conclusions are architectural. The post's explanation of *why* it works matters more than the percentages: performance on breadth-first research is largely a function of **how many tokens you can usefully spend**, and multi-agent is a way to spend more tokens in parallel without drowning one context window. The example where it shone was finding all the board members of the companies in the S&P 500 Information Technology sector. The single agent failed with slow, sequential searches, and the multi-agent system decomposed the task across subagents. The post also notes that upgrading the model was a larger gain than doubling the token budget on the older one, so model choice still matters.
+The models are from mid-2025, but the conclusions are architectural. Breadth-first research performance depends largely on **how many tokens you can usefully spend**, and multi-agent spends more in parallel without drowning one context window. Its showcase was finding all board members of the companies in the S&P 500 Information Technology sector: the single agent failed with slow, sequential searches, while the multi-agent system split the task across subagents. Model choice still matters: upgrading the model gained more than doubling the token budget on the older one.
 
-The post's early failures are just as instructive, because they're the failure modes you'll design against: the lead **spawned 50 subagents for simple queries**, agents **searched endlessly for sources that didn't exist**, they **distracted each other with excessive updates**, and vague task descriptions made subagents **duplicate each other's work**. In one example, one subagent researched the 2021 automotive chip crisis while two others both investigated current supply chains.
+The post's early failures are the ones you'll design against. The lead **spawned 50 subagents for simple queries**. Agents **searched endlessly for sources that didn't exist** and **distracted each other with excessive updates**. Vague task descriptions made subagents **duplicate each other's work**: one researched the 2021 automotive chip crisis while two others both investigated current supply chains.
 
 ## When multi-agent pays, and when it doesn't
 
 <Compare>
   <Option title="Good fit" verdict="good">
-    **Breadth-first** work that splits into independent pieces: research across many sources, due diligence across many areas, auditing hundreds of documents, reviewing a large change from several independent angles. The information needed **exceeds one context window**. Subtasks benefit from **different tools or instructions**. And the task is **valuable enough** to justify roughly 15× the tokens of a chat interaction.
+    **Breadth-first** work that splits into independent pieces: research across many sources, due diligence across many areas, auditing hundreds of documents, reviewing a large change from several angles. The information **exceeds one context window**, subtasks benefit from **different tools or instructions**, and the task is **valuable enough** to justify roughly 15× the tokens of a chat interaction.
   </Option>
   <Option title="Poor fit" verdict="bad">
-    Tasks where every agent needs **the same shared context**, or with **many dependencies** between subtasks, where agent B can't start until A has decided. The post names **most coding tasks** here: fewer truly parallel subtasks, and agents can't yet coordinate and delegate to each other well in real time. Also small or single-step tasks (every delegation costs a briefing and a round trip), and high-volume, low-value work where the token multiplier dominates the economics.
+    Tasks where every agent needs **the same shared context**, or with **many dependencies** (agent B can't start until A has decided). The post names **most coding tasks**: few truly parallel subtasks, and agents can't yet coordinate and delegate to each other well in real time. Also small or single-step tasks (every delegation costs a briefing and a round trip), and high-volume, low-value work where the token multiplier dominates.
   </Option>
 </Compare>
 
-Before reaching for a team of agents, check the cheaper alternatives. A single agent with good context management (compaction, tool-result trimming, notes) handles many long tasks. A **workflow** with a fixed fan-out (parallelization in *Augmented LLMs, workflows & agents*) handles tasks whose subtasks are known in advance, with deterministic code doing the coordination. And a single agent that delegates only its *reading* to helper copies gets most of the context benefit with little coordination risk.
+Check cheaper alternatives first:
+
+- A single agent with good context management (compaction, tool-result trimming, notes) handles many long tasks.
+- A **workflow** with a fixed fan-out (parallelization in *Augmented LLMs, workflows & agents*) handles subtasks known in advance, with deterministic code coordinating.
+- A single agent that delegates only its *reading* to helper copies gets most of the context benefit with little coordination risk.
 
 <ExamTip>
-"Add more agents" is one of the exam's favorite distractors. When a scenario describes a **sequential, tightly coupled** task (a refactor where every change depends on the last, a transaction that must be consistent), or a **small, high-volume** task (classifying tickets), a multi-agent design is wrong regardless of how sophisticated it sounds. When it describes **open-ended research across many independent sources** under time pressure, multi-agent (orchestrator-workers with parallel subagents) is the expected answer. Read the scenario for coupling, breadth and value.
+Trigger: **open-ended research across many independent sources** under time pressure. Right move: **orchestrator-workers with parallel subagents**. Trigger: a **sequential, tightly coupled** task (a refactor where each change depends on the last, a transaction that must stay consistent) or a **small, high-volume** one (classifying tickets). Right move: no multi-agent, however sophisticated it sounds. Distractor: "add more agents", one of the exam's favorites. Read the scenario for coupling, breadth and value.
 </ExamTip>
 
 ## Orchestration strategies
 
-"Multi-agent" covers several topologies. They differ in who decides the next step and how results move.
+The topologies differ in who decides the next step and how results move.
 
 | Strategy | Shape | Use when | Watch for |
 |---|---|---|---|
@@ -77,30 +81,30 @@ Before reaching for a team of agents, check the cheaper alternatives. A single a
 | **Evaluator loop** | A generator agent and a critic (often in a separate context) iterate against a rubric | Clear quality criteria and measurable value from revision | Vague rubrics. Always cap the rounds |
 | **Peer agent-to-agent** | Independent agents, possibly owned by different parties, exchange tasks and results (for example over A2A) | Organizational boundaries: you can't see inside the other agent | Opaque behavior, auth and trust, no shared tracing |
 
-These compose. Anthropic's research system is hierarchical with a parallel fan-out inside each round and a pipeline stage (the citation agent) at the end. Managed Agents' **outcomes** feature is an evaluator loop with the grader in an independent context.
+These compose. The research system is hierarchical, with a parallel fan-out in each round and a pipeline stage (the citation agent) at the end. Managed Agents' **outcomes** feature is an evaluator loop with the grader in an independent context.
 
 ## Delegation design: the brief is everything
 
-**Subagents don't inherit the orchestrator's context.** This is the single most important fact about delegation, and it holds on every platform. In the Agent SDK, the *only* content passed from parent to subagent is the prompt string of the `Agent` tool call: the subagent gets its own system prompt and that string, not the parent's conversation, tool results or system prompt. In Managed Agents, threads share the container's filesystem but not each other's conversation. In your own orchestrator, the worker sees exactly the messages you construct.
+**Subagents don't inherit the orchestrator's context**, on any platform. It's the most important fact about delegation. In the Agent SDK, the *only* content passed to a subagent is the prompt string of the `Agent` tool call: it gets its own system prompt and that string, not the parent's conversation, tool results or system prompt. In Managed Agents, threads share the container's filesystem but not each other's conversation. In your own orchestrator, the worker sees exactly the messages you construct.
 
-So the orchestrator's prompt must teach it to write complete briefs. The research post lists what each subagent needs: an **objective**, an **output format**, guidance on **tools and sources**, and clear **task boundaries**. Add an **effort budget**, because the post found agents can't judge on their own how much effort a task deserves. Its prompts embed scaling rules: simple fact-finding takes one agent and 3–10 tool calls, direct comparisons take 2–4 subagents with 10–15 calls each, and complex research might use more than 10 subagents with clearly divided responsibilities.
+So the orchestrator's prompt must teach complete briefs. Per the research post, each subagent needs an **objective**, an **output format**, guidance on **tools and sources**, and clear **task boundaries**. Add an **effort budget**, since agents can't judge on their own how much effort a task deserves. The post's prompts embed scaling rules: simple fact-finding takes one agent and 3–10 tool calls, direct comparisons 2–4 subagents with 10–15 calls each, and complex research possibly more than 10 subagents with clearly divided responsibilities.
 
 <Compare>
   <Option title="Under-briefed" verdict="bad">
     "Research the semiconductor shortage."
 
-    The subagent doesn't know which period, which industries, what's already covered by its siblings, which sources count, how deep to go, or what shape to return. Three subagents given variants of this brief will overlap, and the lead won't know what's missing.
+    No period, industries, sibling coverage, acceptable sources, depth or return shape. Three subagents given variants of this brief will overlap, and the lead won't know what's missing.
   </Option>
   <Option title="Well-briefed" verdict="good">
     "Objective: quantify the 2021–2023 automotive chip shortage's impact on EU car production. Scope: EU OEMs only; supply-chain causes are covered by another subagent, so skip them. Sources: industry associations, OEM annual reports, Eurostat; avoid SEO content farms. Effort: about 10 searches. Return: a list of findings, each with figure, period, source URL and a one-line quote; then a list of open questions you couldn't resolve."
   </Option>
 </Compare>
 
-Narrow decomposition is the most expensive mistake, because its output *looks* complete. If the lead splits "the impact of AI on the labor market" into three subtopics about software jobs, the final report is polished, well cited and missing healthcare, manufacturing and policy entirely. Nothing fails, so nothing alerts. Three defenses work:
+Narrow decomposition is the most expensive mistake, because its output *looks* complete. Split "the impact of AI on the labor market" into three subtopics about software jobs, and the report is polished, well cited and silent on healthcare, manufacturing and policy. Nothing fails, so nothing alerts. Three defenses:
 
-1. **Make coverage explicit in the plan.** Have the lead output its subtopics *and* the dimensions it deliberately excluded, as structured fields. Excluded areas become reviewable.
-2. **Check the plan before fanning out.** A cheap call, or a human for high-value reports, reviews the decomposition against the original question. Gaps are much cheaper to fix before 15 subagents run.
-3. **Iterate on gaps.** The research system's lead re-plans after each round. Ask it explicitly which parts of the question remain unanswered.
+1. **Make coverage explicit.** Have the lead output its subtopics *and* the dimensions it deliberately excluded, as structured fields, so exclusions are reviewable.
+2. **Check the plan before fanning out.** A cheap call, or a human for high-value reports, reviews the decomposition against the question. Gaps are far cheaper to fix before 15 subagents run.
+3. **Iterate on gaps.** The research lead re-plans after each round. Ask it explicitly which parts of the question remain unanswered.
 
 ```python title="delegation.py"
 from typing import Literal
@@ -122,19 +126,17 @@ class Plan(BaseModel):
 
 ## Results flow: compress, structure, reference
 
-What comes back from a subagent is as important as what goes in. Three rules:
+**Return condensed, structured results with sources, not raw dumps.** Raw dumps fill the lead's context with exactly what the architecture was meant to keep out, and you've paid 15× for one overloaded context. The post calls subagents **intelligent filters** that search iteratively and return what matters. A structured result (findings with source and quote, open questions, confidence) also lets code merge, dedupe and check results before the lead reads them.
 
-**Return condensed, structured results with sources, not raw dumps.** If subagents return everything they read, the lead's context fills with the same material the architecture was meant to keep out, and you've paid 15× for a single overloaded context. The post describes subagents as **intelligent filters**: they iteratively search, then return what matters. A structured result (findings with source and quote, open questions, confidence) also lets code merge, dedupe and check results before the lead reads them.
+**For large artifacts, write to storage and pass references.** The post's appendix calls this avoiding the "game of telephone": each hop through a summary loses detail. Subagents write full outputs (a table, a code file, a long analysis) to a filesystem or object store and return a reference plus a summary. In Managed Agents, threads share the container filesystem, so the pattern is "write `/workspace/findings/<task-id>.json`, return the path". In your own system, it's a blob key.
 
-**For large artifacts, write to storage and pass references.** The post's appendix calls this avoiding the "game of telephone": each hop through an agent's summary loses detail. Subagents can write full outputs (a table, a code file, a long analysis) to a filesystem or object store and return a lightweight reference plus a summary. In Managed Agents, threads share the container filesystem, so the natural pattern is "write `/workspace/findings/<task-id>.json`, return the path". In your own system, it's a blob key.
-
-**Keep attribution as its own step.** Synthesis rewrites claims, and rewritten claims drift from their sources. A dedicated citation pass (the research system's citation agent), or code that checks every quoted string appears verbatim in its source, keeps the final report traceable.
+**Keep attribution as its own step.** Synthesis rewrites claims, and rewritten claims drift from their sources. A dedicated citation pass (like the research system's citation agent), or code checking that every quoted string appears verbatim in its source, keeps the report traceable.
 
 ## Error propagation
 
-Subagents fail: searches time out, a site blocks the fetch, a database denies access, a budget runs out, the API rate-limits. In a multi-agent system, how a failure is *reported* matters more than whether it happens, because the orchestrator can only react to what it's told.
+Searches time out, sites block fetches, databases deny access, budgets run out, the API rate-limits. How a failure is *reported* matters more than whether it happens: the orchestrator can only react to what it's told.
 
-The anti-pattern is **silent empty success**: the subagent hits a timeout, returns "No relevant information found", and the lead reasonably concludes there *is* no information, then writes a confident report with a hole in it. Instead, every subagent result carries its status explicitly:
+The anti-pattern is **silent empty success**: the subagent times out and returns "No relevant information found", so the lead concludes there *is* none and writes a confident report with a hole in it. Instead, every result carries its status explicitly:
 
 ```python title="results.py"
 class Finding(BaseModel):
@@ -152,32 +154,30 @@ class SubResult(BaseModel):
     open_questions: list[str] = []
 ```
 
-`no_results` after twelve searches is a finding ("there's no public data on X"). `timeout` after two searches is not, and the orchestrator should treat them differently. With structured errors, the **orchestrator decides** what to do: retry with a refined query, reassign to a worker with different sources, proceed and flag the gap in the report, or escalate to a human. That decision belongs to the coordinator, which knows the whole plan, not to the subagent, which knows one piece.
+`no_results` after twelve searches is a finding ("there's no public data on X"); `timeout` after two searches is not. With structured errors, the **orchestrator decides**: retry with a refined query, reassign to a worker with different sources, proceed and flag the gap, or escalate to a human. That call belongs to the coordinator, which knows the whole plan, not the subagent, which knows one piece.
 
-The platforms help. In the Agent SDK, a subagent cut off by an API error after producing text returns that partial output with a note that it didn't finish. One that produced nothing fails with an explicit error. A subagent that hits its `maxTurns` limit returns output marked as partial, and can be resumed. In Managed Agents, threads reschedule automatically after retryable errors, and a thread interrupted while blocked on a tool gets an *error* tool result telling it to retry, not a fake success.
+In the Agent SDK, a subagent cut off by an API error after producing text returns that partial output with a note that it didn't finish; one that produced nothing fails with an explicit error. A subagent that hits `maxTurns` returns output marked partial, and can be resumed. In Managed Agents, threads reschedule automatically after retryable errors, and a thread interrupted while blocked on a tool gets an *error* tool result telling it to retry, not a fake success.
 
-Finally, **agents are stateful, so errors compound**. A failure on step 40 of a long run shouldn't restart the run from scratch. The research post describes resuming from where the error occurred, combining the model's adaptability (telling it a tool failed and letting it work around the failure) with deterministic safeguards like retry logic and regular checkpoints. *Production reliability patterns* covers checkpointing in depth.
+**Agents are stateful, so errors compound.** A failure on step 40 shouldn't restart the run. The research post resumes from where the error occurred, combining the model's adaptability (tell it a tool failed and let it work around it) with deterministic safeguards like retry logic and regular checkpoints. *Production reliability patterns* covers checkpointing.
 
 <ExamTip>
-CCAR-style scenarios: "a subagent's search timed out and the final report silently omitted that section". The fix is **structured error context** returned to the orchestrator (failure type, what was attempted, partial results), and an orchestrator that decides whether to retry, reassign, or flag the gap. Distractors: raising the timeout (treats a symptom), having the subagent retry forever internally (hides the failure and burns budget), or returning an empty list (the original bug).
+Trigger: "a subagent's search timed out and the final report silently omitted that section". Right move: **structured error context** returned to the orchestrator (failure type, what was attempted, partial results), and an orchestrator that decides whether to retry, reassign or flag the gap. Distractors: raising the timeout (treats a symptom), having the subagent retry forever internally (hides the failure, burns budget), returning an empty list (the original bug).
 </ExamTip>
 
 ## Least privilege and model tiering per subagent
 
-Specialized agents are an opportunity to shrink each one's permissions to exactly its job.
+- **Scope tools per role.** A web researcher gets search and fetch, no writes. A code reviewer gets `Read`, `Grep`, `Glob`. A report writer gets the filesystem, no web. Fewer tools also improve tool selection: capability bloat hurts accuracy as well as safety.
+- **Prefer narrow tools.** If the synthesis agent must check facts, give it a scoped `verify_fact` tool over a vetted knowledge base, not the open web. A subagent that reads untrusted web pages *and* holds write tools is exactly the prompt-injection combination attackers look for.
+- **Tier models by work type.** Reading-heavy work (searching, extracting, summarizing) is many input tokens and little hard reasoning, so it suits Claude Haiku 5.5 or Claude Sonnet 5.5. Planning, verification and synthesis stay on Claude Opus 5.5. The research system also used a stronger lead and cheaper subagents. Set **effort** per subagent too.
+- **Watch inherited permissions.** In the Agent SDK, subagents inherit the parent's permission rules, including `bypassPermissions`, so a subagent with a looser prompt gets full autonomous access. In Managed Agents, a roster agent's web domain allow-lists intersect with its caller's, so permissions can narrow but never widen.
 
-- **Scope tools per role.** A web researcher gets search and fetch, and no write access. A code reviewer gets `Read`, `Grep`, `Glob`. A report writer gets the filesystem and no web. Fewer tools also means better tool selection: capability bloat hurts accuracy as well as safety.
-- **Prefer narrow tools to broad ones.** If the synthesis agent needs to check facts, give it a scoped `verify_fact` tool against a vetted knowledge base, not full web access. Broad access widens the prompt-injection surface: a subagent that reads untrusted web pages *and* holds write tools is exactly the combination attackers look for.
-- **Tier models by work type.** Reading-heavy work (searching, extracting, summarizing) is many input tokens and little hard reasoning, so it suits a cheaper model such as Claude Haiku 5.5 or Claude Sonnet 5.5. Planning, verification and synthesis stay on Claude Opus 5.5. The research system itself used a stronger lead and cheaper subagents. Set **effort** per subagent as well.
-- **Watch inherited permissions.** In the Agent SDK, subagents inherit permission rules from the parent, and a parent in `bypassPermissions` passes that on, so a subagent with a less constrained prompt gets full autonomous access. In Managed Agents, a roster agent's web domain allow-lists intersect with its caller's, so permissions can narrow but never widen.
-
-One cost subtlety: **caches are model-scoped and prefix-scoped**. A subagent starts a fresh prefix and shares no prompt cache with its parent, and requests sent at the same moment don't share a cache. Budget the subagent's system prompt and tool definitions as uncached input, at least on the first call of each run.
+**Caches are model-scoped and prefix-scoped.** A subagent starts a fresh prefix and shares no prompt cache with its parent, and simultaneous requests don't share a cache. Budget the subagent's system prompt and tool definitions as uncached input, at least on each run's first call.
 
 ## Implementations
 
 ### Agent SDK subagents
 
-In the Agent SDK, the lead invokes subagents through the `Agent` tool. You define them programmatically with `AgentDefinition` (recommended for applications) or as Markdown files in `.claude/agents/` with `name`, `description`, `tools` and `model` frontmatter (the same format Claude Code uses). The lead picks a subagent by its `description`, so write descriptions for the orchestrator to read: what it's good at, and what to hand it.
+The lead calls subagents through the `Agent` tool. Define them with `AgentDefinition` (recommended for applications) or as Markdown files in `.claude/agents/` with `name`, `description`, `tools` and `model` frontmatter (Claude Code's format). The lead picks a subagent by its `description`, so write it for the orchestrator: what the subagent is good at and what to hand it.
 
 ```python title="market_research.py"
 from claude_agent_sdk import query, ClaudeAgentOptions, AgentDefinition, ResultMessage
@@ -221,11 +221,17 @@ async for message in query(prompt=research_question, options=options):
         record_run(message.session_id, message.subtype, message.total_cost_usd)
 ```
 
-Three controls in that code answer the research post's "50 subagents for a simple query" failure. **Depth**: by default subagents can nest up to three layers, and setting the spawn depth to 1 stops nesting. **Concurrency**: the default cap is 20 at once. **Spend**: `max_budget_usd` refuses new subagents once the cap is reached. The SDK docs note that Claude Opus 5 delegates to subagents more readily than earlier models, so set these limits rather than relying on the prompt alone: they hold however the model decides to delegate. `SubagentStart` and `SubagentStop` hooks are the natural place to log each subagent's ID, transcript path and outcome.
+Three controls answer the "50 subagents for a simple query" failure:
+
+- **Depth:** subagents nest up to three layers by default; a spawn depth of 1 stops nesting.
+- **Concurrency:** the default cap is 20 at once.
+- **Spend:** `max_budget_usd` refuses new subagents once reached.
+
+Claude Opus 5 delegates more readily than earlier models (per the SDK docs), and these limits hold however the model decides to delegate, so don't rely on the prompt alone. Log each subagent's ID, transcript path and outcome in `SubagentStart` and `SubagentStop` hooks.
 
 ### Managed Agents multiagent
 
-In Managed Agents, a coordinator agent declares a **roster** in its `multiagent` field. Each delegated piece runs in its own **thread**: a context-isolated event stream with its own model, system prompt, tools and MCP servers, sharing the session's container and filesystem. There's no orchestration code to write. The coordinator gets delegation tools automatically, and your client still creates one session and reads one stream.
+A coordinator agent declares a **roster** in its `multiagent` field. Each delegated piece runs in its own **thread**: a context-isolated event stream with its own model, system prompt, tools and MCP servers, sharing the session's container and filesystem. You write no orchestration code. The coordinator gets delegation tools automatically, and your client still creates one session and reads one stream.
 
 ```python title="research_team.py"
 worker = client.beta.agents.create(
@@ -264,16 +270,16 @@ session = client.beta.sessions.create(
 )
 ```
 
-As in any Managed Agents setup, these `agents.create()` calls belong in setup (or `ant apply` files), not in the request path. The rules to remember:
+These `agents.create()` calls belong in setup (or `ant apply` files), not the request path. Rules to remember:
 
-- **Limits**: up to 20 roster entries (each can be spawned many times, and `{"type": "self"}` lets the lead spawn copies of itself), **one level of delegation** (a roster agent can't have its own `multiagent`, and that's enforced as a validation error), and at most 25 child threads per session.
-- **The session stream** shows the coordinator's trace plus thread lifecycle and cross-thread messages. To see a subagent's every tool call, read its thread's own stream. Tool confirmations and custom tool calls from subagent threads are **cross-posted** to the primary stream, so one event loop can answer them.
+- **Limits:** up to 20 roster entries (each spawnable many times; `{"type": "self"}` lets the lead spawn copies of itself), **one level of delegation** (a roster agent can't have its own `multiagent`, enforced as a validation error), and at most 25 child threads per session.
+- **The session stream** shows the coordinator's trace, thread lifecycle and cross-thread messages. A subagent's individual tool calls are on its thread's own stream. Tool confirmations and custom tool calls from subagent threads are **cross-posted** to the primary stream, so one event loop can answer them.
 - **One budget** covers all threads, each priced at its own model's rates.
-- **Dynamic workflows** (on by default for this type) let the lead write a workflow that runs many agents in phases in the background, for jobs with more pieces than a roster can run at once, such as reviewing hundreds of documents. The coordinator's system prompt should say when to start one, and the session needs a budget.
+- **Dynamic workflows** (on by default for this type) let the lead write a workflow that runs many agents in phases in the background, for jobs bigger than a roster can run at once, like reviewing hundreds of documents. Say in the coordinator's system prompt when to start one, and give the session a budget.
 
 ### Your own orchestrator over the API
 
-When you need full control over scheduling, persistence or routing (or you're on a platform without Managed Agents), you write the orchestrator yourself. *Augmented LLMs, workflows & agents* showed the basic orchestrator-workers shape. A production version adds what this lesson has argued for: bounded concurrency, per-worker timeouts, structured errors, and an orchestrator that reacts to them.
+Write the orchestrator yourself when you need full control over scheduling, persistence or routing, or your platform lacks Managed Agents. *Augmented LLMs, workflows & agents* showed the basic orchestrator-workers shape. A production version adds bounded concurrency, per-worker timeouts, structured errors and an orchestrator that reacts to them.
 
 ```python title="orchestrator.py"
 import asyncio
@@ -323,21 +329,25 @@ async def research(task: SubTask) -> SubResult:
 
 ## Observability and evaluation
 
-Multi-agent runs are hard to debug because the interesting decisions happen inside threads you didn't watch. The research post describes adding **full production tracing**, then monitoring agents' decision patterns and interaction structures, without reading individual conversations, to diagnose why agents failed. In practice that means a trace tree: one span per model call and tool call, with parent and child spans for every subagent, and per-subagent tokens and cost. The Agent SDK tags subagent messages with `parent_tool_use_id`, and Managed Agents gives each thread its own event stream and per-thread usage, plus a Console view with one lane per thread. *Observability & monitoring at scale* covers the tooling.
+The interesting decisions happen inside threads you didn't watch. The research team added **full production tracing** and diagnosed failures from agents' decision patterns and interaction structures, without reading individual conversations. Build a trace tree: one span per model call and tool call, parent and child spans for every subagent, and per-subagent tokens and cost. The Agent SDK tags subagent messages with `parent_tool_use_id`. Managed Agents gives each thread its own event stream and usage, plus a Console view with one lane per thread. *Observability & monitoring at scale* covers the tooling.
 
-For evaluation, the post's advice is practical. **Start small**: about 20 queries representative of real usage were enough to see the large effects of early changes. Use an **LLM judge with a rubric**, and the post's criteria were factual accuracy, citation accuracy, completeness, source quality and tool efficiency, with a single judge call outputting a 0.0–1.0 score and pass/fail matching human judgment best. Evaluate the **end state** rather than insisting on one correct path, since agents take different valid routes. Keep **humans** in the loop: testers caught that early agents preferred SEO-optimized content farms over authoritative sources, which automated evals missed.
+The post's evaluation advice:
 
-Two production lessons from the same post apply to any long-running agent system. Deploy with **rainbow deployments**, shifting traffic gradually from old to new versions while both run, so a deploy doesn't break agents mid-task (Managed Agents' version pinning gives you the same property per session). And note the **synchronous bottleneck**: the research system's lead waited for each batch of subagents to finish before continuing, which is simpler to coordinate but leaves the lead idle and unable to steer. Asynchronous execution was listed as future work. Managed Agents' delegation returns immediately and delivers reports in later turns.
+- **Start small.** About 20 queries representative of real usage showed the large effects of early changes.
+- **Use an LLM judge with a rubric:** factual accuracy, citation accuracy, completeness, source quality, tool efficiency. A single judge call outputting a 0.0–1.0 score and pass/fail matched human judgment best.
+- **Evaluate the end state**, not one correct path, since agents take different valid routes.
+- **Keep humans in the loop.** Testers caught early agents preferring SEO-optimized content farms over authoritative sources, which automated evals missed.
+
+Two production lessons apply to any long-running agent system. **Rainbow deployments** shift traffic gradually from old to new versions while both run, so deploys don't break agents mid-task (Managed Agents' version pinning does this per session). And the **synchronous bottleneck**: the research lead waited for each batch of subagents to finish, which is simpler to coordinate but leaves the lead idle and unable to steer. The post listed asynchronous execution as future work; Managed Agents' delegation returns immediately and delivers reports in later turns.
 
 <KeyTakeaways>
-- Multi-agent buys parallelism, context isolation and specialization with tokens: about 15× chat for multi-agent vs about 4× for a single agent, per Anthropic's research system post, which measured a 90.2% gain on breadth-first research.
-- Use it for valuable, breadth-first, parallelizable work. Avoid it for tightly coupled tasks, shared-context work, most coding, and small or high-volume tasks.
-- Subagents don't inherit the orchestrator's context. Briefs must carry the objective, scope and exclusions, sources and tools, an effort level and the output format.
-- Narrow decomposition creates invisible coverage gaps. Make excluded dimensions explicit and review the plan before fan-out.
-- Subagents return condensed, structured, sourced results. Large artifacts go to storage, with references passed back.
-- Failures return structured context (status, failure type, attempts, partial results), never an empty success. The orchestrator decides whether to retry, reassign or flag the gap.
-- Give each subagent least-privilege tools (a scoped `verify_fact`, not the open web) and a model and effort level matched to its work.
-- Cap depth, concurrency and spend in the harness: Agent SDK env vars and `max_budget_usd`, Managed Agents roster limits and session budgets, or your own semaphores.
+- Multi-agent trades tokens (~15× chat, vs ~4× for one agent) for parallelism, isolation and specialization; Anthropic measured a 90.2% gain on breadth-first research.
+- Use it for valuable, breadth-first, parallelizable work, not coupled, shared-context, most coding, small or high-volume tasks.
+- Subagents don't inherit context. Briefs carry objective, scope and exclusions, sources, effort and output format.
+- Make excluded dimensions explicit and review the plan before fan-out, or coverage gaps stay invisible.
+- Subagents return condensed, sourced, structured results, or references to large artifacts in storage.
+- Failures return structured context, never empty success; the orchestrator retries, reassigns or flags the gap.
+- Scope tools, model and effort per subagent, and cap depth, concurrency and spend in the harness.
 </KeyTakeaways>
 
 <QuizSet>

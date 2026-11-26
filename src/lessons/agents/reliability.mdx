@@ -1,14 +1,14 @@
-A proof of concept fails politely: you rerun the cell and it works. Production fails in several ways at once, at 2 a.m., under load. The API returns 429s because a backfill job started. A tool times out halfway through issuing a refund, and the agent calls it again. A safety classifier declines a benign request, and the code reads `content[0]` from an empty response. An MCP server goes down and every agent run burns its whole budget retrying. None of these are exotic. They are what happens when a probabilistic, rate-limited, remote dependency meets real traffic.
+A proof of concept fails politely: you rerun the cell and it works. Production fails in several ways at once, at 2 a.m., under load. The API returns 429s because a backfill job started. A tool times out halfway through issuing a refund, and the agent calls it again. A safety classifier declines a benign request, and the code reads `content[0]` from an empty response. An MCP server goes down and every agent run burns its budget retrying. None of this is exotic: it's a probabilistic, rate-limited, remote dependency meeting real traffic.
 
-This lesson is the reliability toolkit for Claude-based systems: classify the failure, then apply the matching pattern. It's where the exam's Production Reliability Controls skill lives (rate-limit handling, retry and backoff, idempotency for side-effecting tools, fallback routing), usually tested from an error trace or throughput data. It also holds the accuracy-latency trade-offs behind Relieving the Binding Performance Constraint, because reliability and speed are bought from the same budget.
+Classify the failure, then apply the matching pattern. That's the exam's Production Reliability Controls skill (rate-limit handling, retry and backoff, idempotency for side-effecting tools, fallback routing), usually tested from an error trace or throughput data. Reliability and speed come from the same budget, so the accuracy-latency trade-offs behind Relieving the Binding Performance Constraint live here too.
 
 <Callout type="mental">
-**Treat every model call as a remote, rate-limited, nondeterministic dependency, and every tool call as one too.** That makes the whole distributed-systems toolkit apply (timeouts, retries with backoff, idempotency, circuit breakers, bulkheads, load shedding), with two additions specific to LLMs: failures that arrive as a **successful HTTP 200** (refusals, truncation, wrong answers), and an agent loop that will happily **retry things on its own**.
+**Treat every model call and every tool call as a remote, rate-limited, nondeterministic dependency.** The whole distributed-systems toolkit then applies (timeouts, retries with backoff, idempotency, circuit breakers, bulkheads, load shedding), plus two LLM-specific twists: failures that arrive as a **successful HTTP 200** (refusals, truncation, wrong answers), and an agent loop that **retries things on its own**.
 </Callout>
 
 ## A failure taxonomy
 
-Different failures need different responses. The worst production bugs come from applying the right pattern to the wrong class, like retrying a 400 forever or retrying a refund that already went through.
+The worst production bugs apply the right pattern to the wrong class, like retrying a 400 forever or retrying a refund that already went through.
 
 | Class | Examples | How it shows up | First response |
 |---|---|---|---|
@@ -18,11 +18,14 @@ Different failures need different responses. The worst production bugs come from
 | **Semantic** | Hallucinated facts, policy violations, confident wrong answers | Passes every technical check | Grounding, output checks, evals, human review by risk |
 | **Dependency** | Your tool's API is down or slow, an MCP server fails to connect, a database times out | Tool exceptions, MCP server status `failed` | Tool timeouts, `is_error` results the agent can act on, circuit breakers per dependency |
 
-Two 429s deserve special mention because retrying them is useless. When an organization reaches its **monthly spend cap**, requests return a 429 `rate_limit_error` with **no `retry-after` header** and an error code of `enforced_spend_limit_reached`. Retrying, including the SDK's automatic retries, fails until the next month or a tier increase. **Ramp limits** return a 429 with error code `ramp_limit_exceeded` when usage grows sharply (a burst of requests within a few seconds counts). The fix there is to ramp up gradually, not to hammer harder. Read `error.details.error_code` in the error body to tell them apart from an ordinary rate limit.
+Retrying two kinds of 429 is useless. Tell them from an ordinary rate limit by `error.details.error_code` in the error body:
+
+- **Monthly spend cap reached:** a 429 `rate_limit_error` with code `enforced_spend_limit_reached` and **no `retry-after` header**. Every retry, the SDK's included, fails until next month or a tier increase.
+- **Ramp limit:** a 429 with code `ramp_limit_exceeded` when usage grows sharply (a burst within a few seconds counts). Ramp up gradually instead of hammering harder.
 
 ## Retries done right
 
-The official SDKs **already retry** connection errors, 408, 409, 429 and 5xx responses, with exponential backoff, two retries by default, and a default request timeout of 10 minutes. Configure them before writing your own:
+The official SDKs **already retry** connection errors, 408, 409, 429 and 5xx, with exponential backoff: two retries by default, and a 10-minute default request timeout. Configure them before writing your own:
 
 ```python title="clients.py"
 import anthropic
@@ -34,23 +37,23 @@ batch_client = anthropic.Anthropic(max_retries=5, timeout=anthropic.Timeout(120.
 interactive = batch_client.with_options(max_retries=1, timeout=20.0)
 ```
 
-Then add what the SDK can't know about:
+Then add what the SDK can't know:
 
-- **Jitter.** Without randomness, a thousand clients that failed together retry together and fail together again. Backoff should be exponential *with* jitter.
-- **Honor `retry-after`.** It's the server telling you exactly when capacity returns. Earlier retries will likely fail.
-- **A retry budget.** Cap retries as a fraction of traffic (for example, retries may add at most 10% to request volume). During an outage, per-request retry counts multiply load precisely when the service can least absorb it. That's a **retry storm**.
-- **Retry at one layer only.** If the SDK retries twice, your wrapper retries three times, and your queue redelivers three times, one failure becomes 18 requests. Pick the layer that owns retries and set the others to zero.
-- **Don't retry what won't change.** A 400 is a bug. A `max_tokens` truncation at the same cap will truncate again. A refusal on the same model with the same input will refuse again. Those need a different request or a different path.
+- **Jitter.** Without it, a thousand clients that failed together retry together and fail together again.
+- **Honor `retry-after`.** The server is telling you when capacity returns; earlier retries will likely fail.
+- **A retry budget.** Cap retries as a fraction of traffic (say, at most 10% extra request volume). Otherwise retries multiply load during an outage, when the service can least absorb it: a **retry storm**.
+- **Retry at one layer only.** SDK retries twice, wrapper three times, queue redelivers three times: one failure becomes 18 requests. Pick the layer that owns retries and set the others to zero.
+- **Don't retry what won't change.** A 400 is a bug. A `max_tokens` truncation at the same cap truncates again. A refusal on the same model and input refuses again. These need a different request or path.
 
 <ExamTip>
-A scenario describes a spike of 429s after a new batch job launched, and the team's fix was to raise `max_retries` to 20. That makes things worse. The right answers are about **load**, not persistence: honor `retry-after` with backoff and jitter, throttle the batch job client-side or move it to the Batches API, isolate it from interactive traffic (separate workspace limits or queues), and ramp up new workloads gradually. "Retry harder" is the distractor.
+Trigger: 429s spike after a new batch job launched, and the team raised `max_retries` to 20, which made it worse. Right move: **manage load, not persistence**: honor `retry-after` with backoff and jitter, throttle the batch job client-side or move it to the Batches API, isolate it from interactive traffic (separate workspace limits or queues), and ramp new workloads up gradually. Distractor: "retry harder".
 </ExamTip>
 
 ## Idempotency: the agent will retry for you
 
-In a classic service, you control when a call is retried. In an agent, **the model also retries**. If `issue_refund` times out and returns an error, a helpful agent will call it again, and if the first call actually succeeded upstream, the customer is refunded twice. Model-driven retries happen on top of SDK retries, queue redeliveries and humans clicking "run again".
+In an agent, **the model retries too**. If `issue_refund` times out and returns an error, a helpful agent calls it again, and if the first call succeeded upstream, the customer is refunded twice. These retries stack on top of SDK retries, queue redeliveries and humans clicking "run again".
 
-The defense is the same as in payments engineering: **make side-effecting tools idempotent**, so that repeating a call has no additional effect.
+The defense comes from payments engineering: **make side-effecting tools idempotent**, so repeating a call has no additional effect.
 
 ```python title="refund_tool.py"
 def issue_refund(args: RefundArgs, ctx: RunContext) -> dict:
@@ -74,16 +77,14 @@ def issue_refund(args: RefundArgs, ctx: RunContext) -> dict:
     return {"status": "issued", "refund_id": refund.id}
 ```
 
-The design points generalize:
-
-- **Derive the key from trusted context and business identity**, not from the `tool_use` ID (a model retry produces a new ID) and not from anything the model can vary.
+- **Derive the key from trusted context and business identity**, not from the `tool_use` ID (a model retry gets a new ID) or anything else the model can vary.
 - **Pass it downstream.** Payment providers and many internal APIs accept idempotency keys and deduplicate for you.
-- **Distinguish "failed" from "unknown".** A timeout on a write means you don't know whether it happened. Say so, and give the agent a read-only status check to call first.
+- **Distinguish "failed" from "unknown".** After a timeout on a write, you don't know whether it happened. Say so, and give the agent a read-only status check to call first.
 - **Never blindly retry a non-idempotent tool.** If a tool can't be made idempotent (an email send through a provider without dedupe), retry only after checking state, or require approval.
 
 ### When the retry is invisible to the model
 
-Model-driven retries are only one source of duplicates. A **client wrapper** around the tool's backend call retries too, and the model never sees it. Read the trace for the layer that repeated the effect:
+A **client wrapper** around the tool's backend call also retries, and the model never sees it. Read the trace for the layer that repeated the effect:
 
 ```text title="expense agent, run 7713"
 14:02:07.112  tool_use     pay_expense(claim=EXP-2291, amount=412.50)     id=toolu_01
@@ -94,15 +95,15 @@ Model-driven retries are only one source of duplicates. A **client wrapper** aro
 14:02:19.053  tool_result  {"status": "paid", "payment_id": "PMT-91"}     id=toolu_01
 ```
 
-One `tool_use`, one `tool_result`, two payments. The model behaved correctly. The wrapper retried after a timeout on a write that had already executed. The fix sits at the tool–provider boundary: generate **one idempotency key per logical payment** (from the claim ID, before the first attempt) and send it on every attempt, so the provider returns the original result on a repeat.
+One `tool_use`, one `tool_result`, two payments. The model behaved correctly; the wrapper retried after a timeout on a write that had already executed. Fix it at the tool–provider boundary: generate **one idempotency key per logical payment** (from the claim ID, before the first attempt) and send it on every attempt, so the provider returns the original result on a repeat.
 
 <ExamTip>
-This is the v1.1 guide's sample question for Production Reliability Controls: an expense agent's payments tool, wrapped in a client that retries with exponential backoff, double-pays employees, and each duplicate traces to a client-side timeout after the payment executed. The answer is an **idempotency key per payment**. Why the others fail: **longer timeouts or fewer retries** only make the race rarer; **batch processing** doesn't fit a synchronous side effect and doesn't remove duplication; a **prompt instruction** isn't an enforceable guard, and the model never sees a retry that happens in the wrapper. Generalize it: when a trace shows a duplicate effect, find the layer that retried, and fix it where the effect happens, not where the decision was made.
+The v1.1 guide's sample question. Trigger: an expense agent's payments tool, wrapped in a client that retries with exponential backoff, double-pays employees; each duplicate traces to a client-side timeout after the payment executed. Right move: **an idempotency key per payment**. Distractors: **longer timeouts or fewer retries** (only make the race rarer), **batch processing** (doesn't fit a synchronous side effect or remove duplication), a **prompt instruction** (not enforceable, and the model never sees the wrapper's retry). In general, find the layer that retried and fix it where the effect happens, not where the decision was made.
 </ExamTip>
 
 ## Timeouts at every layer
 
-A missing timeout turns a slow dependency into a hung agent, and a hung agent holds a worker, a connection and possibly a rate-limit slot. Set one at each layer, each shorter than the one above it:
+A missing timeout turns a slow dependency into a hung agent holding a worker, a connection and possibly a rate-limit slot. Set one at each layer, each shorter than the layer above:
 
 | Layer | Mechanism |
 |---|---|
@@ -111,11 +112,11 @@ A missing timeout turns a slow dependency into a hung agent, and a hung agent ho
 | Whole task | A wall-clock deadline around the agent loop (`asyncio.wait_for`), separate from turn caps |
 | Event streams | For Managed Agents raw polling: HTTP-library timeouts are per-chunk and reset on every byte, so enforce a loop-level deadline with `time.monotonic()` |
 
-For read-only calls with a long latency tail, a **hedged request** (start a second identical call at a deadline, keep whichever finishes first) can cut p99, at the cost of paying for the second attempt on every task that reaches the deadline. Hedge only operations that are safe to run twice.
+For read-only calls with a long latency tail, a **hedged request** (start a second identical call at a deadline, keep whichever finishes first) can cut p99. You pay for the second attempt on every task that reaches the deadline. Hedge only operations that are safe to run twice.
 
 ## Fallback routing: a ladder, not a switch
 
-When the primary path fails after retries, **fallback routing** sends the request down a pre-decided, pre-evaluated alternative path. The system should degrade gracefully, one step at a time:
+When the primary path fails after retries, **fallback routing** sends the request down a pre-decided, pre-evaluated alternative, degrading one step at a time:
 
 <Diagram
   caption="A fallback ladder. Each rung trades some quality or freshness for availability; the last rung is a human, not silence."
@@ -130,9 +131,9 @@ flowchart TD
 `}
 />
 
-**Model fallback for availability.** If the primary model is overloaded or its circuit breaker is open, route to another model. Two costs are easy to miss. Prompt caches are **model-scoped**, so the fallback model starts cold (higher latency and cost on its first requests). And on current models, **thinking blocks are bound to the producing model**: a conversation moved to a model that can't read them continues without that reasoning. Run your eval suite on the fallback configuration before you rely on it, because a fallback that has never been evaluated is an untested production path. The Agent SDK exposes a `fallback_model` option, and in your own code it's a branch in the wrapper.
+**Model fallback for availability.** If the primary model is overloaded or its breaker is open, route to another model. Two costs are easy to miss. Prompt caches are **model-scoped**, so the fallback starts cold (higher latency and cost on its first requests). And on current models, **thinking blocks are bound to the producing model**, so a conversation moved to a model that can't read them loses that reasoning. Run your eval suite on the fallback configuration first: an unevaluated fallback is an untested production path. The Agent SDK has a `fallback_model` option; in your own code it's a branch in the wrapper.
 
-**Server-side fallbacks for refusals.** A refusal is an HTTP 200 with `stop_reason: "refusal"` and a `stop_details.category` (for example `cyber`, `bio`, `reasoning_extraction`). Current models' safety classifiers occasionally flag benign work, such as security tooling or life-sciences tasks. The `fallbacks` parameter re-runs a declined request on another model server-side, in one round trip:
+**Server-side fallbacks for refusals.** A refusal is an HTTP 200 with `stop_reason: "refusal"` and a `stop_details.category` (such as `cyber`, `bio`, `reasoning_extraction`). Safety classifiers occasionally flag benign work like security tooling or life-sciences tasks. The `fallbacks` parameter re-runs a declined request on another model server-side, in one round trip:
 
 ```python title="fallbacks.py"
 response = client.beta.messages.create(
@@ -150,13 +151,19 @@ else:
     log_served_model(response.model, served_by_fallback)
 ```
 
-Know its limits: it's a beta on the Claude API, Claude Platform on AWS and Claude on Google Cloud (Anthropic managed), not on Bedrock, Vertex AI or Foundry (where the SDK's refusal-fallback middleware or your own retry fills the gap). It isn't available in the Batches API. Claude Haiku 5.5 has no server-side fallback. And `reasoning_extraction` declines aren't retried on a fallback model: the fix there is to stop asking for reasoning in the output. Opt in from day one, because without it a false positive is an outage for that user.
+Limits:
 
-**Degraded mode.** When no model path is healthy, serve something useful: a cached answer for common questions, a simpler deterministic workflow (keyword routing instead of LLM routing), a templated "we've received your request and will follow up", or read-only functionality. Decide the degraded behavior per feature in the design, with the business owner, not during the incident.
+- Beta on the Claude API, Claude Platform on AWS and Claude on Google Cloud (Anthropic managed). Not on Bedrock, Vertex AI or Foundry, where the SDK's refusal-fallback middleware or your own retry fills the gap.
+- Not available in the Batches API, and Claude Haiku 5.5 has no server-side fallback.
+- `reasoning_extraction` declines aren't retried on a fallback model. Stop asking for reasoning in the output instead.
+
+Opt in from day one: without it, a false positive is an outage for that user.
+
+**Degraded mode.** When no model path is healthy, serve something useful: a cached answer for common questions, a simpler deterministic workflow (keyword routing instead of LLM routing), a templated "we've received your request and will follow up", or read-only functionality. Decide it per feature at design time, with the business owner, not during the incident.
 
 ## Circuit breakers, bulkheads and load shedding
 
-A **circuit breaker** stops calling a dependency that is clearly failing, so you fail fast to the fallback instead of piling up timeouts. It keeps a failure count per dependency (per model, per MCP server, per tool API) and moves between three states:
+A **circuit breaker** stops calling a clearly failing dependency, so you fail fast to the fallback instead of piling up timeouts. It counts failures per dependency (model, MCP server, tool API) and moves between three states:
 
 <Diagram
   caption="Circuit breaker states. Open fails fast to the fallback; half-open lets a probe through."
@@ -194,24 +201,24 @@ class CircuitBreaker:
 breakers = {"claude-opus-5-5": CircuitBreaker(), "crm-mcp": CircuitBreaker(threshold=3)}
 ```
 
-Count only failures that indicate an unhealthy dependency (5xx, 529, timeouts, connection errors), not 400s, which are your bugs, and not refusals, which are content decisions. In an agent, a breaker on a tool's dependency should make the tool return a fast `is_error` result ("CRM unavailable, tell the customer you'll follow up") rather than letting the model wait on a timeout every turn.
+Count only failures that signal an unhealthy dependency (5xx, 529, timeouts, connection errors), not 400s (your bugs) or refusals (content decisions). In an agent, an open breaker on a tool's dependency should make the tool return a fast `is_error` result ("CRM unavailable, tell the customer you'll follow up") instead of a timeout every turn.
 
-**Bulkheads** isolate workloads so one can't sink the others. Run interactive traffic and batch backfills through separate concurrency pools or queues, and give them separate **workspaces** with their own rate limits: a workspace limit protects other workspaces from overuse, while organization-wide limits still apply. Without bulkheads, the nightly re-indexing job consumes the token budget and your support chat starts returning 429s.
+**Bulkheads** keep one workload from sinking the others. Run interactive traffic and batch backfills through separate concurrency pools or queues, and give them separate **workspaces** with their own rate limits. A workspace limit protects other workspaces from overuse; organization-wide limits still apply. Without bulkheads, the nightly re-indexing job eats the token budget and your support chat returns 429s.
 
-**Load shedding** is the decision to drop or defer low-priority work when demand exceeds capacity, instead of letting every request degrade together. Use priority queues: user-facing requests first, internal tools second, background enrichment last. When the queue depth or wait time crosses a threshold, defer or reject the lowest class with a clear signal.
+**Load shedding** drops or defers low-priority work when demand exceeds capacity, instead of letting every request degrade together. Use priority queues (user-facing first, internal tools second, background enrichment last), and when queue depth or wait time crosses a threshold, defer or reject the lowest class with a clear signal.
 
 ## Managing rate limits
 
-Messages API rate limits are measured in **requests per minute (RPM), input tokens per minute (ITPM) and output tokens per minute (OTPM)**, per model class, at the organization level (with optional lower workspace limits). Several mechanics shape how you design around them:
+Messages API rate limits are **requests per minute (RPM), input tokens per minute (ITPM) and output tokens per minute (OTPM)**, per model class, at the organization level (with optional lower workspace limits).
 
-- **Token bucket.** Capacity replenishes continuously up to the maximum rather than resetting each minute. Limits can also be enforced over shorter intervals: 60 RPM may behave like one request per second, so short bursts trigger 429s even under the per-minute figure. Spread requests evenly.
-- **Cache-aware ITPM.** Only uncached input tokens and cache writes count toward ITPM. **Cache reads don't.** With an 80% cache hit rate, the docs' example turns a 2,000,000 ITPM limit into 10,000,000 total input tokens per minute. Prompt caching is a throughput lever, not just a cost lever.
-- **OTPM counts actual output.** `max_tokens` doesn't factor into OTPM, so a generous `max_tokens` has no rate-limit cost.
+- **Token bucket.** Capacity replenishes continuously up to the maximum instead of resetting each minute. Limits may also apply over shorter intervals: 60 RPM can behave like one request per second, so short bursts trigger 429s under the per-minute figure. Spread requests evenly.
+- **Cache-aware ITPM.** Only uncached input tokens and cache writes count toward ITPM. **Cache reads don't.** In the docs' example, an 80% cache hit rate turns a 2,000,000 ITPM limit into 10,000,000 total input tokens per minute, so caching is a throughput lever as well as a cost lever.
+- **OTPM counts actual output.** `max_tokens` doesn't count, so a generous `max_tokens` has no rate-limit cost.
 - **Ramp limits.** A sharp increase in usage can return 429s below your limits. Start bulk jobs at a low rate and raise them gradually. The Batches API isn't subject to ramp limits.
-- **Headers.** Responses carry `anthropic-ratelimit-requests-remaining`, `anthropic-ratelimit-input-tokens-remaining`, `anthropic-ratelimit-output-tokens-remaining` and matching `-limit` and `-reset` headers. Feed them into a client-side throttle instead of discovering the limit by hitting it.
-- **Separate pools.** The Batches API, fast mode, and Managed Agents endpoints have their own limits. Model inference inside Managed Agents sessions still draws on your standard ITPM and OTPM.
+- **Headers.** Responses carry `anthropic-ratelimit-requests-remaining`, `anthropic-ratelimit-input-tokens-remaining`, `anthropic-ratelimit-output-tokens-remaining` and matching `-limit` and `-reset` headers. Feed them into a client-side throttle instead of finding the limit by hitting it.
+- **Separate pools.** The Batches API, fast mode and Managed Agents endpoints have their own limits. Inference inside Managed Agents sessions still draws on standard ITPM and OTPM.
 
-Client-side throttling turns those numbers into behavior: a shared limiter (a token bucket keyed by model, refilled at your budget, debited by estimated input tokens from `count_tokens` or a running average) in front of every call, with priority classes so interactive requests take capacity first.
+Put a shared client-side limiter in front of every call: a token bucket keyed by model, refilled at your budget, debited by estimated input tokens (from `count_tokens` or a running average), with priority classes so interactive requests take capacity first.
 
 ## Matching the service tier to the SLA
 
@@ -223,12 +230,12 @@ Client-side throttling turns those numbers into behavior: a shared limiter (a to
 | **Priority Tier** | Legacy capacity commitments with prioritized processing (targeting 99.5% uptime). No longer sold, and not supported on the current 5.x-generation models | Existing contracts on older models | New designs |
 
 <ExamTip>
-The classic: "run Claude-based checks on every pull request before merge, and use the Batches API to save 50%". Wrong: a developer is waiting, and Batches has **no latency SLA** (up to 24 hours). Batches fits the *nightly* full-repository scan. The mirror trap: a nightly job over 40,000 records on standard real-time calls when nobody looks at results until morning. That's exactly what Batches is for. Match the tier to who is waiting and how long they can wait.
+Trigger: "run Claude-based checks on every pull request before merge, and use the Batches API to save 50%". Right move: **real-time calls**, since a developer is waiting and Batches has **no latency SLA** (up to 24 hours). Batches fits the *nightly* full-repository scan. Mirror trap: a nightly job over 40,000 records on real-time calls when nobody reads results until morning is exactly what Batches is for. Match the tier to who is waiting and how long they can wait.
 </ExamTip>
 
 ## Accuracy-latency trade-offs
 
-Every configuration choice moves accuracy, latency and cost together. The levers:
+Every configuration choice moves accuracy, latency and cost together:
 
 | Lever | Accuracy | Latency | Cost | Notes |
 |---|---|---|---|---|
@@ -243,30 +250,30 @@ Every configuration choice moves accuracy, latency and cost together. The levers
 | **Fast mode** | None (same model) | ↓ generation time | ↑ | Buy seconds with dollars |
 | **Prompt caching** | None | ↓ TTFT on long prefixes | ↓ | The free win; do it first |
 
-A useful first-order model of an agent task's wall-clock time:
+A first-order model of an agent task's wall-clock time:
 
 > **task time ≈ calls × time to first token + output tokens ÷ output speed + everything outside the model**
 
-It tells you where to look. A 12-turn agent with slow tools is dominated by call count and tool time, so trimming output tokens won't move it. A one-shot report generator is dominated by output length and speed.
+A 12-turn agent with slow tools is dominated by call count and tool time, so trimming output tokens won't move it. A one-shot report generator is dominated by output length and speed.
 
-**Justifying a configuration is an evidence exercise.** Run a small grid of candidate configurations (model × effort × retrieval depth, say) against the eval set, in the same session and from the same client, since service speed drifts by the hour. Record quality score, p50 and p95 latency, and cost per completed task for each. Then pick the **cheapest configuration that clears both the quality floor and the latency SLO**, and write the decision down: the options measured, the numbers, the chosen point and the trigger for revisiting it (a model release, a latency breach, a cost change). That record is an ADR, and it's what turns "we picked Sonnet because it felt fast" into a decision a reviewer can audit. *Cost & latency optimization* goes deeper on each lever.
+**Justify a configuration with evidence.** Run a small grid of candidates (say model × effort × retrieval depth) against the eval set, in one session from one client, since service speed drifts by the hour. Record quality score, p50 and p95 latency, and cost per completed task. Pick the **cheapest configuration that clears both the quality floor and the latency SLO**. Write down the options measured, the numbers, the chosen point and the revisit trigger (a model release, a latency breach, a cost change). That record is an ADR: it turns "we picked Sonnet because it felt fast" into a decision a reviewer can audit. *Cost & latency optimization* goes deeper on each lever.
 
-Different percentiles need different levers. If **p50** is too slow, everything is slow: reduce calls, lower effort, cache the prefix, use a smaller model for a sub-step. If only **p99** breaches, a few tasks are pathological: find out why first (long inputs, retries, loops, a slow tool), then bound them with timeouts, turn caps, hedging or a fast fallback path.
+If **p50** is too slow, everything is slow: reduce calls, lower effort, cache the prefix, use a smaller model for a sub-step. If only **p99** breaches, a few tasks are pathological. Find out why first (long inputs, retries, loops, a slow tool), then bound them with timeouts, turn caps, hedging or a fast fallback path.
 
 <ExamTip>
-"A support copilot meets its quality bar but breaches its p95 latency SLA; users stare at a blank panel." Good answers: **stream** the response (perceived latency), move a sub-step (classification, extraction) to a **smaller model**, **lower effort** where evals show no quality loss, **parallelize** independent tool calls, **cache** the static prefix. Each should be validated on the eval set. Distractors: switch everything to the most capable model, add a verification agent (adds latency), or move to the Batches API (no SLA at all).
+Trigger: "A support copilot meets its quality bar but breaches its p95 latency SLA; users stare at a blank panel." Right moves, each validated on the eval set: **stream** the response (perceived latency), move a sub-step (classification, extraction) to a **smaller model**, **lower effort** where evals show no quality loss, **parallelize** independent tool calls, **cache** the static prefix. Distractors: switch everything to the most capable model, add a verification agent (adds latency), move to the Batches API (no SLA at all).
 </ExamTip>
 
 ## Graceful degradation for agentic workflows
 
-Agents add failure modes that request-response systems don't have, because they're **stateful**: an error on step 30 sits on top of 29 steps of work.
+Agents are **stateful**, so an error on step 30 sits on top of 29 steps of work.
 
-- **Checkpoint and resume.** Persist the transcript (append-only) and any external state after every step, so a crash, deploy or rate-limit storm resumes from the last step instead of restarting. Agent SDK sessions resume by ID, though they're local files unless you configure a session store. Managed Agents sessions persist server-side, reschedule after retryable errors, and end idle with `retries_exhausted` when they give up.
-- **Tell the agent the truth about failures.** A tool error returned as an `is_error` result with an actionable message lets the model work around it ("the CRM is down; proceed with the order data you have and flag the gap"). Anthropic's research-system post describes exactly this combination: letting the agent know a tool is failing and letting it adapt, alongside deterministic retries and checkpoints.
-- **Detect loops.** The same tool with the same arguments three times, or several consecutive tool errors, is a stuck agent. Stop it with a hook or a counter in your executor and escalate, rather than letting it spend the remaining budget.
-- **Escalate to a human on repeated failure.** Define the hand-off in the design: what context the human receives (the transcript, what was tried, what's pending) and how the case comes back.
-- **Return partial results honestly.** A report with a clearly marked missing section beats a failed run, and beats a complete-looking report with a silent gap.
-- **Deploy without breaking runs in flight.** Long-running agents span deploys. Shift traffic gradually between versions (the research post calls these rainbow deployments), or pin each run to a version, as Managed Agents sessions pin agent versions.
+- **Checkpoint and resume.** Persist the transcript (append-only) and external state after every step, so a crash, deploy or rate-limit storm resumes from the last step. Agent SDK sessions resume by ID, but they're local files unless you configure a session store. Managed Agents sessions persist server-side, reschedule after retryable errors, and end idle with `retries_exhausted` when they give up.
+- **Tell the agent the truth about failures.** An `is_error` result with an actionable message lets the model work around it ("the CRM is down; proceed with the order data you have and flag the gap"). Anthropic's research-system post pairs exactly this adaptation with deterministic retries and checkpoints.
+- **Detect loops.** The same tool with the same arguments three times, or several consecutive tool errors, means a stuck agent. Stop it with a hook or an executor counter and escalate before it spends the remaining budget.
+- **Escalate to a human on repeated failure.** Design the hand-off: what the human receives (the transcript, what was tried, what's pending) and how the case comes back.
+- **Return partial results honestly.** A clearly marked missing section beats a failed run, and beats a complete-looking report with a silent gap.
+- **Deploy without breaking runs in flight.** Shift traffic gradually between versions (the research post's rainbow deployments), or pin each run to a version, as Managed Agents sessions pin agent versions.
 
 ## A PoC-to-production reliability checklist
 
@@ -285,14 +292,13 @@ Agents add failure modes that request-response systems don't have, because they'
 | **Observability** | Request IDs, stop reasons, retries, fallbacks taken, breaker state and cost logged per call (see *Observability & monitoring at scale*) |
 
 <KeyTakeaways>
-- Classify before you react: transport errors get retried, request bugs never, model-level failures arrive as HTTP 200 and need `stop_reason` handling, semantic failures need evals and review, dependency failures need timeouts and breakers.
-- The SDK already retries 408, 409, 429, 5xx and connection errors. Tune `max_retries` and `timeout` per path, add jitter and a retry budget, and retry at one layer only.
-- Agents retry tools by themselves, and client wrappers retry where the model can't see it. Side-effecting tools need one idempotency key per logical operation, from trusted context, sent on every attempt. A timeout on a write must report "unknown", not "failed".
-- Fallback routing is a ladder: retry, fallback model (evaluated, cache-cold), server-side refusal fallbacks (`fallbacks: "default"`, beta), degraded mode, then a human.
-- Circuit breakers fail fast per dependency, bulkheads (separate queues and workspaces) keep batch from starving interactive traffic, and load shedding drops the lowest priority first.
-- Rate limits are RPM, ITPM and OTPM per model on a token bucket. Cache reads don't count toward ITPM, `max_tokens` doesn't count toward OTPM, and sharp growth trips ramp limits.
-- Match the tier to who's waiting: Batches (50% off, up to 24 hours, no SLA) for latency-tolerant work, real-time for users, fast mode only where seconds are worth the price. Priority Tier is legacy.
-- Justify accuracy-latency choices with an eval grid of quality, p50/p95 latency and cost per task, pick the cheapest configuration that meets both floors, and record it in an ADR.
+- Classify first: retry transport errors, never request bugs; handle model-level failures (HTTP 200) via `stop_reason`; evals for semantic, timeouts and breakers for dependencies.
+- The SDK already retries 408, 409, 429, 5xx and connection errors. Tune it per path, add jitter and a retry budget, retry at one layer.
+- Side-effecting tools need one idempotency key per logical operation, from trusted context, on every attempt. A write timeout reports "unknown".
+- Fallback is a ladder: retry, evaluated fallback model, server-side refusal fallback, degraded mode, human.
+- Breakers per dependency, bulkheads between batch and interactive, shed the lowest priority first.
+- Cache reads don't count toward ITPM, `max_tokens` doesn't count toward OTPM, and sharp growth trips ramp limits.
+- Match the tier to who's waiting (Batches: 50% off, up to 24 hours), and pick configurations from an eval grid recorded in an ADR.
 </KeyTakeaways>
 
 <QuizSet>
