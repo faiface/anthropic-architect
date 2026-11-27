@@ -1,15 +1,13 @@
-Traditional monitoring asks whether the service is up and fast. An LLM system can be up, fast, returning HTTP 200 on every request, and confidently wrong for a week: a re-index dropped half the policy documents, a prompt change made the assistant over-escalate, a tool started returning empty results. Nothing in the error rate moves. Meanwhile the bill can triple because a deploy put a timestamp in the cached prefix, and nobody notices until finance asks.
-
-Observability for LLM systems has to answer three questions at once, at production volume, without leaking the sensitive data that flows through every prompt: **what happened, what did it cost, and was it any good?**
+An LLM system can be up, fast and returning HTTP 200 while confidently wrong for a week. A re-index drops half the policy documents, a prompt change causes over-escalation, a tool starts returning empty results, and the error rate never moves. And a deploy that puts a timestamp in the cached prefix can triple the bill unnoticed until finance asks.
 
 <Callout type="mental">
-Monitor three planes, tied together by traces:
+Monitor three planes, tied together by traces, at production volume and without leaking the sensitive data in every prompt:
 
 - **Operations**: is it up and fast? Latency percentiles, errors, rate limits, stop reasons.
 - **Economics**: what does it cost? Tokens by type, cache hit rate, cost per task, route and tenant.
 - **Quality**: is it any good? Online evals on sampled traffic, user feedback, drift.
 
-Every alert on any plane should lead, in one click, to traces you can read: the rendered context, the tool calls, the model's response. A metric without a path to a transcript tells you *that* something is wrong, never *why*.
+Every alert should lead in one click to readable traces (rendered context, tool calls, response). A metric without a path to a transcript tells you *that* something is wrong, never *why*.
 </Callout>
 
 ## Why LLM systems are harder to observe
@@ -42,7 +40,7 @@ The minimum record per model call, whatever your harness:
 | Tenant / user, hashed | Per-tenant cost and quality without storing identities |
 | Effort, thinking setting, `speed` | Configuration drift explains cost and latency changes |
 
-Here's a thin wrapper that emits one structured event per call. It logs metadata only: no prompt or response text.
+A thin wrapper that emits one structured event per call, with metadata only (no prompt or response text):
 
 ```python title="llm_telemetry.py"
 import hmac, json, logging, os, time
@@ -81,17 +79,17 @@ def tracked_create(*, route: str, prompt_version: str, task_id: str, tenant_id: 
     return msg
 ```
 
-From these events you can compute nearly every operational and economic metric: latency percentiles per route, cost per task (usage × price, as in *Cost & latency optimization*), cache hit rate (`cache_read / (input + cache_read + cache_write)`), refusal and truncation rates, and tool-call distributions. Never block a response on a log write; emit asynchronously.
+These events yield nearly every operational and economic metric: latency percentiles per route, cost per task (usage × price, as in *Cost & latency optimization*), cache hit rate (`cache_read / (input + cache_read + cache_write)`), refusal and truncation rates, and tool-call distributions. Emit them asynchronously, never blocking a response on a log write.
 
-**Full transcripts are a separate, controlled stream.** You need them for debugging and for building evals from real traffic, but they carry everything the user typed and everything your tools returned. Store a sample, redact PII before it's written, restrict access to the people who debug, set a retention period, and make sure erasure requests reach this store too. Always keep the transcripts of errors, refusals, negative feedback and escalations: they're the ones you'll need.
+**Full transcripts are a separate, controlled stream.** You need them for debugging and for building evals from real traffic, but they hold everything the user typed and your tools returned. Sample them as described under *Sampling* (keeping every error, refusal, negative-feedback and escalation transcript), and store them under the controls in *Privacy: logging without leaking*.
 
 ## Tracing agent runs
 
-A single user request to an agent can fan out into a dozen model calls, tool calls and subagent runs. Flat logs can't show you that step 7 called the wrong tool because step 3 retrieved the wrong account. **Distributed tracing** can: each unit of work is a span with a parent, so the whole run is a tree you can walk.
+One agent request can fan out into a dozen model calls, tool calls and subagent runs. Flat logs can't show that step 7 called the wrong tool because step 3 retrieved the wrong account. **Distributed tracing** makes each unit of work a span with a parent, so the run is a tree you can walk.
 
 ### OpenTelemetry support on the Claude platform
 
-The Claude SDKs and the Claude API can emit **OpenTelemetry** spans following the **GenAI semantic conventions** (`gen_ai.*` attributes), so they land in whatever backend you already run: Datadog, Honeycomb, Grafana, Langfuse, LangSmith, Braintrust, Arize or any OTLP endpoint. OpenTelemetry export is **in beta**: span names and options can change, so pin your SDK version. There are two independent sources:
+The Claude SDKs and API can emit **OpenTelemetry** spans with the **GenAI semantic conventions** (`gen_ai.*` attributes) for any backend: Datadog, Honeycomb, Grafana, Langfuse, LangSmith, Braintrust, Arize or any OTLP endpoint. The export is **in beta** (span names and options can change), so pin your SDK version. It has two independent sources:
 
 | | SDK tracing | API tracing |
 |---|---|---|
@@ -100,7 +98,7 @@ The Claude SDKs and the Claude API can emit **OpenTelemetry** spans following th
 | Sees | Each request, client tools run by a tool runner, other SDK calls (files, batches) | Each model request inside an API request, server tools, MCP connector tools, compaction, Managed Agents turns |
 | Platforms | Every client, including Bedrock and Vertex | Claude API and Claude Platform on AWS |
 
-Use both when you can. With the W3C `traceparent` header (the SDK sends it from your active span), the API's spans nest under the SDK's span, which nests under yours, in one trace.
+Use both when you can. The SDK sends a W3C `traceparent` header from your active span, so the API's spans nest under the SDK's span, which nests under yours, in one trace.
 
 ```python title="tracing.py"
 import anthropic
@@ -129,7 +127,7 @@ def answer_ticket(ticket_id: str, text: str):
         return runner.until_done()
 ```
 
-The resulting trace for a tool-using request looks like this (SDK spans are kind `CLIENT`, API spans `SERVER`; API spans carry `service.name` `claude-platform`):
+The trace for a tool-using request (SDK spans are kind `CLIENT`, API spans `SERVER` with `service.name` `claude-platform`):
 
 ```text
 answer_ticket                              your span
@@ -143,23 +141,25 @@ answer_ticket                              your span
         anthropic.model_request            API  -> final answer
 ```
 
-Two settings deserve care:
+Two settings need care:
 
-- **Content mode.** The default, `metadata_only`, exports identifiers, timing, status and token counts. `content` adds prompts and responses (`gen_ai.input.messages`, `gen_ai.output.messages`), which you need to read conversations in your backend, but the backend then stores that content under **its own** retention and access rules. For organizations with a HIPAA, FERPA or K-12 data-handling restriction, API destinations export metadata only regardless of the setting. The `conversation_id` option is exported in both modes, so never put personal data in it.
-- **Counting tokens from spans.** Usage attributes appear on several levels, and a request can have both an SDK span and an API span, so naive sums double count. Also note that `gen_ai.usage.input_tokens` **includes** cache reads and writes, unlike the Messages API's `usage.input_tokens`, which is the uncached remainder. Spans are delivered at least once and best effort, so they're not a billing record; use the usage reports for that.
+- **Content mode.** The default, `metadata_only`, exports identifiers, timing, status and token counts. `content` adds prompts and responses (`gen_ai.input.messages`, `gen_ai.output.messages`) so you can read conversations in your backend, which then holds that content under **its own** retention and access rules. Organizations with a HIPAA, FERPA or K-12 data-handling restriction get metadata only from API destinations, whatever the setting. `conversation_id` is exported in both modes, so keep personal data out of it.
+- **Counting tokens from spans.** Usage attributes appear at several levels, and one request can have both an SDK and an API span, so naive sums double count. `gen_ai.usage.input_tokens` also **includes** cache reads and writes, unlike the Messages API's `usage.input_tokens` (the uncached remainder). Spans are delivered at least once and best effort, so bill from the usage reports instead.
 
 ### Multi-agent and managed runs
 
-For a multi-agent system, propagate the trace context into every subagent call so each subagent's model and tool spans hang under the orchestrator's span. Then "the report is missing section 4" becomes a walk down the tree: which subagent was assigned section 4, what it searched, what it returned, and whether the orchestrator dropped it.
+In a multi-agent system, propagate the trace context into every subagent call, so subagent spans hang under the orchestrator's. "The report is missing section 4" then becomes a walk down the tree: which subagent got section 4, what it searched and returned, and whether the orchestrator dropped it.
 
-For **Managed Agents**, API tracing emits an `anthropic.session.turn` span per agent turn, containing its model requests and tool spans. A session's spans can be spread over several traces, so group them by `anthropic.session.id` (whole session) or `gen_ai.conversation.id` (one thread). For no-setup debugging, the **Console session viewer** (Managed Agents → Sessions) shows each session's transcript grouped by model request, tool calls with inputs and results, per-tool call counts, failures and median durations, per-thread cost and context size, and a cumulative cost chart against the session budget.
+For **Managed Agents**, API tracing emits one `anthropic.session.turn` span per agent turn, containing its model requests and tool spans. A session's spans can cross several traces, so group them by `anthropic.session.id` (whole session) or `gen_ai.conversation.id` (one thread). For debugging with no setup, the **Console session viewer** (Managed Agents → Sessions) shows each session's transcript grouped by model request, tool calls with inputs and results, per-tool call counts, failures and median durations, per-thread cost and context size, and a cumulative cost chart against the session budget.
 
 ### Claude Code and the Agent SDK
 
-Claude Code exports its own OpenTelemetry metrics and events, separately from the API tracing above. It's off unless `CLAUDE_CODE_ENABLE_TELEMETRY=1` is set, with the standard `OTEL_METRICS_EXPORTER`, `OTEL_LOGS_EXPORTER` and `OTEL_EXPORTER_OTLP_ENDPOINT` variables choosing destinations. Metrics include session counts, token usage, cost and lines of code; events include API requests, errors, refusals and tool decisions. **User prompts are redacted by default**; logging them requires `OTEL_LOG_USER_PROMPTS=1`. For teams, these settings belong in managed settings, so every developer's telemetry flows to the same place. Agent SDK applications get per-run cost and usage from the result message and can emit their own spans from hooks; *Agent harnesses: loop to managed* covers those.
+Claude Code exports its own OpenTelemetry metrics and events, separate from API tracing. Turn it on with `CLAUDE_CODE_ENABLE_TELEMETRY=1` and choose destinations with the standard `OTEL_METRICS_EXPORTER`, `OTEL_LOGS_EXPORTER` and `OTEL_EXPORTER_OTLP_ENDPOINT` variables. Metrics cover session counts, token usage, cost and lines of code. Events cover API requests, errors, refusals and tool decisions. **User prompts are redacted** unless `OTEL_LOG_USER_PROMPTS=1`. For teams, managed settings send every developer's telemetry to one place.
+
+Agent SDK applications get per-run cost and usage from the result message and can emit their own spans from hooks (see *Agent harnesses: loop to managed*).
 
 <ExamTip>
-"A 12-step multi-agent research run sometimes produces a report with a wrong figure. Logs show each model call, but nobody can tell which step introduced the error." The answer is **distributed tracing**: spans per model call and tool call, parent/child links across subagents, and trace context propagated, so you can walk from the wrong figure back to the step that produced it. Distractors: log more verbosely in each service (still no causal chain), ask the orchestrator to self-report its reasoning, or add a verification agent (catches the symptom, doesn't locate the cause).
+Trigger: "a 12-step multi-agent research run sometimes reports a wrong figure; logs show each model call, but nobody can tell which step introduced the error". Right move: **distributed tracing** (spans per model and tool call, linked parent to child across subagents by propagated trace context), so you can walk from the wrong figure back to its step. Distractors: "log more verbosely in each service" (still no causal chain), "have the orchestrator self-report its reasoning", "add a verification agent" (catches the symptom, doesn't locate the cause).
 </ExamTip>
 
 ## Metrics and dashboards
@@ -177,71 +177,73 @@ Claude Code exports its own OpenTelemetry metrics and events, separately from th
 | Escalation rate, re-ask rate, thumbs-down rate | Quality | User-side quality signals | Escalations up 3 points |
 | Input mix: topic, language, length distribution | Quality | Drift that your eval set doesn't cover | New topic cluster above 5% of traffic |
 
-Break every metric down by **prompt version and model**. When something moves, the first question is always "what changed?", and the dashboard should answer it.
+Break every metric down by **prompt version and model**. When something moves, the first question is "what changed?", and the dashboard should answer it.
 
 ## Monitoring quality at scale
 
 ### Sampling
 
-You can't store and review everything, and you shouldn't. A sampling policy that works:
+Don't store and review everything. Instead:
 
 - **Keep all anomalies**: errors, refusals, truncations, timeouts, tasks above a cost or latency threshold, negative feedback, escalations.
 - **Keep a random sample** of normal traffic (1–5% is typical) as the unbiased baseline for online evals and drift.
-- **Keep everything for new versions** for the first hours or days of a rollout, when the risk is highest.
+- **Keep everything for new versions** during the first hours or days of a rollout, when risk is highest.
 
-Head-based sampling (decide at the start) is simple but discards the anomalies you discover later. Tail-based sampling (decide after the trace completes) keeps the interesting traces, at the cost of buffering.
+Head-based sampling (decided at the start) is simple but discards anomalies discovered later. Tail-based sampling (decided after the trace completes) keeps the interesting traces, at the cost of buffering.
 
 ### Online evals
 
-The same graders you use offline can run on sampled production traffic. Code checks (schema validity, citation resolution, forbidden content) can run on everything. **A sampled LLM judge** scores a few hundred conversations a day against a rubric, which is how you catch quality degradation that users don't report. Production has no reference answers, so online rubrics are **reference-free**: groundedness against the retrieved sources, whether the answer addressed the question, policy compliance, tone. Run them off the request path (asynchronously, or through the Batches API at half price, since nobody is waiting), calibrate them against human review as you would offline, and track the score as a time series per route and prompt version.
+Offline graders also run on production traffic. Code checks (schema validity, citation resolution, forbidden content) can cover everything. **A sampled LLM judge** scores a few hundred conversations a day against a rubric, catching degradation users don't report. Production has no reference answers, so online rubrics are **reference-free**: groundedness against the retrieved sources, whether the answer addressed the question, policy compliance, tone.
+
+Run judges off the request path (asynchronously, or through the Batches API at half price), calibrate them against human review, and track the score over time per route and prompt version.
 
 ### User feedback signals
 
-Explicit feedback (thumbs, ratings) is sparse and skews toward strong reactions. Implicit signals are richer: the user rephrases the same question, escalates to a human, abandons the session, copies the answer, or heavily edits a drafted reply before sending (edit distance is an excellent quality signal for drafting tools). Combine them with online eval scores; neither alone is reliable.
+Explicit feedback (thumbs, ratings) is sparse and skews toward strong reactions. Implicit signals are richer: the user rephrases the question, escalates to a human, abandons the session, copies the answer, or heavily edits a drafted reply (edit distance is an excellent signal for drafting tools). Neither kind is reliable alone, so combine them with online eval scores.
 
 ### Drift detection
 
-Two kinds of drift degrade a system that hasn't changed:
+Two kinds of drift degrade a system you haven't changed:
 
-- **Input drift**: users start asking about a new product, a new language appears, inputs get longer, a new integration sends a different document format. Track the distribution of topics (a cheap classifier), languages, lengths and the rate of unknown entities. When the mix moves outside what your eval set covers, the eval no longer represents production: add cases.
-- **Quality drift after changes elsewhere**: a model version change, a document refresh, an embedding model upgrade, a tool API change. Mark these events on every dashboard; most quality drops start at one.
+- **Input drift**: users ask about a new product, a new language appears, inputs get longer, a new integration sends a different document format. Track topics (with a cheap classifier), languages, lengths and the rate of unknown entities. When the mix moves outside your eval set's coverage, the eval stops representing production: add cases.
+- **Quality drift after changes elsewhere**: a model version change, a document refresh, an embedding model upgrade, a tool API change. Mark these events on every dashboard, since most quality drops start at one.
 
 ### SLOs and alerting
 
-Define service-level objectives on all three planes: availability and p95 latency (operations), cost per task within budget (economics), and a quality floor measured by the online eval over a window (quality). Alert on sustained breaches and on sharp changes, not single events: one bad answer is a sample, a 2-point drop in the 7-day judge score is a signal.
+Set objectives on all three planes: availability and p95 latency (operations), cost per task within budget (economics), and a quality floor on the online eval over a window (quality). Alert on sustained breaches and sharp changes, not single events: one bad answer is a sample, but a 2-point drop in the 7-day judge score is a signal.
 
 <ExamTip>
-"Users say the assistant 'got worse' over the last month, but error rates and latency are flat and there were no deploys." The best answer adds **quality monitoring**: online evals on sampled traffic and drift tracking on the input mix, plus a check of what changed upstream (documents, index, tools). Operations metrics can't see quality. Distractors: add more infrastructure alerts, switch models, or rely on thumbs-down rates alone (too sparse and biased).
+Trigger: "users say the assistant 'got worse' over the last month, but error rates and latency are flat and there were no deploys". Right move: **add quality monitoring**, which operations metrics can't provide (online evals on sampled traffic, drift tracking on the input mix), and check what changed upstream (documents, index, tools). Distractors: "add more infrastructure alerts", "switch models", "rely on thumbs-down rates" (too sparse and biased).
 </ExamTip>
 
 ## Watching spend
 
-Your own logs give cost per task, route and tenant. The organization-level view comes from the **Usage and Cost Analytics API** (beta), via the Admin API:
+Your own logs give cost per task, route and tenant. The organization-level view comes from the **Usage and Cost Analytics API** (beta, part of the Admin API):
 
 - `GET /v1/organizations/analytics/usage` returns token and request counts, groupable by model, workspace, API key, service tier and more, with the cache split (uncached input, cache reads, cache writes by TTL, output).
-- `GET /v1/organizations/analytics/cost` returns spend in cents, groupable the same way and splittable by token type.
-- Data typically lands within 4 hours and can take up to 24, so it's for daily and weekly views, not real-time alerting. Each response's `data_refreshed_at` marks where complete data ends.
+- `GET /v1/organizations/analytics/cost` returns spend in cents, grouped the same ways and splittable by token type.
+- Data usually lands within 4 hours (up to 24), so it suits daily and weekly views, not real-time alerts. Each response's `data_refreshed_at` marks where complete data ends.
 
-These reports also count requests that never produced spans, so they're the source of truth for billing questions such as spotting a leaked API key. For attribution, give each project or environment its own **workspace** or API key, and set **workspace spend limits** as the final backstop against runaway costs.
+These reports also count requests that never produced spans, which makes them the source of truth for billing questions like spotting a leaked API key. For attribution, give each project or environment its own **workspace** or API key, and set **workspace spend limits** as the final backstop against runaway costs.
 
 ## Privacy: logging without leaking
 
-The exam frames this as a constraint: "compliance forbids logging full prompts, but the team needs to debug." The answer is layered, not binary:
+The exam frames this as a constraint: "compliance forbids logging full prompts, but the team needs to debug." The answer is layered:
 
-1. **Metadata everywhere.** IDs, timing, token counts, model, prompt version, stop reasons, tool names and error codes carry no user content and answer most operational questions. This is also the default content mode for Claude tracing.
-2. **Pseudonymize identities.** A keyed hash of the user or tenant ID lets you aggregate per user without storing who they are. On API requests, `metadata.user_id` takes an opaque ID, never an email.
-3. **Redact before storing content.** Run PII detection and redaction on transcripts before they reach the log store, not after.
-4. **Sample.** Keep a small fraction of redacted transcripts plus the anomalies, not everything.
-5. **Control access and retention.** Content logs live in a restricted store with audit logging, a retention limit and a path for erasure requests (logs, traces and any eval sets built from them).
-6. **Check where content goes.** If spans carry content to a third-party backend, that backend's retention and access controls now apply to your users' data. Treat it as a data processor in your compliance review.
+1. **Metadata everywhere.** IDs, timing, token counts, model, prompt version, stop reasons, tool names and error codes carry no user content and answer most operational questions. It's also Claude tracing's default content mode.
+2. **Pseudonymize identities.** A keyed hash of the user or tenant ID allows per-user aggregates without storing who they are. On API requests, `metadata.user_id` takes an opaque ID, never an email.
+3. **Redact before storing content.** Run PII detection and redaction before transcripts reach the log store, not after.
+4. **Sample.** Keep a small fraction of redacted transcripts, plus the anomalies.
+5. **Control access and retention.** Keep content logs in a restricted store with audit logging, a retention limit and an erasure path that covers logs, traces and any eval sets built from them.
+6. **Check where content goes.** A third-party backend receiving span content now governs your users' data with its own retention and access controls. Treat it as a data processor in your compliance review.
 
 <ExamTip>
-"Can't log full prompts because they contain PHI; still need to debug failures." Look for the combination: **metadata logging plus redacted, sampled transcripts in an access-controlled store with retention limits**, and the observability backend covered by the same compliance controls. Wrong answers are the extremes: log everything to the standard log pipeline, or log nothing and debug blind.
+Trigger: "can't log full prompts because they contain PHI; still need to debug failures". Right move: **metadata logging plus redacted, sampled transcripts in an access-controlled store with retention limits**, with the observability backend under the same compliance controls. Distractors are the extremes: "log everything to the standard pipeline" or "log nothing and debug blind".
 </ExamTip>
 
 ## Closing the loop
 
-Observability earns its cost when it feeds improvement. Production failures, flagged by monitors, users or online evals, become eval cases. Drift in the input mix becomes new coverage in the eval set. Cost anomalies become optimization work. Each incident's root-cause tag (retrieval, tool, prompt, model, orchestration) tells you where to invest.
+Observability pays off when it feeds improvement. Production failures flagged by monitors, users or online evals become eval cases. Input drift becomes new eval coverage. Cost anomalies become optimization work. Each incident's root-cause tag (retrieval, tool, prompt, model, orchestration) shows where to invest.
 
 <Diagram
   caption="Production signals feed the eval suite, and the eval suite gates what reaches production."
@@ -258,12 +260,12 @@ flowchart TD
 />
 
 <KeyTakeaways>
-- Monitor three planes (operations, economics, quality), all linked to readable traces. HTTP 200 says nothing about quality.
-- Log per call: request ID, task ID, route, prompt version, served model, all four `usage` meters, latency points, `stop_reason`, tool calls, retries, hashed tenant. Keep full transcripts as a separate, sampled, redacted, access-controlled stream.
-- Trace agent runs with spans per model and tool call and parent/child links across subagents. The Claude SDKs and API emit OpenTelemetry spans (beta) with GenAI conventions; content export is opt-in.
-- `gen_ai.usage.input_tokens` on spans includes cache tokens; the API's `usage.input_tokens` doesn't. Spans aren't a billing record; the Usage and Cost API is.
-- Monitor quality with sampled online evals (reference-free rubrics, calibrated), implicit and explicit feedback, and drift on the input mix.
-- Keep all anomalies and a random baseline sample; alert on sustained changes; mark model, data and prompt changes on every dashboard.
+- Monitor operations, economics and quality, all linked to readable traces. HTTP 200 says nothing about quality.
+- Log metadata for every call: IDs, route, prompt version, served model, `usage`, latency, `stop_reason`, tools, retries, hashed tenant. Transcripts go in a separate sampled, redacted, restricted stream.
+- Trace agent runs as span trees across subagents. Claude's SDKs and API emit OpenTelemetry spans (beta), metadata-only unless you opt in.
+- Span `gen_ai.usage.input_tokens` includes cache tokens; the API's `usage.input_tokens` doesn't. Bill from the Usage and Cost API, not spans.
+- Monitor quality with sampled, calibrated, reference-free online evals, user feedback, and input-mix drift.
+- Keep all anomalies plus a random baseline. Alert on sustained changes. Mark model, data and prompt changes on dashboards.
 - Feed production failures back into the eval suite.
 </KeyTakeaways>
 

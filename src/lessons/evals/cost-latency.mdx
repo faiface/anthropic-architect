@@ -1,6 +1,6 @@
-A proof of concept that costs $0.40 per conversation and takes 50 seconds is fine for a demo. At 20,000 conversations a day it's $240,000 a month and a queue of frustrated users. Almost every production LLM system goes through an optimization phase, and the teams that do it well follow the same pattern: **measure where the tokens and seconds go, apply the levers that don't cost quality first, and validate every trade-off against an eval.**
+A proof of concept at $0.40 per conversation and 50 seconds is fine for a demo. At 20,000 conversations a day, it's $240,000 a month and a queue of frustrated users. The work follows one pattern: **measure where the tokens and seconds go, apply the levers that don't cost quality first, and validate every trade-off against an eval.**
 
-The unit that matters is **cost and time per completed task**, not per token or per request. A cheaper model that fails and retries, or takes three extra turns, can cost more than a pricier one that gets it right the first time.
+Measure **cost and time per completed task**, not per token or request. A cheaper model that retries or takes three extra turns can cost more than a pricier one that succeeds first time.
 
 <Callout type="mental">
 Cost and latency each have a simple equation, and every lever moves one term:
@@ -9,25 +9,25 @@ Cost and latency each have a simple equation, and every lever moves one term:
 
 **task time ≈ calls × time to first token + output tokens ÷ output speed + everything outside the model**
 
-Levers come in two kinds. **Free wins** (caching, trimming input, shaping output, batching) lower cost or time without changing what the model can do. **Trade-offs** (effort, model tier, thinking, fewer steps) exchange capability for money or seconds. Free wins go first; trade-offs go through the eval.
+**Free wins** (caching, trimming input, shaping output, batching) lower cost or time without changing what the model can do, and go first. **Trade-offs** (effort, model tier, thinking, fewer steps) exchange capability for money or seconds, and go through the eval.
 </Callout>
 
 ## Measure first
 
-You can't optimize what you haven't decomposed. Two profiles, per **traffic class** (an interactive chat route and a nightly batch job are different workloads, even on the same API key):
+Profile each **traffic class** separately: an interactive chat route and a nightly batch job are different workloads, even on one API key.
 
-**The token profile.** Every response's `usage` object splits the bill into the four quantities the levers act on: `input_tokens` (uncached remainder only), `cache_creation_input_tokens`, `cache_read_input_tokens` and `output_tokens`, which includes thinking. Total prompt size is the sum of the first three. Log all four per call, with the model from the response, the route, and a task ID so you can roll calls up into tasks. Organization-wide, the **Usage and Cost Analytics API** (`/v1/organizations/analytics/usage` and `/cost`, in beta) gives the same split by model, workspace, API key and service tier; *Observability & monitoring at scale* covers it.
+**Tokens.** `usage` splits the bill into the four quantities the levers act on: `input_tokens` (the uncached remainder only), `cache_creation_input_tokens`, `cache_read_input_tokens` and `output_tokens` (thinking included). The first three sum to the prompt size. Log all four per call, with the served model, the route and a task ID for rolling calls up into tasks. Organization-wide, the beta **Usage and Cost Analytics API** (`/v1/organizations/analytics/usage` and `/cost`) splits the same way by model, workspace, API key and service tier (see *Observability & monitoring at scale*).
 
-**The latency profile.** Four measures name where a wait comes from:
+**Latency.** Four measures locate a wait:
 
 <Terms>
-  <Term name="Time to first token (TTFT)">How long until the response starts, even if the first token is thinking. A model-dependent floor, plus the time to process whatever part of the prompt isn't cached.</Term>
-  <Term name="Time to first visible output">How long until the first text or tool call a person or program can use. With thinking first, it can be many seconds after TTFT.</Term>
-  <Term name="Time to finish">How long until the response is complete. For an agent, the wait that matters is the whole task: every call plus everything between calls.</Term>
+  <Term name="Time to first token (TTFT)">Until the response starts, thinking included. A model-dependent floor plus processing the uncached prompt.</Term>
+  <Term name="Time to first visible output">Until the first text or tool call a person or program can use. With thinking first, many seconds after TTFT.</Term>
+  <Term name="Time to finish">Until the response completes. For an agent, what matters is the whole task: every call plus the gaps between them.</Term>
   <Term name="Output speed (OTPS)">Output tokens per second between first and last token, thinking included.</Term>
 </Terms>
 
-Here's a small cost helper that prices each call from its `usage`, using current list prices (check the pricing page before relying on these, since they change):
+This helper prices each call from its `usage` at list prices (they change, so check the pricing page):
 
 ```python title="cost.py"
 # $ per million tokens, from the pricing page (Nov 2026). Cache reads are 0.05x input
@@ -48,11 +48,11 @@ def call_cost(model: str, u, batch: bool = False) -> float:
     return dollars * (0.5 if batch else 1.0)   # Batches: 50% off every token type
 ```
 
-Two price modifiers the helper leaves out: `inference_geo: "us"` multiplies every token type by 1.1×, and fast mode has its own rates. Haiku 5.5 also charges higher rates on prompts over 100K tokens.
+Not modeled: `inference_geo: "us"` multiplies every token type by 1.1×, fast mode has its own rates, and Haiku 5.5 charges more on prompts over 100K tokens.
 
 ### A worked cost model
 
-An internal support copilot on Claude Opus 5.5 handles **20,000 conversations a day, 5 model calls each** (the agent looks up the customer, checks orders, reads policy, drafts). Each call sends a **10K-token static prefix** (system prompt and tool definitions), about **6K tokens of conversation and tool results**, and produces about **800 output tokens** including thinking.
+An internal support copilot on Claude Opus 5.5 handles **20,000 conversations a day, 5 model calls each** (look up the customer, check orders, read policy, draft). Each call sends a **10K-token static prefix** (system prompt and tool definitions) plus about **6K tokens of conversation and tool results**, and produces about **800 output tokens** including thinking.
 
 | Per call | Without caching | With caching |
 |---|---|---|
@@ -63,13 +63,11 @@ An internal support copilot on Claude Opus 5.5 handles **20,000 conversations a 
 | Per conversation (× 5) | $0.40 | $0.13 |
 | **Per day (× 20,000)** | **$8,000** | **$2,640** |
 
-Three lessons from the arithmetic:
+1. **Caching is the biggest single lever**, cutting the bill by two thirds. At this volume the shared prefix stays warm, so nearly every call reads it at 5% of the input price.
+2. **Then output dominates** ($0.016 of $0.026 per call), so effort, output shape and fewer calls come next.
+3. **Change the model last.** A cheaper tier before caching would have saved less and risked quality.
 
-1. **Caching is the biggest single lever** for anything with a stable prefix or a multi-turn loop: here it cuts the bill by two thirds. With 20,000 conversations a day, the shared prefix stays warm, so nearly every call reads it at 5% of the input price.
-2. **After caching, output dominates**: $0.016 of $0.026 per call. The next levers target output tokens: effort, output shape, and fewer calls.
-3. **The model is the last thing to touch**, not the first. Switching to a cheaper tier before caching would have saved less and risked quality.
-
-Sanity-check any estimate against the real bill. Single-turn estimates routinely miss how history grows in multi-turn conversations.
+Check estimates against the real bill: single-turn estimates routinely miss history growth in multi-turn conversations.
 
 ## The levers, in order
 
@@ -89,48 +87,48 @@ flowchart TD
 
 ### Free wins
 
-**1. Prompt caching.** Static content first (tools, then system prompt, then stable context), volatile content last, a breakpoint at the end of the static part, and automatic caching for the growing conversation tail. A cache read skips reprocessing the prefix, so it cuts **TTFT** as well as cost; on a long prefix that's often the more visible benefit. Verify from `usage`, not from code review: on a warm loop, `cache_read_input_tokens` should dominate. The usual silent breakers are a timestamp in the system prompt, unsorted JSON in tool definitions, per-user data above the breakpoint, changing tool sets, and switching models or top-level effort mid-conversation. *Prompt caching, modular prompts & Skills* covers the mechanics; here the point is that this lever comes first and stays on.
+**1. Prompt caching.** Order content static to volatile (tools, system prompt, stable context, then the rest), with a breakpoint after the static part and automatic caching for the growing tail. Reads skip reprocessing the prefix, so they cut **TTFT** as well as cost (on a long prefix, often the more visible gain). Verify in `usage`, not by reading code: on a warm loop, `cache_read_input_tokens` should dominate. Silent breakers: a timestamp in the system prompt, unsorted JSON in tool definitions, per-user data above the breakpoint, changing tool sets, and switching models or top-level effort mid-conversation. *Prompt caching, modular prompts & Skills* has the mechanics.
 
-**2. Trim input.** Send what the task needs; let the model fetch the rest.
+**2. Trim input.** Send what the task needs and let the model fetch the rest.
 
-- **Tool results**: filter at the source. A tool that returns 50KB of JSON when the model needs three fields costs tokens on every later call of the loop, because results accumulate in history.
-- **Tool definitions**: if schemas run past roughly 10K tokens (MCP servers get there fast), tool search with `defer_loading` loads definitions only when needed. Below that, the search step is overhead.
-- **Reference documents**: a manual pasted into every request can move behind a tool or a Skill, unless most calls need most of it, in which case it's cheaper to leave it in the cached prefix.
-- **Images**: they're tokenized by pixel area, so downscale to the resolution the task needs.
-- **Prompt text**: prompts written for older models often over-instruct newer ones, which then do more work than needed. Audit for redundant emphasis and restated tool documentation.
+- **Tool results**: filter at the source. 50KB of JSON when the model needs three fields is paid for again on every later call, because results stay in history.
+- **Tool definitions**: above roughly 10K tokens (MCP servers get there fast), tool search with `defer_loading` loads them on demand. Below that, the search step is overhead.
+- **Reference documents**: move a manual behind a tool or a Skill, unless most calls need most of it. Then leave it in the cached prefix.
+- **Images**: they're tokenized by pixel area, so downscale to what the task needs.
+- **Prompt text**: prompts written for older models over-instruct newer ones into extra work. Cut redundant emphasis and restated tool docs.
 
-A smaller prompt isn't automatically a cheaper *task*: the model may spend extra turns fetching what it used to read inline. Validate on the eval.
+A smaller prompt isn't automatically a cheaper *task* if the model spends turns fetching what it used to read inline. Check on the eval.
 
-**3. Shape output.** Output tokens cost five times input on current models and are generated one at a time, so they dominate both cost and time to finish once caching is on.
+**3. Shape output.** Output costs five times input on current models and is generated token by token, so once caching is on it dominates both cost and time to finish.
 
-- **Specify the output shape**, ideally with an example. Put what the user acts on first.
-- **Use structured outputs** where a free-text answer would come with a preamble.
-- **No commentary between tool calls** when nobody reads it (test this: commentary sometimes helps long tasks stay on track).
-- **`max_tokens` is a backstop, not a tuning knob.** The model never sees it. Hitting it cuts the answer off, and a cut-off answer is a failed attempt you still pay for. Set it generously and shorten output through the prompt and effort instead.
+- **Specify the output shape**, ideally with an example, putting what the user acts on first.
+- **Use structured outputs** where free text would come with a preamble.
+- **Drop commentary between tool calls** that nobody reads. Test it: commentary sometimes keeps long tasks on track.
+- **`max_tokens` is a backstop, not a tuning knob.** The model never sees it. Hitting it truncates the answer, a failed attempt you still pay for. Set it generously and shorten output through the prompt and effort.
 
-**4. Batch what nobody is waiting for.** The Message Batches API takes **50% off every token**, and the discount stacks with cache pricing. Results arrive asynchronously within 24 hours, with no latency SLA. Ideal for nightly scoring, eval runs, backfills and bulk classification. Batch requests are single-shot (no mid-batch tool loop), fast mode isn't available with batches, and Managed Agents sessions have no batch mode.
+**4. Batch what nobody is waiting for.** The Message Batches API takes **50% off every token**, stacking with cache pricing, and returns results asynchronously within 24 hours, with no latency SLA. Use it for nightly scoring, eval runs, backfills and bulk classification. Batch requests are single-shot (no mid-batch tool loop), and neither fast mode nor Managed Agents sessions work with batches.
 
 ### Trade-offs
 
-From here on, every lever changes what the model can do. Sweep each on the eval, one at a time.
+These levers change what the model can do. Sweep each on the eval, one at a time.
 
-**5. Effort before model.** `output_config.effort` (low → max) scales how much the model thinks and how many tool calls it makes, without changing the model. Anthropic's published runs found research and knowledge work nearly flat across effort levels (lower effort gave up little accuracy for a large saving) while long-horizon coding showed a real trade-off. Your workload's curve is the only one that counts. Defaults differ by model (Opus 5.5 defaults to medium, Sonnet 5.5 to high), so set effort explicitly and re-sweep after a model change. Where turns differ in difficulty, a per-message effort setting raises effort only where needed without breaking the cached prefix. A related pattern: run everything at low effort and re-run only the failures at higher effort, when you have a cheap failure signal (tests, a validator).
+**5. Effort before model.** `output_config.effort` (low → max) scales thinking and tool calls on the same model. In Anthropic's published runs, research and knowledge work stayed nearly flat across levels (little accuracy lost for a large saving), while long-horizon coding showed a real trade-off. Only your workload's curve counts. Defaults differ (Opus 5.5 medium, Sonnet 5.5 high), so set effort explicitly and re-sweep after a model change. Per-message effort raises it only on the turns that need it, without breaking the cached prefix. With a cheap failure signal (tests, a validator), run everything at low effort and re-run only the failures higher.
 
-**6. Fewer calls per task.** In an agent, each call pays its own TTFT and re-reads the context. Prefetch what the application already knows (run the predictable first lookups before the first model call). Let tools return more per call (accept several IDs, bigger pages). Move deterministic steps (format conversion, arithmetic, a lookup by key) into code. **Programmatic tool calling** lets the model write one script that makes a chain of tool calls, so intermediate results never enter its context; Anthropic's docs report 24% fewer input tokens on agentic search benchmarks with a higher score.
+**6. Fewer calls per task.** Each agent call pays its own TTFT and re-reads the context. Prefetch: run the predictable first lookups before the first model call. Let tools return more per call (several IDs, bigger pages). Move deterministic steps (format conversion, arithmetic, a lookup by key) into code. With **programmatic tool calling**, the model writes one script that chains tool calls, so intermediate results never enter its context. Anthropic's docs report 24% fewer input tokens on agentic search benchmarks, with a higher score.
 
-**7. Model tier and routing.** Price candidates in **cost per completed task on your traffic**, including a larger model at lower effort: per-token price lists don't predict the ranking, because a stronger model can finish in fewer turns. Compare on the hardest tenth of the workload, where the cheap model's failures and retries live. Route **per traffic class or per conversation**, never mid-conversation: caches are per model, so a switch starts the cache over, and for many model pairs the earlier model's thinking can't be carried across.
+**7. Model tier and routing.** Compare candidates, including a larger model at lower effort, on **cost per completed task on your traffic**. Per-token prices don't predict the ranking: a stronger model can finish in fewer turns. Compare on the hardest tenth of the workload, where the cheap model's failures and retries live. Route **per traffic class or per conversation**, never mid-conversation: caches are per model, so a switch restarts the cache, and for many model pairs the earlier model's thinking can't carry across.
 
 <Callout type="warn" title="Before you build a cascade">
-Cheap-model-first cascades (try Haiku, escalate to Opus on low confidence) look attractive on paper. In practice: the escalation decision needs a reliable signal, which the cheap model often lacks; escalated requests pay for both attempts and start with a cold cache on the second model; and the added latency lands exactly on the hard cases. Anthropic's measurements found that an advisor setup (a cheap executor consulting a frontier model) landed roughly on the executor's own effort curve, and that orchestrator-worker splits paid off only when there was bulk, parallelizable work to hand off. **Try the strongest model at lower effort first**, then consider separate routes by traffic class (a dedicated classification endpoint on Haiku 5.5, say), validated on the eval.
+Cheap-first cascades (try Haiku, escalate to Opus on low confidence) rarely pay off. The cheap model often lacks a reliable escalation signal. Escalations pay for both attempts and start cold on the second model's cache. The added latency lands on the hard cases. Anthropic found an advisor setup (a cheap executor consulting a frontier model) landed roughly on the executor's own effort curve, and orchestrator-worker splits paid off only with bulk, parallelizable work. **Try the strongest model at lower effort first**, then separate routes per traffic class (say, classification on Haiku 5.5), validated on the eval.
 </Callout>
 
-**8. Thinking.** On models that can disable thinking, turning it off is the steepest capability trade. Opus 5.5 and Fable 5.2 can't disable it, so effort is the main control over thinking spend there. Watch output tokens either way: some models move reasoning into the visible reply.
+**8. Thinking.** Where a model can disable thinking, that's the steepest capability trade. Opus 5.5 and Fable 5.2 can't, so effort is the main control over their thinking spend. Watch output tokens either way: some models move reasoning into the visible reply.
 
-**9. Budgets that cap the damage.** Task budgets (beta) give the model an advisory token budget it can see and pace itself against. A Managed Agents session budget is a hard dollar stop. A workspace spend limit is the final backstop. These bound runaway costs rather than lowering typical ones.
+**9. Budgets that cap the damage.** These bound runaway costs, not typical ones. Task budgets (beta) are advisory: the model sees its remaining tokens and paces itself. A Managed Agents session budget is a hard dollar stop. A workspace spend limit is the final backstop.
 
 ### Latency-specific levers
 
-Some levers change time without changing cost, or buy time with money:
+These change time without changing cost, or buy time with money:
 
 | Lever | What it moves | Cost effect | Watch out |
 |---|---|---|---|
@@ -142,49 +140,49 @@ Some levers change time without changing cost, or buy time with money:
 | **Hedged requests** | The slow tail caused by sampling variance or stalls | A second attempt for each task that reaches the deadline | Only for operations safe to run twice |
 
 <ExamTip>
-Latency questions often hide which wait matters. "Users stare at a blank panel for 12 seconds before a long answer appears" → **streaming** (and maybe the thinking display), because the problem is perceived latency. "TTFT is high on every request, and each request carries a large static system prompt" → **prompt caching**. "A nightly job over 50,000 records" → **Batches**, not fast mode or parallel streaming. "p99 breaches the SLA, p50 is fine" → find out **why the slow tasks are slow** before choosing a lever.
+Trigger: a latency complaint that hides which wait matters. Right move: "users stare at a blank panel for 12 seconds before a long answer appears" → **streaming** (maybe with the thinking display), since the problem is perceived latency. "TTFT is high on every request, each with a large static system prompt" → **prompt caching**. "A nightly job over 50,000 records" → **Batches**. "p99 breaches the SLA, p50 is fine" → find **why the slow tasks are slow** before choosing a lever. Distractors: fast mode or parallel streaming for the nightly job.
 </ExamTip>
 
 ## Latency anatomy of an agent
 
-Apply the time equation to the copilot above, with illustrative numbers from a latency log: 5 calls × 1.5 s TTFT, 4,000 output tokens at 100 tokens per second, and 1 second of tool time per call:
+For the copilot above, with illustrative numbers from a latency log (5 calls × 1.5 s TTFT, 4,000 output tokens at 100 tokens per second, 1 second of tool time per call):
 
 > 5 × 1.5 s + 4,000 ÷ 100 + 5 × 1 s = 7.5 + 40 + 5 ≈ **52 s**
 
-Output generation dominates, so the levers that matter are fewer output tokens (effort, output shape), faster output (fast mode, a faster model), and fewer calls. Caching would trim the 7.5 seconds of TTFT; it wouldn't touch the 40.
+Output dominates, so the levers are fewer output tokens (effort, output shape), faster output (fast mode, a faster model) and fewer calls. Caching would trim the 7.5 seconds of TTFT, not the 40.
 
-For many agents the picture is different: lots of short calls and slow tools. Then **calls × TTFT** and **time outside the model** dominate, and the levers are fewer round trips (prefetching, programmatic tool calling, batching lookups) and concurrency (parallel tool execution, subagents). The equation tells you which term to attack; a fitted line of call duration against output tokens across your logs gives you the intercept (fixed time per call) and the slope (seconds per output token) for your actual workload.
+Agents with many short calls and slow tools are dominated by **calls × TTFT** and **time outside the model** instead. Their levers are fewer round trips (prefetching, programmatic tool calling, batched lookups) and concurrency (parallel tool execution, subagents). For your workload's own terms, fit call duration against output tokens across your logs: the intercept is the fixed time per call, the slope the seconds per output token.
 
 ### Percentiles need different levers
 
 - **p50 (the typical wait)** is usually round trips and tokens on an ordinary task: fewer calls, less output, lower effort.
-- **p90/p99 (the tail)** has one of three causes. **Long work**: the slow tasks are simply heavier, so shorten every task or bound the longest. **Sampling variance**: the same task is fast one time and slow the next, so a hedged request helps. **Stalls outside generation**: a cold cache after a quiet period, a compaction turn, a 429 retry, a slow tool. Attack the stall directly: pre-warm, move compaction off the path, add tool timeouts, keep rate-limit headroom.
+- **p90/p99 (the tail)** has three causes. **Long work** (the slow tasks are heavier): shorten every task or bound the longest. **Sampling variance** (the same task is fast one time, slow the next): send a hedged request. **Stalls outside generation** (a cold cache after a quiet period, a compaction turn, a 429 retry, a slow tool): pre-warm, move compaction off the path, add tool timeouts, keep rate-limit headroom.
 
-A percentile needs data: roughly ten tasks beyond it, so about 100 tasks for p90 and 1,000 for p99. A p99 from an eval of 50 cases is noise. *Production reliability patterns* covers the accuracy-latency trade-off table and how to justify a configuration choice.
+A percentile needs about ten tasks beyond it: roughly 100 tasks for p90 and 1,000 for p99. A p99 from a 50-case eval is noise. *Production reliability patterns* covers the accuracy-latency trade-off table and how to justify a configuration.
 
 ## Validating changes honestly
 
-Every lever, free wins included, needs evidence that quality held and cost or time fell. The discipline:
+Every lever, free wins included, needs evidence that quality held and cost or time fell:
 
-- **One lever per change**, so effects can be attributed and reverted.
-- **Read quality and cost together.** A lever that saves money and costs accuracy isn't an optimization. Revert it and record why.
-- **Warm the cache before measuring.** A caching change measured cold looks like a regression, because the first request pays the 1.25× write.
-- **Compare in the same run.** Service speed drifts by the hour. Interleave the old and new configurations on the same tasks from the same client, and never compare against last week's numbers. Keep retries out of latency comparisons.
-- **Repeat until the decision clears the noise.** For a production cutover, Anthropic's guidance is around fifty cases and at least five trials per configuration. A smaller eval is fine for per-lever decisions when trials are repeated.
-- **Plot score against cost per task and take the Pareto frontier.** The decision is the cheapest configuration that clears the quality floor and the latency SLO. Write it down, with the trigger for revisiting it.
+- **Change one lever at a time**, so you can attribute and revert effects.
+- **Read quality and cost together.** If a lever saves money but costs accuracy, revert it and record why.
+- **Warm the cache first.** Measured cold, a caching change looks like a regression: the first request pays the 1.25× write.
+- **Compare within one run.** Service speed drifts by the hour, so interleave old and new configurations on the same tasks from the same client. Never compare against last week, and keep retries out of latency numbers.
+- **Repeat until the decision clears the noise.** For a production cutover, Anthropic suggests about fifty cases and at least five trials per configuration. Per-lever decisions can use a smaller eval with repeated trials.
+- **Pick from the Pareto frontier of score against cost per task**: the cheapest configuration that clears the quality floor and the latency SLO. Record it, with the trigger for revisiting.
 
 <ExamTip>
-"After enabling a new feature, the monthly bill jumped 60% while traffic was flat." First checks: **the cache hit rate** (did the feature add something dynamic to the prefix, reorder tools, or switch models mid-conversation?) and **output and thinking tokens** (did the feature raise effort or add a reasoning step?). Distractors: move to a cheaper model immediately, cut `max_tokens` (truncates answers, saves little), or move everything to Batches (breaks the interactive path).
+Trigger: "after enabling a new feature, the monthly bill jumped 60% while traffic was flat". Right move: check **the cache hit rate** (did the feature put something dynamic in the prefix, reorder tools, or switch models mid-conversation?) and **output and thinking tokens** (did it raise effort or add a reasoning step?). Distractors: "move to a cheaper model immediately", "cut `max_tokens`" (truncates answers, saves little), "move everything to Batches" (breaks the interactive path).
 </ExamTip>
 
 <KeyTakeaways>
-- Optimize cost and time **per completed task**, per traffic class. Log the four `usage` meters, model, route and timing for every call.
-- Order matters: caching → trim input → shape output → batch what nobody waits for → effort → fewer calls → model tier. Free wins first and permanently; trade-offs one at a time against the eval.
-- Cache reads cost 0.05× input on Opus 5.5 and Sonnet 5.5 (0.025× on Fable 5.2, 0.1× on Haiku 5.5); writes cost 1.25× (5-minute) or 2× (1-hour). Batches take 50% off everything, stacking with cache pricing.
-- After caching, output tokens usually dominate both cost and time. Effort and output shape are the next levers; `max_tokens` is a backstop, not a lever.
-- Sweep effort before switching models. Route per conversation or traffic class, never mid-conversation; try the strongest model at lower effort before building a cascade.
-- task time ≈ calls × TTFT + output ÷ speed + outside time. Streaming fixes perceived latency; parallel tool execution and fewer round trips fix agent latency; fast mode buys speed with dollars.
-- p50 and p99 respond to different levers. Find out why the slow tasks are slow first.
+- Optimize **per completed task**, per traffic class. Log the four `usage` meters, model, route and timing for every call.
+- Order: caching → trim input → shape output → batch → effort → fewer calls → model tier. Free wins stay on; trade-offs go through the eval one at a time.
+- Cache reads cost 0.05× input on Opus 5.5 and Sonnet 5.5, 0.025× on Fable 5.2, 0.1× on Haiku 5.5. Writes cost 1.25× (5-minute) or 2× (1-hour). Batches take 50% off everything, stacking.
+- After caching, output dominates cost and time. Effort and output shape come next. `max_tokens` is only a backstop.
+- Sweep effort before switching models. Never route mid-conversation. Try the strongest model at lower effort before a cascade.
+- Streaming fixes perceived latency, parallel tools and fewer round trips fix agent latency, fast mode buys speed with dollars.
+- p50 and p99 need different levers. First find out why the slow tasks are slow.
 </KeyTakeaways>
 
 <QuizSet>

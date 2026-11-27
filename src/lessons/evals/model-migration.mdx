@@ -1,14 +1,14 @@
-The model under your system will change, whether you choose to change it or not. A newer version ships at a lower price and someone asks why you haven't moved. A deprecation notice arrives with a retirement date. A cloud route retires a model on a different schedule from the one you planned around. Each time, the same prompts, tools and eval suite meet a model that behaves differently, sometimes better, sometimes worse, and often just *differently* in ways your eval wasn't built to tell apart.
+The model under your system will change whether you choose it or not. A cheaper version ships and someone asks why you haven't moved, a deprecation notice arrives with a retirement date, or a cloud route retires the model on its own schedule. Each time, your prompts, tools and eval suite meet a model that behaves better, worse, or just *differently*, in ways your eval may not tell apart.
 
-*Models, thinking & platforms* introduced the lifecycle and the basic migration steps, and *PoC to production and beyond* put deprecations on the operational calendar. This lesson is about the judgment in between: reading a regression report, telling a real regression from drift that invalidates your baseline and from noise, and choosing between the four responses the v1.1 exam names: **pin, re-tune prompts, re-baseline evaluations, or defer**.
+*Models, thinking & platforms* covered the lifecycle and basic migration steps, and *PoC to production and beyond* put deprecations on the calendar. This lesson covers the judgment in between: separating regression from drift and noise in a report, and choosing among the v1.1 exam's four responses: **pin, re-tune prompts, re-baseline evaluations, or defer**.
 
 <Callout type="mental">
-**A migration is an eval-gated release with a deadline.** Every difference between the old and new model's results is one of three things: a **regression** (the new model is worse at the task), **behavioral drift** (the outputs changed legitimately, and your references or grader haven't caught up), or **noise** (run-to-run variance). The type of difference and the time left before retirement decide the response. Fix the measurement before you trust it, and fix the system before you ship.
+**A migration is an eval-gated release with a deadline.** Every difference between the old and new model's results is a **regression** (the new model is worse at the task), **behavioral drift** (outputs changed legitimately, and your references or grader haven't caught up) or **noise** (run-to-run variance). The kind of difference and the time left before retirement decide the response. Fix the measurement before you trust it, and fix the system before you ship.
 </Callout>
 
 ## Deprecation timelines
 
-Anthropic's lifecycle has four states: **active**, **legacy** (no longer updated), **deprecated** (still served, with a replacement and a retirement date) and **retired** (requests fail; on the Claude API a retired model ID returns a 404). Publicly released models get **at least 60 days' notice** before retirement, and deprecated models are likely to be less reliable than active ones, so the last week isn't a safe time to move.
+Anthropic's lifecycle has four states: **active**, **legacy** (no longer updated), **deprecated** (still served, with a replacement and a retirement date) and **retired** (requests fail; on the Claude API a retired model ID returns a 404). Publicly released models get **at least 60 days' notice** before retirement. Deprecated models are likely less reliable than active ones, so don't wait for the last week.
 
 The dates depend on the route:
 
@@ -18,15 +18,15 @@ The dates depend on the route:
 | Amazon Bedrock | AWS's own schedule |
 | Vertex AI (Google managed) | Google's own schedule |
 
-A system that serves one model through two routes can face two deadlines. Plan to the earlier one, or document why one route will run longer.
+One model served through two routes can face two deadlines. Plan to the earlier one, or document why one route will run longer.
 
-Active models also carry a published **"not sooner than"** retirement date in the model status table (Opus 5.5 lists not sooner than September 2027). Put it in the risk register on launch day. It's the date you plan a migration around before any notice arrives.
+Active models also carry a **"not sooner than"** retirement date in the model status table (Opus 5.5: not sooner than September 2027). Put it in the risk register on launch day: it's the date to plan around before any notice arrives.
 
-As a live example, `claude-sonnet-4-5-20250929` was deprecated on 30 September 2026 and retires on 30 November 2026, with `claude-sonnet-5-5` as the replacement.
+A live example: `claude-sonnet-4-5-20250929` was deprecated on 30 September 2026 and retires on 30 November 2026, replaced by `claude-sonnet-5-5`.
 
 ### Find every caller first
 
-The first job when a notice lands is an inventory, and it's rarely as easy as a grep for the model ID. The examples in this lesson assume a hypothetical deprecation of Claude Opus 5 in 2027. The differences between Opus 5 and Opus 5.5 they describe are real.
+When a notice lands, inventory first: a grep for the model ID rarely finds everything. (The examples assume a hypothetical 2027 deprecation of Claude Opus 5. The Opus 5 → Opus 5.5 differences they describe are real.)
 
 ```text title="deprecation notice → inventory (illustrative)"
 Notice:   claude-opus-5 deprecated 2027-03-01, retires 2027-05-03 (Anthropic routes)
@@ -40,11 +40,11 @@ Inventory (usage export by API key and model, last 30 days)
   Bedrock acct 7731…            anthropic.claude-opus-5  (AWS schedule: check)
 ```
 
-The places models hide:
+Where models hide:
 
-- **Usage export.** The Console's usage export, broken down by API key and model, finds every workload still calling the model, including ones nobody remembers.
-- **Route-specific IDs.** Bedrock prefixes IDs with `anthropic.`. On Foundry the `model` parameter is a **deployment name**, which can be anything ("review-v2"), so a search for the model ID misses it.
-- **Secondary roles.** LLM judges, routing classifiers, fallback models, batch backfills, and Claude Code's `availableModels` settings. The judge is the one most often forgotten, and it has its own section below.
+- **Usage export.** The Console's usage export, by API key and model, finds every workload still calling the model, including forgotten ones.
+- **Route-specific IDs.** Bedrock prefixes IDs with `anthropic.`. On Foundry the `model` parameter is a **deployment name**, which can be anything ("review-v2"), so searching for the model ID misses it.
+- **Secondary roles.** LLM judges, routing classifiers, fallback models, batch backfills, and Claude Code's `availableModels` settings. The judge is the most often forgotten (see its section below).
 
 ### Plan backward from the date
 
@@ -56,11 +56,11 @@ The places models hide:
 | 1–2 | Full rollout; old ID kept deployable for rollback until retirement |
 | 0 | Retired: requests fail. Nothing should still be pointing at it |
 
-With the 60-day minimum, that schedule has little slack. That's why the better habit is to evaluate each new model when it ships and migrate on your schedule, not the deprecation's.
+With only 60 days guaranteed, this schedule has little slack. Better to evaluate each new model when it ships and migrate on your own schedule.
 
 ## What changes when the model changes
 
-"Same prompts, new model" changes more than quality. A real example: moving from Claude Opus 5 to Claude Opus 5.5, which is cheaper ($4 / $20 against $5 / $25 per million tokens) with the same context window and tokenizer.
+"Same prompts, new model" changes more than quality. Take Claude Opus 5 → Claude Opus 5.5, which is cheaper ($4 / $20 against $5 / $25 per million tokens) with the same context window and tokenizer:
 
 | Kind of change | Opus 5 → Opus 5.5 | How it shows up |
 |---|---|---|
@@ -71,11 +71,11 @@ With the 60-day minimum, that schedule has little slack. That's why the better h
 | **Behavior** | Newer models follow instructions more literally | Prompts that shouted at older models ("CRITICAL: ALWAYS…") over-trigger |
 | **Operations** | Prompt caches are per model; rate limits can differ by model | A cold cache at cutover, so a cost and latency spike; 429s if limits are lower |
 
-Tokenizer changes belong on the list for older starting points: models from Claude 4.7 on produce about 30% more tokens for the same text than earlier tokenizers, which moves cost estimates and `max_tokens` headroom.
+From older starting points, add the tokenizer: models from Claude 4.7 on produce about 30% more tokens for the same text than earlier tokenizers, which moves cost estimates and `max_tokens` headroom.
 
 ## Reading a regression report
 
-Here's the report a contract-review team gets after running its suite on both models, three trials per case:
+A contract-review team runs its suite on both models, three trials per case:
 
 ```text title="eval run 2027-03-09: claude-opus-5 (effort high) vs claude-opus-5-5 (effort medium)"
 slice                    n    metric                   base    cand    delta   95% CI
@@ -89,13 +89,13 @@ refusals (all)         1310   stop_reason=refusal      0.000   0.006   +0.006
 p95 latency (s)        1310                            38.0    24.5
 ```
 
-Three different things are in that table.
+The table holds all three kinds of difference.
 
-**Noise.** `clause_extraction` moved by 0.003 with an interval of ±0.011. That's no difference. It doesn't need a response; it needs to be called what it is.
+**Noise.** `clause_extraction` moved 0.003 with an interval of ±0.011. That's no difference. It needs naming, not a response.
 
-**Behavioral drift.** `risk_summary` lost 0.125 on ROUGE-L, but groundedness held, and the summaries are 35% shorter. ROUGE-L measures overlap with a reference written from the old model's style. A shorter, equally grounded summary scores lower by construction. Before calling that a regression, have reviewers grade a sample of the low-ROUGE outputs. If they're as good or better, the metric is measuring the old model's habits, and the **baseline** has to move, not the model.
+**Behavioral drift.** `risk_summary` lost 0.125 on ROUGE-L, but groundedness held and the summaries are 35% shorter. ROUGE-L measures overlap with references written in the old model's style, so a shorter, equally grounded summary scores lower by construction. Before calling it a regression, have reviewers grade a sample of the low-ROUGE outputs. If they're as good or better, move the **baseline**, not the model.
 
-**Regression.** `handwritten_annex` lost 6.6 points with an interval of ±4.1 on 60 cases, and the drop is outside the interval. Effort also fell from `high` to `medium`, because the team let the default change. That's the first thing to test: sweep effort on this slice before concluding the new model is weaker at handwriting. The refusals are a smaller regression of a different kind: 0.6% of requests now stop with a refusal, so read those transcripts and check the category.
+**Regression.** `handwritten_annex` lost 6.6 points with an interval of ±4.1 on 60 cases, outside the interval. But effort also fell from `high` to `medium` because the team let the default change. Sweep effort on this slice before concluding the new model is weaker at handwriting. The refusals are a smaller regression of another kind: 0.6% of requests now refuse, so read those transcripts and check the category.
 
 | Signal in the report | Likely category | What to check |
 |---|---|---|
@@ -107,7 +107,7 @@ Three different things are in that table.
 | Cost or latency moves with no quality change | Defaults or tokenizer | Explicit effort, token counts on real inputs |
 
 <Deep title="How many trials per case do you need?">
-Two sources of variance sit under every delta: which cases you sampled, and run-to-run variation on the same case. Run the **same cases** on both configurations and compare **per case** (a paired comparison), which removes most of the first source. For the second, run each case several times. Three trials is a common floor for a migration decision, and the spread between identical runs is your noise floor. If a 2-point change matters to the business and identical runs move by 3 points, the suite can't see the change you care about until you add cases or trials. *A/B tests & iterative improvement* covers sample sizes in depth. For a binary pass rate near 0.9 on 200 cases, the standard error is about 0.021, so a 95% interval is roughly ±4 points before trials are averaged in. That's why small slices like the 60-case annex set produce wide intervals.
+Every delta carries two kinds of variance: which cases you sampled, and run-to-run variation per case. A **paired** comparison (the **same cases** on both configurations, compared **per case**) removes most of the first. For the second, run each case several times. Three trials is a common floor for a migration decision. The spread between identical runs is your noise floor. If a 2-point change matters to the business and identical runs move by 3 points, the suite can't see it until you add cases or trials (sample sizes are in *A/B tests & iterative improvement*). For a binary pass rate near 0.9 on 200 cases, the standard error is about 0.021, so a 95% interval is roughly ±4 points before trials are averaged in. That's why small slices like the 60-case annex set have wide intervals.
 </Deep>
 
 ## The four responses
@@ -119,9 +119,9 @@ Two sources of variance sit under every delta: which cases you sampled, and run-
 | **Re-baseline evaluations** | Refresh references, length or format checks and judge thresholds, re-calibrate the judge against human labels, record new cost and latency baselines | The new model legitimately changed outputs, shown by human review | A way to make a regression disappear. Re-baselining needs evidence that the new outputs are correct |
 | **Defer** | Stay on the current model inside the retirement window, with a dated plan and an owner | The blocker is external (the model isn't yet on your route or region, a needed feature is missing) or a fix is in progress, and time remains | Ignoring the notice. Defer has an end date |
 
-The responses combine. A typical real migration re-tunes one slice, re-baselines another, and stays pinned to the old model in production until both are done.
+The responses combine. A typical migration re-tunes one slice, re-baselines another, and keeps production pinned to the old model until both are done.
 
-Choosing, by time left and by what the report shows:
+Choosing by time left and by what the report shows:
 
 | What the report shows | More than ~8 weeks | 3–8 weeks | Under 3 weeks |
 |---|---|---|---|
@@ -132,12 +132,12 @@ Choosing, by time left and by what the report shows:
 | External blocker | Defer with a date | Defer, with a fallback plan if the blocker persists | Execute the fallback plan |
 
 <ExamTip>
-Migration items give you a deprecation timeline plus regression results and ask for the response. The rewarded instinct: **classify the difference before choosing.** A falling similarity score with stable human-graded quality is drift → re-baseline. A slice that regressed after the default effort changed → re-tune (set effort explicitly). An unresolved regression with the date close → migrate with a degraded path for that slice, because pinning past retirement isn't possible. Distractors: "re-baseline so the suite passes" without human review, "defer" with no end date or past the retirement date, "migrate everything now because the new model is better", and "request an extension".
+Trigger: a deprecation timeline plus regression results. Right move: **classify the difference before choosing.** Falling similarity with stable human-graded quality is drift → re-baseline. A slice that regressed after the default effort changed → re-tune (set effort explicitly). An unresolved regression near the date → migrate with a degraded path for that slice, since you can't pin past retirement. Distractors: "re-baseline so the suite passes" without human review, "defer" with no end date or past retirement, "migrate everything now because the new model is better", "request an extension".
 </ExamTip>
 
 ### The contract-review decision
 
-Applied to the report above, with eight weeks left, the team makes one call per slice rather than one call for the model:
+With eight weeks left, the team makes one call per slice, not one call for the model:
 
 ```text title="migration record: contract-review, claude-opus-5 → claude-opus-5-5"
 clause_extraction   no difference (inside noise)        → migrate as is
@@ -153,7 +153,7 @@ production          stays pinned to claude-opus-5 until all four are done (targe
 residual risk       annex accuracy on the new model is measured on 60 cases (CI ±4 pts)
 ```
 
-Three things make this record useful later. Each decision names its **evidence** (the interval, the reviewer sample). The fallback for the slice that might not recover is decided **in advance**, with a threshold. And the residual risk is stated as a measurement with its uncertainty, not as "the new model handles annexes fine". That's the same discipline an ADR needs: say what you know, how well you know it, and what happens if it turns out wrong.
+Three things make this record useful later. Each decision names its **evidence** (the interval, the reviewer sample). The fallback for the slice that might not recover is set **in advance**, with a threshold. And the residual risk is a measurement with its uncertainty, not "the new model handles annexes fine". That's ADR discipline: what you know, how well, and what happens if it's wrong.
 
 ## The migration pipeline
 
@@ -161,15 +161,15 @@ The steps from *Models, thinking & platforms*, with re-baselining made explicit:
 
 <Steps>
   <Step title="Baseline">Run the suite on the current model with trials. Record quality per slice, latency percentiles, cost per task and the noise floor.</Step>
-  <Step title="Port">Fix API breaking changes. Set effort explicitly so a changed default can't move your cost profile silently. Re-check `max_tokens` (thinking counts toward it).</Step>
+  <Step title="Port">Fix API breaking changes. Set effort explicitly so a changed default can't silently move your cost profile. Re-check `max_tokens` (thinking counts toward it).</Step>
   <Step title="Re-tune">Remove old-model workarounds one at a time, re-running the affected slices after each.</Step>
   <Step title="Re-baseline">Where human review shows outputs changed legitimately, refresh references, length and format checks, and judge thresholds. Record what moved and why.</Step>
   <Step title="Compare and decide">Same cases, same harness, paired, with intervals. Ship only if nothing regresses beyond its threshold.</Step>
-  <Step title="Canary">A slice of production traffic. Watch online quality, refusals, cache hit rate, 429s and cost per task.</Step>
-  <Step title="Keep the way back">The old ID stays deployable in config until its retirement date. Rollback is a config change.</Step>
+  <Step title="Canary">Route a slice of production traffic. Watch online quality, refusals, cache hit rate, 429s and cost per task.</Step>
+  <Step title="Keep the way back">The old ID stays deployable in config until its retirement date, so rollback is a config change.</Step>
 </Steps>
 
-Making a model change a config change is what keeps this cheap. Pin per role and per route, set effort explicitly, and treat edits to this file as releases:
+Migrations stay cheap when a model change is a config change. Pin per role and route, set effort explicitly, and treat edits to this file as releases:
 
 ```yaml title="config/models.yaml"
 contract_review:
@@ -199,11 +199,16 @@ def compare(cases, baseline, candidate, run_case, trials=3):
         print(f"{slice_name:22} n={len(d):4}  delta={mean(d):+.3f}  95% CI ±{half_width:.3f}")
 ```
 
-Cutover has operational edges that evals don't show. **Caches are per model**, so the first hour on the new model pays cache writes on every prefix. Ramp traffic rather than switching all at once. **Rate limits can differ by model**, so check the new model's limits before routing full volume to it. On **Foundry**, create a deployment of the new model and switch the deployment name; on **Bedrock**, the ID changes with its prefix. And **fallback chains** are part of the migration: a fallback to an older model runs without the newer model's thinking blocks, and the fallback model needs its own eval run.
+Cutover has operational edges evals don't show:
+
+- **Caches are per model**, so the first hour pays cache writes on every prefix. Ramp traffic instead of switching at once.
+- **Rate limits can differ by model.** Check them before routing full volume.
+- **IDs change per route.** On Foundry, create a deployment of the new model and switch the deployment name. On Bedrock, the ID changes with its prefix.
+- **Fallback chains are part of the migration.** A fallback to an older model runs without the newer model's thinking blocks, and needs its own eval run.
 
 ## The judge is a model too
 
-An LLM judge has a model ID, a deprecation date and a behavior profile. When it changes, your scores move even though the system didn't. That's **judge drift**: scores shift with no change to the system under test, because the grader changed.
+An LLM judge has a model ID, a deprecation date and a behavior profile. When it changes, scores move though the system under test didn't: **judge drift**.
 
 ```text title="weekly online quality, contract-review (judge-graded 'grounded')"
 week   system version     judge model            grounded
@@ -213,26 +218,26 @@ W12    review@2027-02-18  claude-sonnet-5-5      0.912   <- shared eval config u
 W13    review@2027-02-18  claude-sonnet-5-5      0.909
 ```
 
-The system version is constant; the judge changed in W12. Treat any judge change as a migration of the measuring instrument:
+The system is constant; the judge changed in W12. Treat any judge change as a migration of the measuring instrument:
 
-- **Pin the judge's model ID**, and log it with every score, so a shift can be attributed.
-- **Re-calibrate against the human-labeled set** on any judge change, and on a schedule. Agreement well below about 90% on clear-cut cases means the judge prompt needs work before its scores steer decisions.
+- **Pin the judge's model ID** and log it with every score, so a shift can be attributed.
+- **Re-calibrate against the human-labeled set** on any judge change and on a schedule. Well below about 90% agreement on clear-cut cases, fix the judge prompt before its scores steer decisions.
 - **Re-score the baseline outputs with the new judge.** Comparing old-judge baseline scores with new-judge candidate scores mixes two changes.
-- **Don't migrate the judge and the system together.** If both change at once, a delta can't be attributed. Move the judge first, re-baseline with it, then evaluate the system migration.
-- **Watch for self-preference.** If the candidate system model and the judge are the same model, the judge tends to favor its own outputs. Use a different judge, or lean on the human calibration slice for that comparison.
+- **Don't migrate the judge and the system together**, or a delta can't be attributed. Move the judge first, re-baseline with it, then evaluate the system migration.
+- **Watch for self-preference.** A judge favors its own model's outputs. If the candidate is the judge's model, use a different judge or lean on the human calibration slice.
 
 <ExamTip>
-"Judge scores dropped (or jumped) with no system change" → **judge drift**: check whether the judge model or prompt changed, pin it, re-calibrate against human labels, and re-score the baseline with the current judge. Distractors: roll back the system (nothing in it changed), retrain or re-prompt the production model, or trust the new numbers because the newer judge is "smarter".
+Trigger: "judge scores dropped (or jumped) with no system change". Right move: **diagnose judge drift**: check whether the judge model or prompt changed, pin it, re-calibrate against human labels, and re-score the baseline with the current judge. Distractors: "roll back the system" (nothing in it changed), "retrain or re-prompt the production model", "trust the new numbers because the newer judge is smarter".
 </ExamTip>
 
 <KeyTakeaways>
-- Lifecycle: active, legacy, deprecated, retired. At least 60 days' notice on Anthropic routes; Bedrock and Vertex AI set their own dates; Foundry follows the Claude API. Track "not sooner than" dates from launch day.
-- Inventory before planning: the usage export by key and model, route-specific IDs and Foundry deployment names, and secondary roles such as judges, routers and fallbacks.
-- Model changes bring API breaking changes, silent default changes (Opus 5.5's effort default is `medium`), response-shape changes, new refusal categories, behavior shifts, and cold caches at cutover.
-- Classify every difference in a regression report as regression, behavioral drift or noise. Intervals and trials per case separate noise; human review separates drift from regression.
-- Pin while there's no deadline. Re-tune for prompt- or effort-driven regressions. Re-baseline when human review shows outputs legitimately changed. Defer with a date when the blocker is external. Pinning past retirement isn't an option, so a late, unresolved regression gets a degraded path.
-- Keep model IDs and effort in config per role and route, compare paired by slice, canary, and keep the old ID deployable until it retires.
-- A judge change is a migration too. Pin it, re-calibrate it, re-score the baseline, and never change judge and system at once.
+- Lifecycle: active, legacy, deprecated, retired. Anthropic routes (Foundry included) give at least 60 days' notice; Bedrock and Vertex AI set their own dates. Track "not sooner than" dates from launch day.
+- Inventory first: usage export by key and model, route-specific IDs and Foundry deployment names, secondary roles (judges, routers, fallbacks).
+- New models bring breaking API changes, silent defaults (Opus 5.5's effort default is `medium`), new response shapes and refusal categories, behavior shifts and cold caches.
+- Classify each difference as regression, drift or noise. Intervals and trials expose noise; human review separates drift from regression.
+- Pin with no deadline, re-tune tunable regressions, re-baseline human-reviewed drift, defer external blockers with a date. A late, unfixed regression gets a degraded path.
+- Keep model IDs and effort in config per role and route. Compare paired by slice, canary, and keep the old ID deployable until retirement.
+- A judge change is a migration: pin, re-calibrate, re-score the baseline, and never change judge and system together.
 </KeyTakeaways>
 
 <QuizSet>
