@@ -1,16 +1,12 @@
-Every Claude system answers two questions before it answers any others. **Where does inference run**, and through whose contracts, identity and billing does the traffic flow? That's the *deployment surface*: the Claude API, Claude Platform on AWS, Amazon Bedrock, Claude on Google Cloud, Vertex AI or Microsoft Foundry. And **what runs the agent loop**, and where do its state and tools live? That's the *runtime*: your own Messages API loop, the Agent SDK you host, headless Claude Code, or Managed Agents.
+Every Claude system answers two questions first. **Where does inference run**, and through whose contracts, identity and billing? That's the *deployment surface*: the Claude API, Claude Platform on AWS, Amazon Bedrock, Claude on Google Cloud, Vertex AI or Microsoft Foundry. And **what runs the agent loop**, and where do its state and tools live? That's the *runtime*: your own Messages API loop, the Agent SDK you host, headless Claude Code, or Managed Agents.
 
-Teams usually answer both by habit. Then a security review finds that session transcripts sit on Anthropic's servers when the contract says they must stay in the customer's tenant, or procurement signs for a cloud route on which the hosted runtime the design assumed doesn't exist. The v1.1 exam turns this into a named skill: pick a surface and a runtime from residency, compliance, model availability and operational ownership, and justify the trade-offs in latency, features, hosting, session state, sandboxing and data custody.
-
-This lesson pulls together material spread across *Models, thinking & platforms*, *Agent harnesses: loop to managed* and *Compliance & data governance*, and adds what they don't cover: Microsoft Foundry's hosting options, headless Claude Code as a production runtime, and the compatibility between the two choices.
+Teams usually answer both by habit, until a security review finds session transcripts on Anthropic's servers that the contract says belong in the customer's tenant, or procurement signs for a cloud route that lacks the hosted runtime the design assumed. The v1.1 exam makes this a named skill: pick a surface and a runtime from residency, compliance, model availability and operational ownership, and justify the trade-offs in latency, features, hosting, session state, sandboxing and data custody.
 
 <Callout type="mental">
-**Find the constraint you can't trade. It picks the surface. The surface limits the runtimes. Then write down what you gave up.** A surface decides who processes the data and which features exist. A runtime decides who operates the loop and where its state lives. Most wrong answers either optimize a soft preference ("newest features", "Anthropic hosts it") over a hard constraint, or assume every runtime exists on every surface.
+**The constraint you can't trade picks the surface. The surface limits the runtimes. Then write down what you gave up.** Most wrong answers put a soft preference ("newest features", "Anthropic hosts it") above a hard constraint, or assume every runtime exists on every surface.
 </Callout>
 
 ## Two decisions, not one
-
-The two choices are related but answer different questions.
 
 | | Surface decides | Runtime decides |
 |---|---|---|
@@ -19,19 +15,17 @@ The two choices are related but answer different questions.
 | **Capabilities** | Which models and API features exist, and when they arrive | Built-in tools, permissions, hooks, sessions, scheduling |
 | **Operations** | Rate limits, regional endpoints, retirement schedule | Who patches, scales, sandboxes and restarts the loop |
 
-A decision on one axis doesn't settle the other. "We'll use Bedrock" says nothing about whether the loop is a 40-line Tool Runner in a Lambda or an Agent SDK fleet on EKS. "We'll use Managed Agents" quietly decides the surface, because Managed Agents exists on only some of them.
+"We'll use Bedrock" says nothing about whether the loop is a 40-line Tool Runner in a Lambda or an Agent SDK fleet on EKS. But "We'll use Managed Agents" quietly decides the surface, because Managed Agents exists on only some of them.
 
 ## The method: constraint first
 
 <Steps>
-  <Step title="List the constraints and label each hard or soft">Hard: it can't be traded without a contract, a regulator or an executive changing their mind. Soft: someone would like it. "Inputs stay inside our AWS boundary" is hard. "We want new Claude features immediately" is usually soft.</Step>
-  <Step title="Find the binding constraint">It's the hard constraint that removes the most options. Residency, a compliance arrangement (BAA, ZDR, FedRAMP), mandatory cloud IAM and billing, and required model availability are the usual candidates.</Step>
-  <Step title="Pick the surface it forces">Often only one or two surfaces survive. If none does, you have an unsupportable requirement, and that goes back to the stakeholder, not into the design.</Step>
-  <Step title="Pick a runtime that exists on that surface">Then decide on operational ownership: does the customer have a team that can run containers, sandboxes and session storage?</Step>
+  <Step title="List the constraints and label each hard or soft">Hard: only a contract, a regulator or an executive changing their mind can trade it. Soft: someone would like it. "Inputs stay inside our AWS boundary" is hard. "We want new Claude features immediately" is usually soft.</Step>
+  <Step title="Find the binding constraint">The hard constraint that removes the most options. Usual candidates: residency, a compliance arrangement (BAA, ZDR, FedRAMP), mandatory cloud IAM and billing, required model availability.</Step>
+  <Step title="Pick the surface it forces">Often only one or two survive. If none does, the requirement is unsupportable and goes back to the stakeholder, not into the design.</Step>
+  <Step title="Pick a runtime that exists on that surface">Decide by operational ownership: can the customer's team run containers, sandboxes and session storage?</Step>
   <Step title="Record the trade-offs you accepted">Feature lag, owning the runtime, a missing data zone. Put them in an ADR with revisit triggers, such as "Managed Agents becomes available on our route".</Step>
 </Steps>
-
-The constraints that usually decide it:
 
 | Constraint | Typical form | What it rules out |
 |---|---|---|
@@ -42,7 +36,7 @@ The constraints that usually decide it:
 | **Operational ownership** | "No platform team", "must run in our VPC" | Self-hosted runtimes, or hosted ones |
 
 <ExamTip>
-The v1.1 sample question on this skill gives three wishes: legal says inputs must stay inside the firm's existing cloud provider boundary, product wants new features immediately, platform wants Anthropic to host the loop and session state. Only legal's is a hard constraint. The right answer takes the firm's cloud surface, **accepts feature lag, and owns the runtime and its session state**. The distractors are worth memorizing. **ZDR** governs retention, not where data is processed. **Mirroring documents** to another location still sends the inputs outside the boundary. And an answer that assumes a **hosted runtime exists on every surface** with no trade-off ignores the matrix below.
+Trigger (the v1.1 sample question): legal says inputs stay inside the firm's existing cloud provider boundary, product wants new features immediately, platform wants Anthropic to host the loop and session state. Only legal's is hard. Right move: **the firm's cloud surface, accepting feature lag and owning the runtime and its session state**. Distractors: "ZDR" (governs retention, not where data is processed), "mirror the documents elsewhere" (the inputs still leave the boundary), and any answer assuming a hosted runtime exists on every surface.
 </ExamTip>
 
 ## The surface map
@@ -56,13 +50,13 @@ The v1.1 sample question on this skill gives three wishes: legal says inputs mus
 | **Vertex AI** (Google managed) | Google | Google Cloud IAM; Google bill | Regional and multi-region endpoints, incl. EU | A subset | Google's own |
 | **Microsoft Foundry** | Anthropic, on Azure or Anthropic infrastructure | Azure API key or Entra ID; Azure Marketplace | Global Standard or US Data Zone Standard | Depends on hosting option | Follows the Claude API |
 
-Two kinds of "cloud marketplace surface" hide in that table, and the exam's wording doesn't always say which. **Provider-operated** surfaces (Bedrock, Vertex AI) make the cloud provider the processor, so the customer's existing agreements, BAAs, regional controls and attestations carry the workload. **Anthropic-operated** surfaces reached through a cloud (Claude Platform on AWS, Claude on Google Cloud, Foundry) give you the cloud's identity and billing, but Anthropic processes the data under Anthropic's terms. When the binding constraint is "inside our provider's boundary, under attestations we already hold", the provider-operated surface is the one that satisfies it.
+The table holds two kinds of "cloud marketplace surface", and exam wording doesn't always say which. On **provider-operated** surfaces (Bedrock, Vertex AI) the cloud provider is the processor, so the customer's existing agreements, BAAs, regional controls and attestations cover the workload. **Anthropic-operated** surfaces reached through a cloud (Claude Platform on AWS, Claude on Google Cloud, Foundry) give you the cloud's identity and billing, but Anthropic processes the data under its own terms. A constraint like "inside our provider's boundary, under attestations we already hold" needs a provider-operated surface.
 
-The price of a provider-operated surface is **feature lag**. Batches, the Files API, code execution, Agent Skills via the API, the MCP connector, server-side fallbacks and Managed Agents are absent from Bedrock and Vertex AI today. New models also arrive on the provider's schedule. *Models, thinking & platforms* has the fuller availability table. The habit it teaches still applies: list every feature the design needs and check each one against the route.
+The price is **feature lag**. Bedrock and Vertex AI lack Batches, the Files API, code execution, Agent Skills via the API, the MCP connector, server-side fallbacks and Managed Agents today, and get new models on the provider's schedule. *Models, thinking & platforms* has the fuller table. List every feature the design needs and check each against the route.
 
 ### Microsoft Foundry
 
-Foundry is the surface the course has covered least, and it has more structure than one table row suggests. Each Claude deployment in a Foundry resource picks one of two **hosting options**:
+Foundry has more structure than one table row suggests. Each Claude deployment in a Foundry resource picks one of two **hosting options**:
 
 | | Hosted on Azure | Hosted on Anthropic |
 |---|---|---|
@@ -71,15 +65,20 @@ Foundry is the surface the course has covered least, and it has more structure t
 | Deployment types | Global Standard, **US Data Zone Standard** | Global Standard only |
 | Server-side features | No code execution, Agent Skills, programmatic tool calling or Files API; only the basic web search and web fetch versions | Those features are available |
 
-On Azure hosting, prompts, completions and retained content stay on Azure infrastructure, while operational data with no prompts in it (classifier scores, identifiers, usage) is stored on Anthropic's systems. Requests that use an unsupported feature against an Azure-hosted deployment fail with a 400 by design.
+With Azure hosting, prompts, completions and retained content stay on Azure infrastructure. Operational data without prompts (classifier scores, identifiers, usage) is stored on Anthropic's systems. Unsupported features on an Azure-hosted deployment fail with a 400 by design.
 
-Foundry-wide, a few things are absent on either hosting option: **Managed Agents**, Message Batches, the Models API, the Admin API, the advisor tool and server-side refusal fallbacks (use the SDK's client-side fallback instead). Responses don't carry Anthropic's rate-limit headers, so throttling is watched through Azure Monitor. The `model` parameter is your **deployment name**, which may differ from the model ID. Moving between hosting options means creating a new deployment and switching that name. Foundry follows the Claude API's retirement schedule and bills in Claude Consumption Units on the Azure bill. For PHI, Foundry is HIPAA-eligible with a BAA with Anthropic plus the HIPAA configuration on the Azure subscription.
+Neither hosting option has **Managed Agents**, Message Batches, the Models API, the Admin API, the advisor tool or server-side refusal fallbacks (use the SDK's client-side fallback). Other Foundry specifics:
 
-Two consequences come up in design reviews. A requirement for **US-only inference** limits you to Azure hosting with a US Data Zone deployment, which rules out Fable 5.2 and the server-side tools. And there's **no EU data zone** in Foundry's deployment types, so an EU-only processing requirement isn't met by Foundry today.
+- Responses lack Anthropic's rate-limit headers, so you watch throttling in Azure Monitor.
+- The `model` parameter is your **deployment name**, which may differ from the model ID. Switching hosting options means creating a new deployment and switching that name.
+- It follows the Claude API's retirement schedule and bills in Claude Consumption Units on the Azure bill.
+- For PHI it's HIPAA-eligible, with a BAA with Anthropic plus the HIPAA configuration on the Azure subscription.
+
+Two consequences for design reviews: **US-only inference** forces Azure hosting with a US Data Zone deployment, which rules out Fable 5.2 and the server-side tools. And Foundry has **no EU data zone**, so it can't meet an EU-only processing requirement today.
 
 ## The runtime map
 
-Five runtimes, from "you own everything" to "Anthropic runs the loop":
+From "you own everything" to "Anthropic runs the loop":
 
 | | Messages API loop / Tool Runner | Self-hosted Agent SDK | Headless Claude Code | Managed Agents, cloud environment | Managed Agents, self-hosted sandbox |
 |---|---|---|---|---|---|
@@ -90,11 +89,11 @@ Five runtimes, from "you own everything" to "Anthropic runs the loop":
 | **Spend control** | Your counters, `max_iterations` | `max_turns`, `max_budget_usd` | `--max-turns`, `--max-budget-usd` | Hard session budget | Hard session budget |
 | **Runs on** | Every surface | Every surface | Every surface | Claude API, Claude Platform on AWS, Claude on Google Cloud | Same as cloud environment |
 
-The first and last columns are the extremes of **operational ownership**. The middle three share one harness: the Agent SDK is the Claude Code loop as a library, and `claude -p` is the same loop as a command.
+The first and last columns are the extremes of **operational ownership**. The middle three share one harness: the Agent SDK is the Claude Code loop as a library, and `claude -p` is that loop as a command.
 
 ### Headless Claude Code as a production runtime
 
-Claude Code's docs describe the Agent SDK as available "as a CLI for scripts and CI/CD, or as Python and TypeScript packages". `claude -p` isn't only for CI. It's a reasonable production runtime for **batch-shaped agent work**: a nightly dependency-update run across 40 repositories, a weekly license audit, a scheduled triage of failed jobs. Text or files in, JSON out, exit code for success.
+Claude Code's docs offer the Agent SDK "as a CLI for scripts and CI/CD, or as Python and TypeScript packages". So `claude -p` suits production **batch-shaped agent work**, not just CI: a nightly dependency update across 40 repositories, a weekly license audit, a scheduled triage of failed jobs. Text or files in, JSON out, exit code for success.
 
 ```bash title="jobs/nightly-deps.sh (runs in the scheduler's container, one repo per run)"
 claude --bare -p "Update pinned dependencies with known CVEs, run the tests, open a PR if green." \
@@ -106,18 +105,22 @@ claude --bare -p "Update pinned dependencies with known CVEs, run the tests, ope
   | jq -e '.structured_output' > "out/$REPO.json"
 ```
 
-What makes this production-grade rather than a script that happens to work:
+What makes it production-grade:
 
-- **`--bare`** skips auto-discovery of hooks, skills, plugins, MCP servers, auto memory and `CLAUDE.md`, so the run loads only what you pass with `--settings`, `--mcp-config`, `--append-system-prompt` and `--agents`. It never reads OAuth credentials or the keychain: it uses `ANTHROPIC_API_KEY`, an `apiKeyHelper`, or the Bedrock, Google Cloud or Foundry credentials as usual. Without it, `-p` runs a checked-out repository's hooks and `.mcp.json` servers with no trust dialog.
-- **`dontAsk` plus an allow list** denies everything that would otherwise prompt. Nobody is there to answer.
+- **`--bare`** skips auto-discovery of hooks, skills, plugins, MCP servers, auto memory and `CLAUDE.md`. The run loads only what you pass with `--settings`, `--mcp-config`, `--append-system-prompt` and `--agents`. It never reads OAuth credentials or the keychain, only `ANTHROPIC_API_KEY`, an `apiKeyHelper`, or Bedrock, Google Cloud or Foundry credentials. Without it, `-p` runs a checked-out repository's hooks and `.mcp.json` servers with no trust dialog.
+- **`dontAsk` plus an allow list** denies anything that would prompt, since nobody is there to answer.
 - **Caps and a schema.** Turn and budget caps bound a runaway. `jq -e` fails the job if `structured_output` is missing, which is how a refused or truncated run shows up.
-- **Exit codes and signals.** Exit 0 on success, non-zero on failure. A SIGTERM from the scheduler exits with 143 and leaves the turn unfinished, so a resume picks up from the last completed turn.
+- **Exit codes and signals.** Exit 0 on success, non-zero on failure. A scheduler's SIGTERM exits with 143 and leaves the turn unfinished; a resume picks up from the last completed turn.
 
-The limits matter as much. **Hooks don't run in bare mode**, even hooks passed through `--settings` or a plugin. If the job depends on a deterministic guard, such as "never push to `main`", it needs a runtime where hooks run: the Agent SDK with an in-process `PreToolUse` hook that fails closed. **Session transcripts are local files** on the runner, so `--resume` works only where that file is. And there's no typed integration with your application. When the job grows custom tools, callbacks or per-tenant state, move it to the SDK.
+The limits:
+
+- **Hooks don't run in bare mode**, even through `--settings` or a plugin. A deterministic guard such as "never push to `main`" needs the Agent SDK with an in-process `PreToolUse` hook that fails closed.
+- **Session transcripts are local files** on the runner, so `--resume` works only where that file is.
+- There's no typed integration with your application. When the job grows custom tools, callbacks or per-tenant state, move it to the SDK.
 
 ### Self-hosted Agent SDK in production
 
-The SDK spawns one `claude` subprocess per session, and that subprocess owns a shell, a working directory and a JSONL transcript under `~/.claude/projects/`. Hosting it means hosting long-lived, stateful processes:
+The SDK spawns one `claude` subprocess per session, which owns a shell, a working directory and a JSONL transcript under `~/.claude/projects/`. You're hosting long-lived, stateful processes:
 
 | Pattern (Anthropic's names) | Container lifetime | Fits |
 |---|---|---|
@@ -126,19 +129,29 @@ The SDK spawns one `claude` subprocess per session, and that subprocess owns a s
 | **Hybrid** | Ephemeral containers that hydrate from a `SessionStore` and write back | Research that pauses for hours, support with ticket history |
 | **Multi-agent container** | Several subprocesses sharing one container | Closely collaborating agents |
 
-The production concerns follow from the subprocess model. Local disk dies with the container, so any session a user expects to resume needs a **`SessionStore` adapter** mirroring transcripts to durable storage (it mirrors transcripts only, not `CLAUDE.md` or working files). There's **no top-level session timeout**, so `max_turns` is mandatory. Size hosts from measured peak memory per session; Anthropic suggests 1 GiB RAM, 5 GiB disk and 1 CPU as a starting floor. Route outbound calls through an **egress proxy** that allowlists domains and injects credentials, so tool secrets never sit in the agent's environment. In a shared container, isolate tenants with `setting_sources=[]`, `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, a per-tenant `CLAUDE_CONFIG_DIR` and a per-tenant `cwd`.
+Production concerns follow from that:
 
-That's real work. It's also the only agent runtime with built-in file and shell tools that runs on **every** surface.
+- **Durability.** Local disk dies with the container, so a resumable session needs a **`SessionStore` adapter** mirroring transcripts to durable storage (transcripts only, not `CLAUDE.md` or working files).
+- **Limits.** There's no top-level session timeout, so `max_turns` is mandatory.
+- **Sizing.** Size from measured peak memory per session, starting from Anthropic's floor of 1 GiB RAM, 5 GiB disk and 1 CPU.
+- **Secrets.** Route outbound calls through an egress proxy that allowlists domains and injects credentials, so tool secrets never sit in the agent's environment.
+- **Tenants.** In a shared container, isolate them with `setting_sources=[]`, `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, a per-tenant `CLAUDE_CONFIG_DIR` and a per-tenant `cwd`.
+
+That's real work, but it's the only agent runtime with built-in file and shell tools that runs on **every** surface.
 
 ### Managed Agents
 
-Managed Agents moves the loop to Anthropic. With a `cloud` environment each session gets an Anthropic-hosted container. With a `self_hosted` environment the loop stays on Anthropic while tool execution runs on your infrastructure. You get server-side sessions that survive client crashes, vault-held credentials injected at egress, hard dollar budgets, scheduled deployments and outcomes. *Agent harnesses: loop to managed* covers the mechanics.
+Managed Agents moves the loop to Anthropic. A `cloud` environment gives each session an Anthropic-hosted container; a `self_hosted` environment runs the tools on your infrastructure instead. You get server-side sessions that survive client crashes, vault-held credentials injected at egress, hard dollar budgets, scheduled deployments and outcomes (mechanics in *Agent harnesses: loop to managed*).
 
-For selection, three facts matter. It's available only on the **Claude API, Claude Platform on AWS and Claude on Google Cloud (Anthropic managed)**: not on Bedrock, Vertex AI or Foundry. **Session history, containers and memory stores persist on Anthropic's side until you delete them**, which is a data-custody decision. And Managed Agents is outside HIPAA readiness and, with a cloud environment, outside ZDR (*Compliance & data governance* has the eligibility tables).
+Three facts matter for selection:
+
+- It runs only on the **Claude API, Claude Platform on AWS and Claude on Google Cloud (Anthropic managed)**, not on Bedrock, Vertex AI or Foundry.
+- **Session history, containers and memory stores persist on Anthropic's side until you delete them.** That's a data-custody decision.
+- It's outside HIPAA readiness and, with a cloud environment, outside ZDR (eligibility tables in *Compliance & data governance*).
 
 ## Data custody and session state
 
-Custody has two layers, and only the first is set by the surface.
+Custody has two layers, and the surface sets only the first.
 
 | Layer | Set by | Example question from security |
 |---|---|---|
@@ -152,10 +165,10 @@ Custody has two layers, and only the first is set by the surface.
 | Headless Claude Code | JSONL on the runner | You: runner cleanup |
 | Managed Agents | Anthropic: event history, container, memory stores | You, via the API; it persists until you do |
 
-ZDR answers the first row of the first table. It says nothing about where your own runtime keeps transcripts, and it doesn't cover Managed Agents' server-side sessions. A requirement such as "agent transcripts stay in our EU tenant and are deleted after 30 days" is a **runtime** constraint. It points to a self-hosted runtime with a store you control, whatever the surface.
+ZDR covers only the inference-processing row: not your runtime's transcripts, and not Managed Agents' server-side sessions. "Agent transcripts stay in our EU tenant and are deleted after 30 days" is a **runtime** constraint: it needs a self-hosted runtime with a store you control, whatever the surface.
 
 <ExamTip>
-Read "session state" and "data custody" in a stem as runtime words. "Anthropic should host the loop and keep session state" points to Managed Agents, and then to a surface that offers it. "Transcripts must stay in our tenant" points away from Managed Agents, even on the Claude API. A common distractor answers a custody requirement with ZDR, which controls the provider's retention of inference data, not where your agent's state lives.
+Trigger: "session state" or "data custody" in the stem; these are runtime words. Right move: "Anthropic should host the loop and keep session state" → **Managed Agents, on a surface that offers it**; "transcripts must stay in our tenant" → **a self-hosted runtime**, even on the Claude API. Distractor: "enable ZDR", which governs the provider's retention of inference data, not where your agent's state lives.
 </ExamTip>
 
 ## Compatibility: surface × runtime
@@ -168,13 +181,13 @@ Read "session state" and "data custody" in a stem as runtime words. "Anthropic s
 | Server-side code execution, Skills via API | Yes | Yes | Yes | No | No | Hosted on Anthropic only |
 | Message Batches | Yes | Yes | Yes | No | No | No |
 
-The pattern to remember: **if the surface is Bedrock, Vertex AI or Foundry, the customer self-hosts the loop.** If they also want server-side code execution or Skills, they either run those tools in their own sandbox (the Agent SDK's built-in Bash and file tools cover most of it) or, on Foundry, use an Anthropic-hosted deployment and accept what that means for residency.
+**On Bedrock, Vertex AI or Foundry, the customer self-hosts the loop.** For server-side code execution or Skills, they run those tools in their own sandbox (the Agent SDK's built-in Bash and file tools cover most of it) or, on Foundry, accept the residency implications of an Anthropic-hosted deployment.
 
 ## Worked examples
 
 ### A contract-analysis assistant inside the AWS boundary
 
-The requirements are those of the sample question. Legal's boundary is binding, and the firm already holds attestations for its AWS estate.
+Same requirements as the sample question. Legal's boundary binds, and the firm already holds attestations for its AWS estate.
 
 | Option | Boundary | New features | Hosted loop | Verdict |
 |---|---|---|---|---|
@@ -182,13 +195,13 @@ The requirements are those of the sample question. Legal's boundary is binding, 
 | Claude Platform on AWS + Managed Agents | AWS identity and billing, but Anthropic is the processor | Yes | Yes | Fails unless legal accepts Anthropic as processor |
 | **Bedrock + self-hosted Agent SDK (or Tool Runner)** | Yes: AWS processes under existing agreements | Lag | No: the firm runs it | **Chosen** |
 
-Two tempting fixes fail. Turning on ZDR changes how long data is kept, not who processes it or where. Mirroring the documents into a separate store and sending only "references" doesn't help either: the model still has to read the text, so the inputs still leave the boundary. The ADR records the accepted costs (feature lag, a platform team running the agent fleet with a `SessionStore` in S3) and a revisit trigger: "a hosted runtime becomes available inside the boundary, or legal accepts an Anthropic-operated route".
+Both tempting fixes fail. ZDR changes how long data is kept, not who processes it or where. Mirroring documents to a separate store and sending "references" doesn't help: the model still reads the text, so the inputs leave the boundary. The ADR records the accepted costs (feature lag, a platform team running the agent fleet with a `SessionStore` in S3) and a revisit trigger: "a hosted runtime becomes available inside the boundary, or legal accepts an Anthropic-operated route".
 
 ### An Azure-only manufacturer
 
-Procurement allows only Azure. Identity must be Entra ID. The operations team wants "an agent that analyzes maintenance logs with code, hosted for us". US-only inference is in the contract.
+Procurement allows only Azure, identity must be Entra ID, and operations wants "an agent that analyzes maintenance logs with code, hosted for us". US-only inference is in the contract.
 
-Foundry is the only surface. Managed Agents isn't on Foundry, so the hosted-loop wish fails, and the team runs the Agent SDK in Azure containers. US-only inference requires an **Azure-hosted, US Data Zone** deployment, where server-side code execution returns a 400, so the analysis runs as Python through the SDK's Bash tool inside the team's own sandbox. Opus 5.5 is available in that configuration. Fable 5.2 isn't, which goes into the ADR as a model-availability constraint. If the contract had said EU-only, there would be no Foundry configuration that meets it, and the right move would be to take the requirement back to the stakeholder before designing anything.
+Foundry is the only surface. It has no Managed Agents, so the hosted-loop wish fails and the team runs the Agent SDK in Azure containers. US-only inference requires an **Azure-hosted, US Data Zone** deployment, where server-side code execution returns a 400, so the analysis runs as Python through the SDK's Bash tool in the team's own sandbox. Opus 5.5 is available there; Fable 5.2 isn't, which the ADR records as a model-availability constraint. Had the contract said EU-only, no Foundry configuration would meet it: take the requirement back to the stakeholder before designing anything.
 
 ### A nightly repository-maintenance agent
 
@@ -202,17 +215,17 @@ A team on the Claude API wants an agent to bump dependencies and open PRs across
 | The customer is on Bedrock | Headless Claude Code or Agent SDK | Managed Agents isn't offered there |
 
 <ExamTip>
-Runtime questions usually hinge on one phrase. "**No infrastructure to manage**", "runs on a schedule", "sandbox we don't operate" → Managed Agents, if the surface offers it. "**Must run inside our network**", "uses our CLIs and repos", "a guard on every call" → Agent SDK. "**A script or scheduled job**, text in and JSON out" → headless `claude -p`. "**Calls our existing APIs** from a web backend" → Tool Runner. Then check the surface: Bedrock, Vertex AI or Foundry removes Managed Agents from the list.
+Trigger: runtime questions usually hinge on one phrase. Right move: "**No infrastructure to manage**", "runs on a schedule", "sandbox we don't operate" → Managed Agents, if the surface offers it. "**Must run inside our network**", "uses our CLIs and repos", "a guard on every call" → Agent SDK. "**A script or scheduled job**, text in and JSON out" → headless `claude -p`. "**Calls our existing APIs** from a web backend" → Tool Runner. Distractor: Managed Agents on Bedrock, Vertex AI or Foundry, where it doesn't exist.
 </ExamTip>
 
 <KeyTakeaways>
-- Surface and runtime are separate decisions. The surface sets who processes the data, identity, billing, residency, features and retirement dates. The runtime sets who operates the loop, where tools run, and where session state lives.
-- Work constraint-first: label constraints hard or soft, find the binding one, pick the surface it forces, pick a runtime that exists there, and record the trade-offs in an ADR.
-- Provider-operated surfaces (Bedrock, Vertex AI) keep data under the cloud provider's agreements at the cost of feature lag. Anthropic-operated cloud surfaces give cloud identity and billing with Anthropic as processor.
-- Foundry has two hosting options. Azure hosting offers US Data Zone but no server-side code execution, Skills or Files API, and not every model. Anthropic hosting offers all models and features but Global Standard only. There's no EU data zone and no Managed Agents.
-- Managed Agents runs only on the Claude API, Claude Platform on AWS and Claude on Google Cloud. On Bedrock, Vertex AI or Foundry, the customer self-hosts the loop.
-- Headless `claude -p` is a production runtime for batch-shaped jobs: `--bare`, `dontAsk` with an allow list, turn and budget caps, schema-checked JSON. Hooks don't run under `--bare`; move to the Agent SDK when the job needs them.
-- ZDR governs the provider's retention of inference data. It doesn't govern residency, and it doesn't govern where your runtime keeps transcripts.
+- The surface sets processor, identity, billing, residency, features and retirement dates; the runtime sets who operates the loop, where tools run and where session state lives.
+- Constraint first: find the binding hard constraint, take the surface it forces, pick a runtime that exists there, record trade-offs in an ADR.
+- Bedrock and Vertex AI keep data under the provider's agreements, with feature lag; Anthropic-operated cloud surfaces give cloud identity and billing with Anthropic as processor.
+- Foundry: Azure hosting has US Data Zone but fewer models and server-side features; Anthropic hosting has all of them, Global Standard only; no EU zone, no Managed Agents.
+- Managed Agents runs only on the Claude API, Claude Platform on AWS and Claude on Google Cloud; elsewhere the customer self-hosts the loop.
+- Headless `claude -p` suits batch jobs (`--bare`, `dontAsk`, caps, schema-checked JSON); jobs that need hooks move to the Agent SDK.
+- ZDR governs the provider's retention of inference data, not residency or where your runtime keeps transcripts.
 </KeyTakeaways>
 
 <QuizSet>
