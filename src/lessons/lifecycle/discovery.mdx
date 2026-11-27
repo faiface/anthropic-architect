@@ -1,18 +1,18 @@
-Most failed AI projects were decided in the first two weeks, long before anyone wrote a prompt. Someone said "we want an AI agent for finance", nobody asked how many invoices actually go wrong or who would be accountable when the agent paid the wrong supplier, and six months later a polished demo sat on a shelf because it solved a problem nobody could put a number on.
+Most failed AI projects are decided in the first two weeks. Someone says "we want an AI agent for finance", and nobody asks how many invoices go wrong or who is accountable when the agent pays the wrong supplier. Six months later a polished demo sits on a shelf: it solved a problem nobody could put a number on.
 
-Discovery is where the architect prevents that. Its output is not a slide that says "AI opportunity". It is a short list of concrete facts: one narrow use case, the volumes and costs of today's process, the data you can actually reach, the constraints that rule options out, a cost estimate, measurable success criteria, and, above all, **a written list of assumptions** that the business case depends on. Discovery feeds two exam skills: spotting unsupportable commitments in requirements and SLAs, and deciding which work goes to Claude and which stays with humans. *From business problem to architecture* takes the output of discovery and turns it into a design. This lesson is about getting a good output in the first place.
+Discovery prevents that. It produces a short list of facts: one narrow use case, today's volumes and costs, the data you can actually reach, the constraints that rule options out, a cost estimate, measurable success criteria and, above all, **a written list of the assumptions** the business case depends on. It feeds two exam skills: spotting unsupportable commitments in requirements and SLAs, and deciding which work goes to Claude and which stays with humans. *From business problem to architecture* turns the output into a design.
 
 <Callout type="exam" title="Exam weight">
-D6 is **7%** of the v1.1 exam (about 4 of 60 scored items), and structured discovery is no longer a named skill. The exam lens for this lesson is narrower: **reading discovery notes for commitments the architecture can't meet** (see *Reading discovery notes for unsupportable commitments* below), plus the delegation and value skills that discovery feeds. **Exam-core:** *Feasibility screening*, *Sizing* and *From discovery to requirements*. The stakeholder map, interview technique, question bank, process mapping and use-case narrowing are depth for real engagements.
+D6 is **7%** of the v1.1 exam (about 4 of 60 scored items), and structured discovery is no longer a named skill. The exam lens is **reading discovery notes for commitments the architecture can't meet** (*Reading discovery notes for unsupportable commitments* below), plus the delegation and value skills discovery feeds. **Exam-core:** *Feasibility screening*, *Sizing* and *From discovery to requirements*. The stakeholder map, interview technique, question bank, process mapping and use-case narrowing are depth for real engagements.
 </Callout>
 
 <Callout type="mental">
-**Discovery turns opinions into numbers and named assumptions.** Every requirement should trace back to a line of the business case, and every number you couldn't verify becomes an assumption with an owner, a range and a plan to test it. When discovery is done, you can say which single assumption, if wrong, would sink the project, and the proof of concept is designed to test exactly that one.
+**Discovery turns opinions into numbers and named assumptions.** Each requirement traces to a line of the business case. Each number you couldn't verify becomes an assumption with an owner, a range and a test plan. At the end you can name the one assumption that would sink the project, and the proof of concept tests exactly that.
 </Callout>
 
 ## Who you need in the room
 
-Discovery fails quietly when you talk only to the sponsor. Sponsors know the goal and the budget. They rarely know how the work is actually done, where the data lives, or which regulator will object. Map the stakeholders before you schedule anything:
+Discovery fails quietly when you talk only to the sponsor. Sponsors know the goal and the budget, but rarely how the work is done, where the data lives or which regulator will object. Map the stakeholders before you schedule anything:
 
 | Role | What they know that nobody else does | What they decide or can block |
 |---|---|---|
@@ -24,25 +24,23 @@ Discovery fails quietly when you talk only to the sponsor. Sponsors know the goa
 | **Finance or procurement** | How software is bought (cloud commits, marketplaces), how ROI is judged | Commercial route, budget approval |
 | **Affected parties** (suppliers, customers, auditors) | How errors land on them | Reputational and contractual risk |
 
-Two of these get skipped constantly, and both are expensive to skip. **Front-line users** know the real distribution of work: the sponsor will describe the happy path, the clerk will tell you that 30% of exceptions involve a supplier who sends invoices as photos taken on a phone. **Security and compliance** get invited at the end, when their objections are the most expensive. Bring them in during discovery, with a one-page description of the data you expect to send to the model, and you'll learn which deployment routes are even on the table (*Compliance & data governance*).
+Two get skipped constantly. **Front-line users** know the real work: the sponsor describes the happy path, the clerk tells you 30% of exceptions involve a supplier who sends invoices as phone photos. Security and compliance get invited last, when objections cost most. Give them a one-page description of the data you'll send to the model during discovery, and learn which deployment routes are on the table (*Compliance & data governance*).
 
-Separate **decision makers** from **influencers** explicitly. Write down who signs off on scope, who signs off on the security review, and who can stop a launch. A requirements document without named approvers is a wish list.
+Separate **decision makers** from influencers: write down who signs off on scope, who signs off on the security review, and who can stop a launch. A requirements document without named approvers is a wish list.
 
 ## Running discovery with non-technical stakeholders
 
-The single most useful technique is to **anchor every conversation in real work, not in technology**. "What would you like AI to do?" produces science fiction. "Can you show me the last ten exceptions you handled, and walk me through what you did with each one?" produces a process map, a volume estimate, a list of data sources, the hard cases, and the beginnings of an evaluation dataset, all in one hour.
+**Anchor every conversation in real work, not technology.** "What would you like AI to do?" produces science fiction. "Walk me through the last ten exceptions you handled" produces, in an hour, a process map, a volume estimate, the data sources, the hard cases and the start of an eval dataset.
 
-Practical habits that work:
-
-- **Shadow the work.** Sit with two or three users for an hour each. Watch where they switch windows, copy and paste, search their inbox or ask a colleague. Those are the seams where Claude adds value.
-- **Ask for counts and examples, never adjectives.** "We get a lot of exceptions" becomes "about 7,000 a month, more at month-end". "Some are complicated" becomes "here are three that took over an hour".
-- **Collect artifacts as you go.** Sample documents, emails, screenshots of the ERP screens, the policy manual, the escalation matrix. Ask early whether you're allowed to use historical cases (with outcomes) to build an eval set. That permission takes longest to get.
-- **Translate model behavior into their terms.** Don't explain tokens or context windows. Say "it reads the invoice and the supplier's emails the way a new clerk would, and it will sometimes be confidently wrong, so we design for checking its work".
-- **Play back what you heard.** End each session with a written summary of the process, the numbers and your assumptions, and ask them to correct it. Corrections to a written summary are far more precise than answers to open questions.
+- **Shadow the work** with two or three users for an hour each. Where they switch windows, copy and paste, search their inbox or ask a colleague are the seams where Claude adds value.
+- **Ask for counts and examples, not adjectives.** "We get a lot of exceptions" becomes "about 7,000 a month, more at month-end". "Some are complicated" becomes "here are three that took over an hour".
+- **Collect artifacts as you go**: sample documents, emails, ERP screenshots, the policy manual, the escalation matrix. Ask early to use historical cases (with outcomes) as an eval set: that permission takes longest.
+- **Translate model behavior into their terms**, not tokens: "it reads the invoice and the supplier's emails the way a new clerk would, and it will sometimes be confidently wrong, so we design for checking its work".
+- **Play back what you heard** as a written summary of the process, numbers and assumptions. Corrections to a written summary are far more precise than answers to open questions.
 
 <Deep title="A discovery question bank">
 
-Use this as a checklist, not a script. The third column is the point: it tells you what an answer means for the design.
+A checklist, not a script. The third column is the point: what an answer means for the design.
 
 | Area | Question | Listen for |
 |---|---|---|
@@ -71,14 +69,14 @@ Use this as a checklist, not a script. The third column is the point: it tells y
 </Deep>
 
 <ExamTip>
-Discovery questions on the exam usually hide a missing stakeholder or a missing number. If a scenario says the team "gathered requirements from the VP" and then hit a wall at the security review or with user adoption, the answer is the stakeholder who wasn't consulted early. If a scenario jumps from "the sponsor wants X" to model selection, the right next step is usually to establish the current process, volumes and success metrics first.
+Trigger: the team "gathered requirements from the VP" and then hit a wall at security review or adoption, or a scenario jumps from "the sponsor wants X" to model selection. Right move: **supply the missing stakeholder or number**: consult the skipped stakeholder early, or establish the current process, volumes and success metrics first. Distractors: choosing a model or architecture before that.
 </ExamTip>
 
 ## Map the current process before designing the new one
 
-Turn the sessions into a current-state map. Keep it at the level of units of work, with a time and a volume on each step, because that's what the business case and the decomposition both need.
+Map the current state in units of work, with a time and a volume on each step. The business case and the decomposition both need them.
 
-The running example for this lesson: a manufacturer with plants in Germany and the US processes **40,000 supplier invoices a month** in its ERP. About **18% fail the automatic three-way match** (invoice versus purchase order versus goods receipt) and land in an exception queue. A team of eighteen AP clerks works that queue. The CFO opened the first meeting with "we want an AI agent to run accounts payable".
+The running example: a manufacturer with plants in Germany and the US processes **40,000 supplier invoices a month** in its ERP. About **18% fail the automatic three-way match** (invoice versus purchase order versus goods receipt) and land in an exception queue, worked by eighteen AP clerks. The CFO opened the first meeting with "we want an AI agent to run accounts payable".
 
 <Diagram
   caption="Current state of AP exception handling, from shadowing four clerks. Time per step is the median of observed cases."
@@ -98,11 +96,11 @@ flowchart TD
 `}
 />
 
-The map already tells you a lot. Of roughly 22 minutes of working time per exception, **about 19 are reading, comparing, searching and writing**: classic Claude work. The ERP posting (3 minutes) is system work that must stay deterministic. The waiting time dominates elapsed cycle time but won't shrink much, so promising "faster payment cycles" would overclaim. Promising "less clerk time per exception" is honest.
+Of roughly 22 working minutes per exception, **about 19 are reading, comparing, searching and writing**: classic Claude work. The 3-minute ERP posting must stay deterministic. Waiting dominates elapsed cycle time and won't shrink much, so "faster payment cycles" would overclaim. "Less clerk time per exception" is honest.
 
 ## Narrowing "an AI agent for everything"
 
-Broad requests are normal, and the right response is neither "no" nor "yes". It is **a portfolio of candidate use cases, scored, with one chosen to go first**. Score each candidate on the same few dimensions and show the sponsor the table:
+Answer a broad request with neither "no" nor "yes" but **a scored portfolio of candidate use cases, one chosen to go first**:
 
 | Candidate (from discovery) | Value | Generative AI fit | Data readiness | Risk if wrong | Verdict |
 |---|---|---|---|---|---|
@@ -112,15 +110,15 @@ Broad requests are normal, and the right response is neither "no" nor "yes". It 
 | Cash-flow forecasting | High | **Weak**: numeric time-series prediction is classical ML or statistics | Good | Medium | Not an LLM use case |
 | Autonomous payment approval | High on paper | Weak: needs exact rules and accountability | Good | **High and irreversible**: money leaves the company | Out of scope |
 
-Three things make this table persuasive. It **keeps the sponsor's ambition** (there's a roadmap, not a refusal). It **names the bad fits for a reason** the sponsor can repeat: forecasting is a numbers problem, payment approval is an accountability problem. And it **picks a first use case that is measurable**: clerk time per exception is already tracked, so the result will be provable.
+The table keeps the sponsor's ambition as a roadmap. It names the bad fits with reasons the sponsor can repeat: forecasting is a numbers problem, payment approval an accountability problem. And it **picks a measurable first use case**: clerk time per exception is already tracked.
 
 <ExamTip>
-"The executive wants an AI agent that does everything" has one right shape of answer: **narrow to a specific, high-volume, measurable use case with a clear success metric, and treat the rest as a roadmap**. Distractors include building a general-purpose agent with access to every system, starting with the most impressive use case rather than the most measurable one, and running a broad "AI readiness assessment" that delays any delivery.
+Trigger: "the executive wants an AI agent that does everything". Right move: **narrow to one specific, high-volume, measurable use case with a clear success metric**, and treat the rest as a roadmap. Distractors: a general-purpose agent with access to every system, the most impressive use case instead of the most measurable, and a broad "AI readiness assessment" that delays delivery.
 </ExamTip>
 
 ## Feasibility screening
 
-Before sizing anything, check that the chosen use case suits generative AI and that the organization can support it. Use the four properties of generative AI from *How Claude sees the world* as a fast screen, then add data and risk:
+Check that the use case suits generative AI and that the organization can support it. Screen with the four properties from *How Claude sees the world*, plus data and risk:
 
 | Check | Question for the AP case | Finding |
 |---|---|---|
@@ -131,15 +129,15 @@ Before sizing anything, check that the chosen use case suits generative AI and t
 | **Data** | Is there ground truth to evaluate against? | Yes: 2 years of resolved exceptions with reason codes and the final postings. |
 | **Risk** | What's the worst realistic failure, and is it reversible? | A wrong recommendation that a clerk accepts. Postings are reversible before the payment run; payments are not. So the payment run gets a control. |
 
-Feasibility red flags worth stopping on: **no way to define "correct"** (if experts can't agree, neither can an eval), **no access to the data** a human uses to decide, **an irreversible action with no room for a human**, a task that is really **arithmetic or prediction from numbers**, and **a process nobody owns**.
+Stop on these red flags: **no way to define "correct"** (if experts can't agree, neither can an eval), no access to the data a human uses to decide, an irreversible action with no room for a human, a task that is really arithmetic or prediction from numbers, and a process nobody owns.
 
 ## Sizing: volume, tokens, cost and latency
 
-Sizing answers three questions: what will this cost to run, how fast must it be, and does the saving dwarf the cost? You'll rarely know the inputs precisely, which is exactly why you write each one down as an assumption with a range.
+Sizing answers three questions: what will it cost to run, how fast must it be, and does the saving dwarf the cost? Inputs are rarely precise, so record each as an assumption with a range.
 
 ### Step 1: units of work and calls per unit
 
-Decompose one exception into model calls. The design isn't final, but a plausible workflow is enough to size:
+A plausible workflow, not the final design, is enough to size:
 
 | Call | Model | Runs on | Purpose |
 |---|---|---|---|
@@ -149,7 +147,7 @@ Decompose one exception into model calls. The design isn't final, but a plausibl
 
 ### Step 2: tokens per call
 
-Estimate from real samples, not guesses. Run the API's token counting endpoint over 20 or 30 historical cases (*The Messages API under the hood*), because invoices and email threads vary a lot and PDF pages cost more than their visible text. Until you've measured, write the per-page figure down as an assumption.
+Estimate from real samples. Run the token counting endpoint (*The Messages API under the hood*) over 20 or 30 historical cases: invoices and email threads vary a lot, and PDF pages cost more than their visible text. Until you've measured, the per-page figure is an assumption.
 
 | Call | Cached prefix (instructions, policy, tool definitions, examples) | Fresh input per case | Output (including thinking) |
 |---|---|---|---|
@@ -159,7 +157,7 @@ Estimate from real samples, not guesses. Run the API's token counting endpoint o
 
 ### Step 3: price it
 
-Prices below are the current list prices from Anthropic's pricing (November 2026): Opus 5.5 at $4 per million input tokens, $20 per million output tokens and $0.20 per million cache reads; Haiku 5.5 at $0.10 input and $0.50 output for prompts up to 100K tokens. **Prices change, so check the pricing page when you do this for real.** *Cost & latency optimization* has the full formula and a helper that prices calls from `usage`.
+List prices (November 2026): Opus 5.5 at $4 per million input tokens, $20 per million output tokens and $0.20 per million cache reads; Haiku 5.5 at $0.10 input and $0.50 output for prompts up to 100K tokens. **Prices change, so check the pricing page for real work.** *Cost & latency optimization* has the full formula and a helper that prices calls from `usage`.
 
 | Call | Arithmetic | Cost per exception |
 |---|---|---|
@@ -171,17 +169,17 @@ Prices below are the current list prices from Anthropic's pricing (November 2026
 | **Per exception** | | **about $0.13** |
 | **Per month** (7,200 exceptions) | | **about $940** |
 
-A few things to notice. **Output tokens are almost half the cost** of the investigation call, so effort level and output length matter more than the model's input price. The cached prefix barely registers: with about 330 exceptions per working day, the prefix stays warm most of the time. And **the total is small next to the labor it touches**, which shapes the whole business case.
+**Output tokens are almost half the investigation call's cost**, so effort level and output length matter more than the input price. The cached prefix barely registers: at about 330 exceptions per working day, it stays warm. And the total is small next to the labor it touches, which shapes the whole business case.
 
 ### Step 4: the latency budget
 
-Ask who is waiting. Clerks pick exceptions from a queue, often hours after the exception was created, so the requirement is "**a recommendation is ready before a clerk opens the case**", in practice within 15 minutes of the exception being raised. That is generous: no streaming, no fast mode, plenty of room for an extra verification call. Month-end runs at about three times the daily average, which matters for rate limits (*Production reliability patterns*), not for monthly cost.
+Ask who is waiting. Clerks pick exceptions from a queue, often hours later, so the requirement is "**a recommendation is ready before a clerk opens the case**", in practice within 15 minutes. That's generous: no streaming, no fast mode, room for a verification call. Month-end peaks at about three times the daily average, which matters for rate limits (*Production reliability patterns*), not monthly cost.
 
-Could you use the Message Batches API for 50% off? For the weekend backlog, maybe. For the weekday flow, no: batches can take up to 24 hours, and the requirement is minutes. At $940 a month the saving isn't worth the risk to the SLA, and saying so is a decision worth recording.
+The Message Batches API's 50% discount might suit the weekend backlog, not the weekday flow: batches can take up to 24 hours. At $940 a month the saving isn't worth the SLA risk. Record that decision.
 
 ### Step 5: ROI against the current process
 
-Now compare with what the process costs today, in the business's own units:
+Compare with what the process costs today, in the business's own units:
 
 | Line | Assumption | Monthly |
 |---|---|---|
@@ -192,11 +190,11 @@ Now compare with what the process costs today, in the business's own units:
 | Run cost | Hosting, monitoring, sampled grading, 0.5 engineer for maintenance | −$9,000 |
 | **Net monthly benefit** | | **about $54,900** |
 
-The saving comes from capacity: clerks move to supplier disputes and the backlog instead of copy-and-paste work. Whether that becomes a headcount change is the sponsor's decision, and it belongs in the change-management plan, not in your spreadsheet.
+The saving is capacity: clerks move from copy-and-paste work to supplier disputes and the backlog. Whether that becomes a headcount change is the sponsor's decision, for the change-management plan, not your spreadsheet.
 
 ### Step 6: sensitivity, the most useful table in the deck
 
-A single ROI number invites a single argument. A sensitivity table shows which assumptions actually matter, and that tells you what the proof of concept must test.
+A single ROI number invites a single argument. A sensitivity table shows which assumptions matter, and so what the proof of concept must test.
 
 | Assumption | Low | Base | High | Net monthly benefit (low / base / high) |
 |---|---|---|---|---|
@@ -204,19 +202,19 @@ A single ROI number invites a single argument. A sensitivity table shows which a
 | Exceptions per month | 5,000 | 7,200 | 10,000 | $35,400 / $54,900 / $79,700 |
 | Token cost (heavier documents, an agentic design) | ×0.5 | ×1 | ×3 | $55,300 / $54,900 / $53,000 |
 
-The answer is stark. **The business case barely moves with token cost and swings hugely with minutes saved.** So the PoC should not obsess over model price. It should measure, with real clerks on real exceptions, how long it takes to review and act on a recommendation, and how often the recommendation is right, because a wrong recommendation that costs a clerk ten minutes to untangle destroys the saving.
+**The business case barely moves with token cost and swings hugely with minutes saved.** So the PoC should measure, with real clerks on real exceptions, how long reviewing and acting on a recommendation takes and how often it's right, not model price. A wrong recommendation that takes ten minutes to untangle destroys the saving.
 
 <Callout type="key" title="Sizing in one line">
-**Units × calls per unit × tokens per call × price, plus contingency, compared with the cost of the work today, with a sensitivity table that names the assumption that matters.** If you only have a guess for a number, use a range and write down who will confirm it.
+**Units × calls per unit × tokens per call × price, plus contingency, against today's cost of the work, with a sensitivity table naming the assumption that matters.** A guess becomes a range with a named person to confirm it.
 </Callout>
 
 <ExamTip>
-When the scenario says volumes or token counts are unknown, the exam rewards **documenting assumptions with ranges and running a sensitivity analysis**, then validating the critical ones in a PoC. It does not reward waiting until perfect data exists, padding the estimate silently, or presenting a single number as fact. Also watch for cost per API call presented as the business metric: the sponsor needs **cost per completed unit of work against today's cost**.
+Trigger: volumes or token counts are unknown. Right move: **document assumptions with ranges, run a sensitivity analysis**, and validate the critical ones in a PoC. Distractors: waiting for perfect data, silent padding, a single number presented as fact, and cost per API call instead of cost per completed unit of work against today's cost.
 </ExamTip>
 
 ## From discovery to requirements
 
-The requirements document is where discovery becomes something a delivery team and an approver can both sign. It needs five parts that are often missing: **scope boundaries** (including what's explicitly out), **non-functional requirements** stated as measurable targets, **an assumptions register tied to the business case**, **success criteria with an eval plan**, and **named approvers**. Here is a filled-in version for the AP case, short enough that people will actually read it:
+The requirements document is what the delivery team and the approvers sign. It needs five often-missing parts: **scope boundaries** (including what's explicitly out), measurable non-functional targets, an assumptions register tied to the business case, success criteria with an eval plan, and named approvers. For the AP case, short enough to get read:
 
 ```markdown title="ap-exceptions-requirements.md"
 # AP Exception Assistant: requirements and assumptions (v0.3, discovery exit)
@@ -291,7 +289,7 @@ Q2 Is the AWS account approved for this data class? (CISO, by week 2)
 
 ### Reading discovery notes for unsupportable commitments
 
-Requirements like these come out of discovery notes, and the notes are full of commitments nobody has checked against the architecture. Read each one and ask **what mechanism would deliver it**. If none would, it needs a clarified requirement or an architectural change before it reaches an SLA. From the AP sessions:
+Discovery notes are full of unchecked commitments. For each, ask **what mechanism would deliver it**. If none would, it needs a clarified requirement or an architectural change before it reaches an SLA. From the AP sessions:
 
 | What a stakeholder said | Why the architecture can't deliver it as stated | What resolves it |
 |---|---|---|
@@ -305,25 +303,25 @@ Requirements like these come out of discovery notes, and the notes are full of c
 
 ### Writing assumptions that are actually useful
 
-An assumption is useful when someone can prove it wrong. "Users will like it" isn't one. "Clerks will accept at least 70% of recommendations without edits" is. Each assumption in the register has five properties:
+A useful assumption can be proved wrong. "Users will like it" can't. "Clerks will accept at least 70% of recommendations without edits" can. Each entry has:
 
-- **Stated as a number or a testable claim**, with a range where you're unsure.
-- **Tied to the business case**: you can point to the line in the ROI that moves if it's wrong.
-- **An owner** who is best placed to confirm it, usually not the architect.
-- **A test**: how and when it will be checked (data pull, spike, pilot measurement).
-- **An impact rating**, so the riskiest ones get tested first.
+- **A number or testable claim**, with a range where you're unsure.
+- **A link to the business case**: the ROI line that moves if it's wrong.
+- **An owner** best placed to confirm it, usually not the architect.
+- **A test**: how and when (data pull, spike, pilot measurement).
+- **An impact rating**, so the riskiest get tested first.
 
-That last column is how discovery feeds the proof of concept. In the AP case, A5 (the ERP API) can block the design outright, and A1 and A7 carry the business case. So the first week is an integration spike against the ERP, and the PoC is built to measure clerk time and review behavior, not to show off.
+The impact rating decides what the proof of concept tests. In the AP case, A5 (the ERP API) can block the design, and A1 and A7 carry the business case. So week 1 is an integration spike against the ERP, and the PoC measures clerk time and review behavior instead of showing off.
 
 ### Scope boundaries are requirements too
 
-The out-of-scope list protects everyone. It sets the sponsor's expectations, keeps the eval suite finite, and makes the security review smaller: an assistant with no write path to the ERP doesn't need a control for erroneous postings. It also records *why* something is out ("supplier bank-detail changes: fraud risk, existing control") so the next sponsor who asks can see the reasoning.
+The out-of-scope list sets the sponsor's expectations, keeps the eval suite finite and shrinks the security review: with no write path to the ERP, you need no control for erroneous postings. It also records *why* something is out ("supplier bank-detail changes: fraud risk, existing control") for the next sponsor who asks.
 
 ## Success criteria and an eval plan, up front
 
-The requirements doc above already contains the eval plan, and that's deliberate. Writing success criteria during discovery does two things. It forces the stakeholders to agree on what "good" means **before** they've seen a demo that anchors them. And it turns discovery artifacts into test data: the historical exceptions you collected while shadowing become the first eval cases, with the clerks' resolutions as labels.
+Writing success criteria during discovery makes stakeholders agree on what "good" means **before** a demo anchors them. It also turns discovery artifacts into test data: the historical exceptions collected while shadowing become the first eval cases, with the clerks' resolutions as labels.
 
-A good discovery-stage eval plan states:
+A discovery-stage eval plan states:
 
 | Element | AP example |
 |---|---|
@@ -334,7 +332,7 @@ A good discovery-stage eval plan states:
 | Who labels and how | Final resolution from the ERP; 100 cases double-labeled by senior clerks to measure agreement |
 | Guardrail metrics | Cost per exception, p95 latency, rate of "other" classifications |
 
-*Evals: success criteria to test suite* covers how to build and grade the suite. The discovery job is to make sure the criteria, the data and the labeling owner exist before the first prompt is written.
+*Evals: success criteria to test suite* covers building and grading the suite. Discovery makes sure the criteria, the data and a labeling owner exist before the first prompt.
 
 ## How discovery goes wrong
 
@@ -349,15 +347,13 @@ A good discovery-stage eval plan states:
 | **Boiling the ocean** | Five use cases in parallel, none finished | One measurable use case first, the rest as a roadmap |
 
 <KeyTakeaways>
-- Discovery turns opinions into numbers and named assumptions. Its output is one narrow use case, today's volumes and costs, constraints, a cost estimate, success criteria and an assumptions register.
-- Read discovery notes for unsupportable commitments ("never wrong", "instant", a residency demand the route can't meet) and resolve each with a clarified requirement or an architectural change.
-- Talk to the whole stakeholder map, especially front-line users and security, and name the approvers. Anchor every session in real cases, not in technology.
-- Map the current process with time and volume per step. The reading, comparing and writing steps are where Claude helps; waiting time rarely shrinks.
-- Narrow broad requests to a portfolio of scored candidates and start with the most measurable high-value one. Name the bad fits (numeric prediction, irreversible actions) with reasons.
-- Screen feasibility with the four properties (next token prediction, knowledge, working memory, steerability), plus ground-truth data and reversibility of errors.
-- Size as units × calls × tokens × price plus contingency, compare with the current cost of the work, and use a sensitivity table to find the assumption that carries the case.
-- Write requirements with explicit out-of-scope items, measurable non-functional targets, invariants, an assumptions register (owner, test, impact) and an eval plan.
-- Let the riskiest assumptions decide what the proof of concept tests.
+- Discovery turns opinions into numbers and named assumptions, around one narrow, measurable use case.
+- Check every commitment in the notes ("never wrong", "instant", EU-only) for a mechanism that delivers it. If none does, clarify or re-architect.
+- Involve front-line users and security early, name the approvers, and anchor sessions in real cases.
+- Map today's process with time and volume per step. Claude shrinks reading, comparing and writing, rarely waiting.
+- Narrow to a scored portfolio, start with the most measurable use case, and screen it with the four properties, ground truth and reversibility.
+- Size as units × calls × tokens × price plus contingency, against today's cost. Sensitivity picks what the PoC tests.
+- Requirements need out-of-scope items, measurable NFRs, invariants, an owned assumptions register and an eval plan.
 </KeyTakeaways>
 
 <QuizSet>
