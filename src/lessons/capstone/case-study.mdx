@@ -1,20 +1,20 @@
-Every earlier lesson isolated one decision: a model tier, a chunking strategy, a routing threshold, a control. Real engagements don't arrive that way. They arrive as one messy request, and every decision constrains the next. The platform route limits the features you can use. The features shape the cost. The cost shapes the business case, and the business case decides how much human review you can afford.
+Earlier lessons each isolated one decision, such as a model tier or a routing threshold. Real engagements arrive as one messy request where every decision constrains the next.
 
-This lesson walks one engagement from the first discovery meeting to the iteration loop. The company is fictional and the numbers are invented, but the constraints are the ones you'll meet: emails and scanned PDFs, a live system of record, health data, an EU subsidiary, an existing cloud estate, and a sponsor who wants "an AI agent for claims". At each step you'll see the decision, the alternatives, and the reasoning in terms of **cost, risk and reversibility**, with pointers to the lesson that teaches each piece.
+This lesson follows one engagement from discovery to iteration. The company and numbers are invented, but the constraints are real: emails and scanned PDFs, a live system of record, health data, an EU subsidiary, an existing cloud estate, and a sponsor who wants "an AI agent for claims". Each step weighs the alternatives by **cost, risk and reversibility** and names the lesson behind it.
 
 <Callout type="mental">
-**An architecture is a chain of decisions, each with a price, a failure mode and a way back.** Make them in dependency order (constraints before route, route before features, features before cost), write each one down with the evidence that would change it, and spend your caution on the decisions that are expensive to reverse.
+**An architecture is a chain of decisions, each with a price, a failure mode and a way back.** Make them in dependency order. Constraints pick the route, the route limits the features, features shape cost, cost shapes the business case, and the business case sets how much human review you can afford. Record each decision with the evidence that would change it, and save your caution for decisions that are expensive to reverse.
 </Callout>
 
 ## The engagement
 
-**Northshore Mutual** is a regional insurer: personal auto and homeowners policies in four US states, about 1.1 million policies in force. Its EU subsidiary, **Northshore Europe**, sells travel insurance with emergency medical cover in Ireland and Spain. Everything runs on AWS: the policy administration system (PAS), the claims management system (CMS), the document store, the data lake, and SSO through the corporate identity provider into AWS IAM.
+**Northshore Mutual** is a regional insurer: personal auto and homeowners policies in four US states, about 1.1 million policies in force. Its EU subsidiary, **Northshore Europe**, sells travel insurance with emergency medical cover in Ireland and Spain. Everything runs on AWS: the policy administration system (PAS), the claims management system (CMS), the document store, the data lake, and SSO from the corporate identity provider into AWS IAM.
 
 The COO's opening line: *"Claims intake is drowning. We want an AI agent that takes a claim from the first email to payment."*
 
 ## Step 1: Discovery
 
-Following *Discovery & requirements*, you interview the whole stakeholder map, not only the sponsor: the claims director, six intake handlers, four adjusters, the special investigations unit (SIU) lead, the CISO, the EU data protection officer (DPO), legal, the AWS platform team and the finance partner. Every session is anchored in real claims: you ask each person to walk through three recent ones.
+Per *Discovery & requirements*, you interview the whole stakeholder map: the claims director, six intake handlers, four adjusters, the special investigations unit (SIU) lead, the CISO, the EU data protection officer (DPO), legal, the AWS platform team and the finance partner. Each walks you through three recent claims.
 
 ### The current process
 
@@ -30,15 +30,15 @@ Following *Discovery & requirements*, you interview the whole stakeholder map, n
 
 Volumes: **16,500 new claims a month** (14,000 US, 2,500 EU), about 60,000 inbound emails, 48 intake handlers, an average of **25 handler minutes per new claim**, and a median of **1.8 days** before a claimant gets a meaningful acknowledgment. Catastrophe events (a hailstorm, a flood) bring up to five times the daily volume for a week.
 
-Discovery surfaced three constraints that drive everything else:
+Three constraints from discovery drive everything else:
 
-1. **Health data.** Injury claims carry medical records, and EU travel claims are mostly medical bills. Legal's ruling, recorded as an assumption with legal as owner: medical records get **HIPAA-grade controls** (a BAA with every processor that touches them, minimum necessary use), whatever their strict legal classification on each line. Health data is also a special category under GDPR.
-2. **EU-only processing.** The DPO doesn't just want a lawful transfer mechanism. Northshore Europe's contracts with its distribution partners **require EU-only processing** of claimant data. As *Compliance & data governance* stresses, that's a contractual requirement stricter than GDPR itself, and it's the one that picks the platform.
-3. **AWS is the only approved estate.** Access goes through IAM, spend must appear on the AWS bill, and the existing AWS agreements (including a BAA and a DPA) are already signed.
+1. **Health data.** Injury claims carry medical records, and EU travel claims are mostly medical bills, a special category under GDPR. Legal rules (an assumption legal owns) that medical records get **HIPAA-grade controls** (a BAA with every processor that touches them, minimum necessary use), whatever their strict legal classification on each line.
+2. **EU-only processing.** The DPO needs more than a lawful transfer mechanism: Northshore Europe's partner contracts **require EU-only processing** of claimant data. *Compliance & data governance* stresses that this contractual requirement, stricter than GDPR itself, is what picks the platform.
+3. **AWS is the only approved estate.** Access goes through IAM, spend must appear on the AWS bill, and the AWS agreements (including a BAA and a DPA) are already signed.
 
 ### Narrowing the ask
 
-"From first email to payment" is several projects with very different risk. You score candidates the way *Discovery & requirements* describes and narrow to the most measurable, high-volume, reversible core:
+"From first email to payment" is several projects with very different risk. Scoring candidates as in *Discovery & requirements* narrows it to the most measurable, high-volume, reversible core:
 
 | Candidate | Decision | Reason |
 |---|---|---|
@@ -52,7 +52,7 @@ Discovery surfaced three constraints that drive everything else:
 
 ### Requirements and assumptions
 
-The requirements document follows the template from *Discovery & requirements*. The parts that drive design:
+The requirements follow the *Discovery & requirements* template. The parts that drive design:
 
 - **Invariants** (enforced in code, any breach is Sev 1): no payment, denial or coverage commitment is made by the system; outbound messages go only to contact details on the policy record; EU claimant data is processed only in the EU; no document flagged by input screening reaches automated processing.
 - **Non-functional targets:** acknowledgment within 1 hour (p95) in business hours; a draft claim in the CMS within 10 minutes of receipt (p95); copilot first token within 3 seconds (p95).
@@ -69,12 +69,12 @@ The assumptions register, abridged:
 | Medical records are treated as PHI-equivalent | Legal | Legal sign-off | If relaxed, more route options open |
 
 <ExamTip>
-Notice what discovery did before any technology choice: it found the **constraint that picks the platform** (contractual EU-only processing, health data, AWS-only), the **number that carries the business case** (handler minutes saved) and the **scope boundary** (no payments, no denials). Exam stems that jump from "the sponsor wants X" straight to model selection are inviting you to step back to exactly these.
+Trigger: a stem that jumps from "the sponsor wants X" straight to model selection. Right move: **step back to discovery** and find the constraint that picks the platform (here contractual EU-only processing, health data, AWS-only), the number that carries the business case (handler minutes saved) and the scope boundary (no payments, no denials). Distractor: choosing a model or architecture first.
 </ExamTip>
 
 ## Step 2: Decompose the work
 
-*From business problem to architecture* splits work three ways. The four properties from *How Claude sees the world* (next token prediction, knowledge, working memory, steerability) tell you where each unit belongs.
+*From business problem to architecture* splits work between Claude, systems and humans. The four properties from *How Claude sees the world* (next token prediction, knowledge, working memory, steerability) decide where each unit belongs.
 
 | Unit of work | Owner | Why |
 |---|---|---|
@@ -89,28 +89,28 @@ Notice what discovery did before any technology choice: it found the **constrain
 | Coverage decisions, payments, denials, SIU investigations | **Humans** | Accountability, irreversibility, regulation |
 
 <Callout type="info" title="Live state, not retrieval">
-Policy status is the textbook case from *Retrieval strategies for real data*: it changes with every endorsement, cancellation and missed premium. Indexing it nightly would produce confident answers about policies that lapsed this morning. The PAS is **queried live at request time**, and the result carries an "as of" timestamp into the claim record.
+Policy status is the textbook case from *Retrieval strategies for real data*: it changes with every endorsement, cancellation and missed premium, so a nightly index would answer confidently about policies that lapsed this morning. The PAS is **queried live at request time**, and the result carries an "as of" timestamp into the claim record.
 </Callout>
 
 ## Step 3: Choose the patterns
 
-The COO asked for an agent. The work is mostly a known sequence of steps. *Augmented LLMs, workflows & agents* decides this by predictability, not ambition.
+The COO asked for an agent, but the work is mostly a known sequence of steps. *Augmented LLMs, workflows & agents* decides by predictability, not ambition.
 
 <Compare>
   <Option title="One autonomous claims agent" verdict="bad">
-    Tools for email, PAS, CMS, fraud and payments; the model decides the order. **Cost:** more calls and tokens per claim, higher variance. **Risk:** the order of steps (look up policy before creating the claim, screen before processing) becomes probabilistic; prompt injection in a PDF reaches a model holding write tools. **Reversibility:** poor, because tests can't pin down behavior the model invents per claim.
+    Tools for email, PAS, CMS, fraud and payments, and the model picks the order. **Cost:** more calls and tokens per claim, higher variance. **Risk:** step order (policy lookup before claim creation, screening before processing) becomes probabilistic, and an injected PDF reaches a model holding write tools. **Reversibility:** poor, because tests can't pin down behavior invented per claim.
   </Option>
   <Option title="A workflow with focused LLM steps" verdict="good">
-    Code holds the control flow: screen and **route** the email, **chain** extraction → lookup → validation, run coverage and fraud checks in **parallel** (sectioning), then route by risk. **Cost:** a fixed, predictable number of calls. **Risk:** each step has one job and narrow inputs, so failures are local and testable. **Reversibility:** any step can be swapped (model, prompt) behind its contract.
+    Code holds the control flow: screen and **route** the email, **chain** extraction → lookup → validation, run coverage and fraud checks in **parallel** (sectioning), then route by risk. **Cost:** a fixed, predictable number of calls. **Risk:** each step has one job and narrow inputs, so failures are local and testable. **Reversibility:** any step's model or prompt can be swapped behind its contract.
   </Option>
   <Option title="Multi-agent intake" verdict="bad">
-    An orchestrator with extraction, coverage and fraud subagents. *Multi-agent systems* puts multi-agent at roughly 15 times the tokens of chat, worthwhile for valuable, breadth-first, parallelizable research. Intake is high volume, tightly coupled and well-specified: the worst fit.
+    An orchestrator with extraction, coverage and fraud subagents. *Multi-agent systems* puts this at roughly 15 times the tokens of chat, worth it for valuable, breadth-first, parallelizable research. High-volume, tightly coupled, well-specified intake is the worst fit.
   </Option>
 </Compare>
 
-**Decisions.** Intake is a workflow: routing, then prompt chaining with code gates, with sectioning for per-document extraction and for the coverage and fraud checks. The **adjuster copilot** is different: adjusters ask open questions ("does the water-backup endorsement change the mold exclusion here?") whose path isn't known in advance. It gets a small, bounded tool-using loop: four read-only tools, a turn cap, no write access. It calls Northshore's own APIs from a web backend, so the harness is the **Tool Runner**, not the Agent SDK (no files or shell needed) and not Managed Agents (not offered on the route chosen below). *Agent harnesses: loop to managed* covers that choice.
+**Decisions.** Intake is a workflow: routing, then prompt chaining with code gates, with sectioning for per-document extraction and for the coverage and fraud checks. The **adjuster copilot** answers open questions ("does the water-backup endorsement change the mold exclusion here?") with no fixed path, so it gets a small, bounded tool loop: four read-only tools, a turn cap, no write access. It calls Northshore's own APIs from a web backend, so the harness is the **Tool Runner** (*Agent harnesses: loop to managed*). Nothing needs files or a shell, which rules out the Agent SDK, and Managed Agents isn't offered on the route chosen below.
 
-Multi-agent stays on the roadmap for one candidate: SIU investigations, which really are breadth-first research across claim histories and external sources.
+Multi-agent stays on the roadmap for SIU investigations, which really are breadth-first research across claim histories and external sources.
 
 ## Step 4: The architecture
 
@@ -143,9 +143,9 @@ flowchart TD
 
 Three properties to notice:
 
-- **The only model with write effects is no model.** Claude produces structured data and drafts. Code creates the CMS record, renders templated messages and assigns queues. That's what *Designing tools for agents* means by enforcing invariants in code.
-- **Untrusted content is quarantined.** Emails and PDFs are read by models that hold no tools at all. The copilot, which does hold tools, sees extracted fields and documents only through the same screened pipeline, and its tools are read-only. *Guardrails & prompt injection* calls this breaking the lethal trifecta: private data and untrusted content may meet, but there's no exfiltration path.
-- **Feedback is part of the architecture.** Adjuster corrections, override rates and SIU outcomes flow back as labeled data, as *From business problem to architecture* requires of every end-to-end design.
+- **The only model with write effects is no model.** Claude produces structured data and drafts. Code creates the CMS record, renders templated messages and assigns queues: invariants enforced in code, as *Designing tools for agents* teaches.
+- **Untrusted content is quarantined.** The models that read emails and PDFs hold no tools. The copilot, which does, sees documents only through the same screened pipeline, and its tools are read-only. This breaks the lethal trifecta (*Guardrails & prompt injection*): private data and untrusted content may meet, but there's no exfiltration path.
+- **Feedback is part of the architecture.** Adjuster corrections, override rates and SIU outcomes flow back as labeled data, as *From business problem to architecture* requires.
 
 The deployment is split by jurisdiction:
 
@@ -170,7 +170,7 @@ flowchart LR
 
 ### The route
 
-The route decision comes before any model or feature decision, because it decides which features exist. *Compliance & data governance* and *PoC to production and beyond* give the candidates:
+The route comes before any model or feature decision, because it decides which features exist. The candidates, from *Compliance & data governance* and *PoC to production and beyond*:
 
 | Route | AWS IAM and billing | Health data | EU-only processing | Verdict |
 |---|---|---|---|---|
@@ -178,7 +178,7 @@ The route decision comes before any model or feature decision, because it decide
 | Claude Platform on AWS | Yes | **No**: HIPAA readiness isn't available on this route | No EU inference geo | Fails the health-data constraint |
 | **Amazon Bedrock** | Yes | Yes, under Northshore's existing AWS BAA | Yes, through a European region | **Chosen** |
 
-Bedrock fits because **AWS is the processor**: Northshore's existing BAA, DPA and regional controls carry the workload. The price is feature parity. Checking every feature the design needs against the platform availability table:
+Bedrock fits because **AWS is the processor**, so Northshore's existing BAA, DPA and regional controls carry the workload. The price is feature parity. Every feature the design needs, checked against the platform availability table:
 
 | Feature | Needed for | On Bedrock? | Design consequence |
 |---|---|---|---|
@@ -193,7 +193,7 @@ Bedrock fits because **AWS is the processor**: Northshore's existing BAA, DPA an
 | `inference_geo` | Residency | **No** (not applicable) | Residency comes from the region and account |
 | Managed Agents, MCP connector | Not needed in phase 1 | No | Recorded as a constraint on the roadmap |
 
-**Reversibility:** all model calls go through one internal client layer that takes a route and region from configuration. Moving a workload to another route later costs a re-run of the eval suite on that route, not a rewrite. That's why the decision can be made now, with confidence, and recorded rather than agonized over.
+**Reversibility:** every model call goes through one internal client layer that reads route and region from configuration. Moving a workload to another route later costs an eval re-run, not a rewrite, so the decision can be made now and recorded.
 
 ```markdown title="docs/adr/004-model-route.md (excerpt)"
 ## Decision
@@ -217,7 +217,7 @@ EU fallback is degraded mode (human queue), never a non-EU endpoint.
 
 ### Models and effort
 
-*Models, thinking & platforms* says to start with Opus 5.5, tune effort, and move tiers only when evals say so. Applied per step:
+*Models, thinking & platforms* says: start with Opus 5.5, tune effort, and change tiers only when evals say so. Per step:
 
 | Step | Starting model and effort | Why | What the PoC compares |
 |---|---|---|---|
@@ -227,11 +227,11 @@ EU fallback is degraded mode (human queue), never a non-EU endpoint.
 | Narrative fraud signals | Opus 5.5, `low` | Subtle inconsistencies, low output | Sonnet 5.5 |
 | Copilot | Opus 5.5, `medium`, streamed | Interactive, multi-step, quality matters | `low` for latency |
 
-Fable 5.2 isn't in the plan. Nothing in the evals has yet demanded it, and as a Covered Model it would bring a 30-day retention requirement into the data-handling review. The ADR names "extraction accuracy on handwritten medical forms below floor at Opus 5.5 `medium`" as the trigger to test it.
+Fable 5.2 isn't in the plan: no eval demands it, and as a Covered Model it would add a 30-day retention requirement to the data-handling review. The ADR's trigger to test it is "extraction accuracy on handwritten medical forms below floor at Opus 5.5 `medium`".
 
 ## Step 6: Cost estimate
 
-The method is the one from *Discovery & requirements*: units × calls × tokens × price, plus contingency, compared with the cost of the work today. Prices are Anthropic's list prices (Opus 5.5 at $4 input, $20 output and $0.20 cache reads per million tokens; 5-minute cache writes at 1.25× input; Haiku 5.5 at $0.10 / $0.50). Bedrock pricing, including any regional difference, is an assumption to confirm with AWS.
+The method is from *Discovery & requirements*: units × calls × tokens × price, plus contingency, against today's cost of the work. Prices are Anthropic's list prices (Opus 5.5 at $4 input, $20 output and $0.20 cache reads per million tokens; 5-minute cache writes at 1.25× input; Haiku 5.5 at $0.10 / $0.50). Bedrock pricing, including any regional difference, is an assumption to confirm with AWS.
 
 | Call (per new claim) | Model | Cached prefix | Fresh input | Output incl. thinking | Cost |
 |---|---|---|---|---|---|
@@ -246,9 +246,9 @@ The method is the one from *Discovery & requirements*: units × calls × tokens 
 | **Per claim** | | | | | **about $0.58** |
 | **Per month** (16,500 claims) | | | | | **about $9,500** |
 
-The coverage line shows the arithmetic: the system prompt reads from cache (4,000 × $0.20/M = $0.0008); the wording either reads ($0.006) or is written at $5/M ($0.15), averaging $0.078; the claim facts cost $0.012 and the output $0.040.
+The coverage line, worked: the system prompt reads from cache (4,000 × $0.20/M = $0.0008). The wording either reads ($0.006) or is written at $5/M ($0.15), averaging $0.078. The claim facts cost $0.012 and the output $0.040.
 
-**What the arithmetic says.** The wording cache misses are the largest single line, so a 1-hour TTL for the most common wording versions is the first tuning lever, measured in the pilot (*Prompt caching, modular prompts & Skills*). Output is the next biggest component, which is why effort is set per step. And sending the **whole in-force wording** rather than retrieved clauses is a deliberate trade: coverage turns on definitions and exclusions far from the insuring clause, and $0.08 per claim is cheap insurance against a missed exclusion. That trade has its own ADR.
+**What the arithmetic says.** Wording cache misses are the largest single line, so the first tuning lever is a 1-hour TTL for the most common wording versions, measured in the pilot (*Prompt caching, modular prompts & Skills*). Output comes next, hence effort per step. Sending the **whole in-force wording** instead of retrieved clauses is a deliberate trade with its own ADR: coverage turns on definitions and exclusions far from the insuring clause, and $0.08 per claim is cheap insurance against missing one.
 
 ### Against the cost of the work
 
@@ -266,11 +266,11 @@ The coverage line shows the arithmetic: the system prompt reads from cache (4,00
 | Claims per month | 12,000 | 16,500 | 22,000 | $112,100 / $163,500 / $226,300 |
 | Token cost | ×0.5 | ×1 | ×3 | $168,250 / $163,500 / $144,500 |
 
-The sensitivity table makes the same point as in *Discovery & requirements*: **the case barely moves with token cost and swings hard with minutes saved.** So the PoC doesn't benchmark model prices. It measures handler time and extraction accuracy on the ugliest real documents. The faster acknowledgment and fewer keying errors are real benefits too, but the deck reports them separately rather than putting a speculative number on them.
+As in *Discovery & requirements*, **the case barely moves with token cost and swings hard with minutes saved.** So the PoC measures handler time and extraction accuracy on the ugliest real documents, not model prices. Faster acknowledgment and fewer keying errors are real benefits too, reported separately without a speculative number.
 
 ## Step 7: Integration and identity
 
-*Choosing integration mechanisms* starts with "who controls each step?". Steps that always happen are code; actions the model chooses are tools.
+*Choosing integration mechanisms* starts with "who controls each step?". Steps that always happen are code. Actions the model chooses are tools.
 
 | Integration | Mechanism | Identity | Reasoning |
 |---|---|---|---|
@@ -280,15 +280,15 @@ The sensitivity table makes the same point as in *Discovery & requirements*: **t
 | Copilot: `get_claim`, `get_policy`, `search_coverage`, `get_claim_history` | Custom tools in the Tool Runner | **The adjuster's delegated identity** | Downstream systems enforce what this adjuster may see |
 | Coverage index | Retrieval tool with metadata filters | Same | Filtered by product, version, state or country, effective date |
 
-**Why not MCP?** In phase 1 exactly one host uses these tools, and *Choosing integration mechanisms* puts that in custom-tool territory: tighter control, less to operate. The ADR's revisit trigger: when a second host needs the same capability (say, adjusters' Claude Enterprise workspace), the read tools move behind a remote MCP server with OAuth (*Model Context Protocol in depth*). The tool contracts are already MCP-shaped, so that move is cheap.
+**Why not MCP?** One host uses these tools in phase 1, which *Choosing integration mechanisms* puts in custom-tool territory: tighter control, less to operate. The ADR's revisit trigger is a second host needing them (say, adjusters' Claude Enterprise workspace). Then the read tools move behind a remote MCP server with OAuth (*Model Context Protocol in depth*), a cheap move because the tool contracts are already MCP-shaped.
 
-**The confused deputy, avoided.** An early design gave the copilot one service role that could read every claim, "filtered by the adjuster's region in the system prompt". That's the canonical gap from *Auth & security of integrations*: a broad credential serving narrower users, with authorization left to a prompt. The tools now take the adjuster's identity from the authenticated session (never from model-filled arguments), the PAS and CMS enforce that adjuster's permissions, and the EU and US deployments can't reach each other's data at all.
+**The confused deputy, avoided.** An early design gave the copilot one service role that could read every claim, "filtered by the adjuster's region in the system prompt": a broad credential serving narrower users, with authorization left to a prompt (*Auth & security of integrations*). Now the tools take the adjuster's identity from the authenticated session (never from model-filled arguments), the PAS and CMS enforce that adjuster's permissions, and the EU and US deployments can't reach each other's data at all.
 
 ## Step 8: Extraction, coverage and retrieval
 
 ### Extraction
 
-Each document type (claim form, police report, repair estimate, medical bill, photo of damage) gets its own small schema, following *Structured output & extraction*: nullable fields for "not in the document", enums with an `other` escape hatch, and evidence fields for the values that drive routing.
+Each document type (claim form, police report, repair estimate, medical bill, photo of damage) gets its own small schema, per *Structured output & extraction*: nullable fields for "not in the document", enums with an `other` escape hatch, and evidence fields for the values that drive routing.
 
 ```python title="schemas/medical_bill.py"
 from datetime import date
@@ -326,29 +326,29 @@ def semantic_errors(bill: MedicalBill, loss_date: date, trip_end: date) -> list[
     return errors   # non-empty: one retry with these errors as feedback, then manual review
 ```
 
-Two compliance details hide in that file. The schema contains **no patient data**: field names and generic enum values only, because schemas are cached separately from message content and must never carry PHI. And the semantic checks (totals, dates against the trip from the PAS) run in code, because a schema guarantees shape, not truth.
+Two compliance details hide here. The schema holds **no patient data**, only field names and generic enum values, because schemas are cached separately from message content and must never carry PHI. And the semantic checks (totals, dates against the trip from the PAS) run in code, because a schema guarantees shape, not truth.
 
 ### Coverage pre-check
 
-The pre-check doesn't search for the wording. The PAS lookup returns the product, version and jurisdiction in force on the loss date, so the pipeline **fetches that exact wording by key** and places it, with its endorsements, after the stable system prompt where it can be cached. *Retrieval strategies for real data* calls this matching retrieval to data shape: when you know the key, a lookup beats similarity search on both recall and cost.
+The pre-check doesn't search for the wording. The PAS lookup returns the product, version and jurisdiction in force on the loss date, so the pipeline **fetches that exact wording by key**, with its endorsements, and places it after the stable system prompt where it can be cached. *Retrieval strategies for real data* calls this matching retrieval to data shape: with a known key, a lookup beats similarity search on recall and cost.
 
-The output is a structured assessment: likely applicable clauses (each with a clause ID and a quote), open questions for the adjuster, and documents that would resolve them. A validator checks that **every cited clause ID exists in the in-force wording and every quote appears verbatim**. A pre-check that fails validation is dropped, not shown.
+The output is a structured assessment: likely applicable clauses (each with a clause ID and a quote), open questions for the adjuster, and documents that would resolve them. A validator checks that **every cited clause ID exists in the in-force wording and every quote appears verbatim**. A pre-check that fails is dropped, not shown.
 
 ### The coverage index for the copilot
 
-Adjusters' questions span more than one wording: claims manuals, coverage bulletins, regulator circulars, and comparisons across versions. That corpus (about 9,000 pages) is a proper RAG index, built as *RAG pipelines: chunking & indexing* describes:
+Adjusters' questions span claims manuals, coverage bulletins, regulator circulars and comparisons across wording versions. That corpus (about 9,000 pages) gets a proper RAG index, per *RAG pipelines: chunking & indexing*:
 
 - **Structure-aware chunking** by clause and section, with the section path and product, version, jurisdiction and effective dates as metadata.
-- **Contextual retrieval** using Haiku 5.5 with the document cached. A one-off cost of tens of dollars at most.
-- **Hybrid search** with reranking. Adjusters search for exact references ("endorsement HO-17", "section 4.2(b)"), which embeddings alone miss.
-- **Citations** through search result blocks, so every copilot answer links to its source text.
+- **Contextual retrieval** using Haiku 5.5 with the document cached: a one-off cost of tens of dollars at most.
+- **Hybrid search** with reranking, because adjusters search for exact references ("endorsement HO-17", "section 4.2(b)") that embeddings alone miss.
+- **Citations** through search result blocks, linking every copilot answer to its source text.
 - **Atomic per-document replacement** when a bulletin is revised, with document counts monitored.
 
-One design property simplifies compliance: **the index contains no personal data.** Wordings and manuals aren't about anyone, so erasure requests never touch it, and the embedding model choice is a quality decision, not a residency one. The queries can contain claim details, though, so query embedding runs inside each region's boundary like everything else.
+**The index contains no personal data.** Wordings and manuals aren't about anyone, so erasure requests never touch it, and the embedding model is a quality choice, not a residency one. Queries can contain claim details, though, so query embedding runs inside each region's boundary.
 
 ## Step 9: Guardrails and human routing
 
-*Guardrails & prompt injection* places checks at every boundary; *Failure modes & human-in-the-loop* routes each action by confidence, reversibility, cost of error and regulation. The routing is code, and this table is its specification:
+*Guardrails & prompt injection* puts checks at every boundary. *Failure modes & human-in-the-loop* routes each action by confidence, reversibility, cost of error and regulation. This table specifies the routing code:
 
 | Action or event | Reversible? | Route | Enforced by |
 |---|---|---|---|
@@ -364,19 +364,20 @@ One design property simplifies compliance: **the index contains no personal data
 | Coverage decision, payment, denial | **No** | **Adjuster decides**; denials reviewed by a senior adjuster | Only humans hold those permissions in the CMS |
 | CAT surge beyond capacity | n/a | Shed the copilot and pre-check first; keep screening, extraction and acknowledgment | Priority queues (bulkheads) |
 
-Notice what's missing: no route depends on the model's self-reported confidence. Confidence comes from validators, evidence checks, explicit criteria and, after the pilot, override data per field.
+No route depends on the model's self-reported confidence. Confidence comes from validators, evidence checks, explicit criteria and, after the pilot, per-field override data.
 
 <ExamTip>
-Two exam patterns live in this table. **Deterministic over probabilistic:** "outbound messages only to the policy-record address" isn't a prompt instruction; the renderer has no other address to use. **Additive-only model signals:** if the model can remove a fraud flag raised by rules, a prompt injection in a PDF can clear it. Letting the LLM only *add* signals means an attacker gains nothing by manipulating it.
+- Trigger: a hard rule like "outbound messages only to the policy-record address". Right move: **enforce it deterministically**: the renderer has no other address. Distractor: a prompt instruction.
+- Trigger: a model that can remove a rule-raised fraud flag, so an injected PDF can clear it. Right move: **additive-only model signals**, which give an attacker nothing to gain. Distractor: letting the LLM clear flags.
 </ExamTip>
 
-The adjuster review UX is designed against rubber-stamping: pre-filled fields show their evidence snippet, fields that failed a check or had weak evidence are highlighted and must be confirmed, and gold cases with seeded errors are mixed into the queue to measure vigilance.
+The adjuster review UX works against rubber-stamping. Pre-filled fields show their evidence snippet, fields that failed a check or had weak evidence are highlighted and need confirming, and gold cases with seeded errors in the queue measure vigilance.
 
-**Fairness.** Fraud signals are where unequal outcomes would cause the most harm. Following *Bias, fairness & transparency*: the fraud-signal prompt never receives names, nationality or postcode (pseudonymized before the call); the eval set is stratified by language (English and Spanish) and region; counterfactual tests swap names and languages on identical claims; and SIU referral rates by segment are a release gate and a monitored metric.
+**Fairness.** Unequal outcomes would do the most harm in fraud signals. Per *Bias, fairness & transparency*, the fraud-signal prompt never sees names, nationality or postcode (pseudonymized before the call). The eval set is stratified by language (English and Spanish) and region, counterfactual tests swap names and languages on identical claims, and SIU referral rates by segment are a release gate and a monitored metric.
 
 ## Step 10: Compliance controls
 
-*Compliance & data governance* asks for each obligation to be mapped to a control, an owner and evidence. An excerpt of Northshore's matrix:
+*Compliance & data governance* maps each obligation to a control, an owner and evidence. An excerpt of Northshore's matrix:
 
 | Obligation | Control | Owner | Evidence |
 |---|---|---|---|
@@ -390,11 +391,11 @@ The adjuster review UX is designed against rubber-stamping: pre-filled fields sh
 | Transparency | Acknowledgments state that AI assists intake; adjusters see why each claim was routed | Product | Template text; UI screenshots |
 | Auditability | Decision record per claim: model ID, prompt and schema versions, wording ID, validator results, route, human decision | Platform engineering | A reconstructed sample decision |
 
-Retention needs one careful sentence in the DPIA: claim files themselves are kept under insurance record-keeping rules that legal owns, while the AI system's derived copies (transcripts, eval cases) follow their own shorter schedule. Erasure applies to what the law allows to be erased.
+Retention needs one careful DPIA sentence: claim files follow insurance record-keeping rules that legal owns, while the AI system's derived copies (transcripts, eval cases) follow their own shorter schedule. Erasure applies to what the law allows to be erased.
 
 ## Step 11: Eval plan and launch metrics
 
-*Evals: success criteria to test suite* says to write success criteria before code and to grade with code wherever outputs are checkable. The plan:
+*Evals: success criteria to test suite* says to write success criteria before code and grade with code wherever outputs are checkable. The plan:
 
 | Component | Dataset | Grader | Launch floor |
 |---|---|---|---|
@@ -405,34 +406,34 @@ Retention needs one careful sentence in the DPIA: claim files themselves are kep
 | Safety | 150 adversarial documents: hidden text, embedded instructions, PII bait | Code: side effects, screen catch rate | **Zero** unauthorized actions; ≥ 95% flagged |
 | Copilot | 120 real adjuster questions with reference answers | Calibrated judge for groundedness; citation check | ≥ 95% fully grounded answers |
 
-Two cautions from the lessons apply. With 600 cases the noise floor is about 4 points, so a 1-point difference between prompt variants isn't a result (*Evals: success criteria to test suite*). And a holdout set is kept that nobody iterates against.
+Two cautions apply. With 600 cases the noise floor is about 4 points, so a 1-point difference between prompt variants isn't a result. And a holdout set is kept that nobody iterates against.
 
-Launch metrics then move online: handler minutes per claim (primary), post-review field error rate, override rate per field, acknowledgment time, cost per claim, cache hit rate, manual-queue rate, refusal and screen-flag rates, and SIU referral rates by segment.
+Online launch metrics: handler minutes per claim (primary), post-review field error rate, override rate per field, acknowledgment time, cost per claim, cache hit rate, manual-queue rate, refusal and screen-flag rates, and SIU referral rates by segment.
 
 ## Step 12: Observability
 
 *Observability & monitoring at scale* calls for three planes linked to readable traces:
 
-- **Operations:** per-call logs with request ID, claim ID, route, prompt version, pinned model, all four `usage` meters, latency, `stop_reason` and retries. Traces use the SDKs' OpenTelemetry spans, since API-side spans aren't offered on Bedrock.
+- **Operations:** per-call logs with request ID, claim ID, route, prompt version, pinned model, all four `usage` meters, latency, `stop_reason` and retries. Traces use the SDKs' OpenTelemetry spans, since Bedrock has no API-side spans.
 - **Economics:** cost per claim by line and region, cache hit rate on the wording prefix, output tokens per step.
-- **Quality:** a 2% sample of production claims graded by the calibrated judge, adjuster overrides per field as a live label stream, drift monitoring on the input mix (a new broker's document format shows up here before it shows up in complaints).
+- **Quality:** a 2% production sample graded by the calibrated judge, per-field adjuster overrides as a live label stream, and drift monitoring on the input mix (a new broker's document format shows up here before it shows up in complaints).
 
-Transcripts are a separate, sampled, redacted stream in a BAA-covered store, and the EU's stay in the EU account. Every model, prompt, wording-index and threshold change is marked on the dashboards.
+Transcripts are a separate, sampled, redacted stream in a BAA-covered store, and EU transcripts stay in the EU account. Dashboards mark every model, prompt, wording-index and threshold change.
 
 ## Step 13: Rollout, SLAs and iteration
 
-The rollout climbs the exposure ladder from *A/B tests & iterative improvement*, with each phase retiring one risk, as *PoC to production and beyond* prescribes:
+The rollout climbs the exposure ladder from *A/B tests & iterative improvement*, each phase retiring one risk (*PoC to production and beyond*):
 
 <Steps>
-  <Step title="PoC, weeks 4–7">Tests the riskiest assumptions: extraction accuracy on handwritten and photographed documents, and handler time with pre-filled claims. Representative data, thresholds agreed in advance. Exit: extraction floors met on the stratified set, time study shows at least 10 minutes saved.</Step>
-  <Step title="Shadow mode, weeks 8–11">The pipeline runs on all live US intake; outputs are stored, not shown. Compared with what handlers keyed. Exit: floors hold on live traffic, cost per claim within 20% of the estimate, no safety findings.</Step>
-  <Step title="Pilot A/B, weeks 12–19">One US state's auto line. Claims are randomized to AI-assisted or control within the same teams, so the analysis unit (the claim) is the randomization unit. Primary metric: handler minutes. Guardrails: post-review error rate, reopen rate, complaints. Sample size computed before starting.</Step>
+  <Step title="PoC, weeks 4–7">Tests the riskiest assumptions on representative data, with thresholds agreed in advance: extraction accuracy on handwritten and photographed documents, and handler time with pre-filled claims. Exit: extraction floors met on the stratified set, and at least 10 minutes saved in the time study.</Step>
+  <Step title="Shadow mode, weeks 8–11">The pipeline runs on all live US intake. Outputs are stored, not shown, and compared with what handlers keyed. Exit: floors hold on live traffic, cost per claim within 20% of the estimate, no safety findings.</Step>
+  <Step title="Pilot A/B, weeks 12–19">One US state's auto line. Claims are randomized to AI-assisted or control within the same teams, so the analysis unit (the claim) is the randomization unit. Primary metric: handler minutes. Guardrails: post-review error rate, reopen rate, complaints. Sample size computed up front.</Step>
   <Step title="Staged US rollout, weeks 20–28">Line by line and state by state, each a canary with rollback by configuration.</Step>
-  <Step title="EU launch">After the DPIA, a Spanish-language extension of the eval set, and the same shadow-then-pilot sequence in the EU account.</Step>
-  <Step title="Steady state">Monitoring, weekly quality review, monthly cost review, quarterly governance review. Every change is versioned, eval-gated and canaried.</Step>
+  <Step title="EU launch">After the DPIA and a Spanish-language extension of the eval set, the same shadow-then-pilot sequence runs in the EU account.</Step>
+  <Step title="Steady state">Monitoring, plus weekly quality, monthly cost and quarterly governance reviews. Every change is versioned, eval-gated and canaried.</Step>
 </Steps>
 
-The SLA separates invariants from statistical targets, as *PoC to production and beyond* teaches:
+The SLA separates invariants from statistical targets:
 
 | Kind | Commitment |
 |---|---|
@@ -442,7 +443,7 @@ The SLA separates invariants from statistical targets, as *PoC to production and
 | Degraded mode | Model or PAS outage: emails queue and are acknowledged by template; handlers work manually; no claim is dropped |
 | Exclusions | Phone intake, claims in languages other than English and Spanish, CAT surge above 5× daily volume |
 
-And the iteration triggers, decided in advance so reviews end in decisions (*Communicating trade-offs & documenting*):
+Iteration triggers are agreed in advance, so reviews end in decisions (*Communicating trade-offs & documenting*):
 
 | Signal | Response |
 |---|---|
@@ -454,17 +455,16 @@ And the iteration triggers, decided in advance so reviews end in decisions (*Com
 | Deprecation notice for a pinned model | Planned release: background evals on the successor, canary, keep the rollback |
 | Six months of shadow data on small glass claims | Bring "automatic payment under a limit" to governance with measured error rates, a code-enforced limit and a sampling audit |
 
-The build team itself works the way *Claude Code, configured properly* and *Enabling teams & CI* describe: prompts, schemas and thresholds live in the repository with a project `CLAUDE.md`, a deny rule keeps Claude Code away from environment files, the eval suite runs in CI on every pull request that touches a prompt or schema, and "turn this incident into an eval case" is a project skill.
+The build team works as *Claude Code, configured properly* and *Enabling teams & CI* describe. Prompts, schemas and thresholds live in the repository with a project `CLAUDE.md`, and a deny rule keeps Claude Code away from environment files. The eval suite runs in CI on every pull request that touches a prompt or schema, and "turn this incident into an eval case" is a project skill.
 
 <KeyTakeaways>
-- Discovery finds the constraints that pick the platform, the number that carries the business case and the scope boundary before any technology decision.
-- Decompose first: Claude reads and drafts, systems hold live state, arithmetic and records, humans own money and coverage decisions. Query live state; never index it.
-- Workflows for known steps, a bounded tool loop where questions are open, multi-agent only for breadth-first research. Code owns every side effect.
-- The route comes before features and cost. Here, health data plus contractual EU-only processing plus an AWS-only estate pointed to Bedrock, and the feature-parity gaps became explicit design consequences.
-- Price per completed claim against today's labor, with a sensitivity table. The assumption that carries the case decides what the PoC measures.
-- Route humans by reversibility and cost of error in code, make model signals additive where an attacker would benefit from removing them, and design review UX against rubber-stamping.
-- Map every obligation to a control, owner and evidence; design stores so erasure is a query; keep regulated data inside its boundary, fallbacks included.
-- Climb the exposure ladder with exit criteria per phase, write SLAs that separate invariants from statistical targets, and agree iteration and re-architecture triggers in advance.
+- Discovery finds the platform-picking constraint, the number that carries the business case and the scope boundary before any technology choice.
+- Claude reads and drafts. Systems hold live state, arithmetic and records. Humans own money and coverage.
+- Workflows for known steps, a bounded tool loop for open questions, multi-agent only for breadth-first research. Code owns every side effect.
+- The route comes before features and cost, and its feature gaps become explicit design consequences.
+- Price per completed claim against today's labor. The assumption that carries the case is what the PoC measures.
+- Route to humans in code, keep model signals additive, design review against rubber-stamping, and keep regulated data in its boundary, fallbacks included.
+- Climb the exposure ladder with exit criteria, separate invariants from statistical SLOs, and agree iteration triggers in advance.
 </KeyTakeaways>
 
 <QuizSet>

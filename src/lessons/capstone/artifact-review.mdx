@@ -1,24 +1,26 @@
-The v1.1 exam guide says its scenarios present artifacts (architecture diagrams, configuration files, logs and traces, evaluation results, code) and expect you to reason from them. Its skill descriptions say the same thing in another way: identify the component that fails *first*, the *binding* constraint, the *missing* runbook element, the bias *responsible* for a disagreement. An artifact item is a short diagnosis under time pressure. You have about 1.7 minutes per item, and the artifact is most of the reading.
+The v1.1 exam guide says its scenarios present artifacts (architecture diagrams, configuration files, logs and traces, evaluation results, code) and expect you to reason from them. Its skill descriptions say the same: identify the component that fails *first*, the *binding* constraint, the *missing* runbook element, the bias *responsible* for a disagreement. Each artifact item is a short diagnosis under time pressure: about 1.7 minutes, mostly spent reading the artifact.
 
-This lesson gives you a reading method for each artifact type the exam names, plus the three D6 artifacts (ADRs, SLAs and handoff packages). Each section says what to scan first, which move finds the answer, which distractors sit next to it, and then gives you two or three artifacts to practice on. The lessons that teach the underlying material are named as you go; this one is about reading speed and precision.
+Below is a reading method for each artifact type the exam names, plus the three D6 artifacts (ADRs, SLAs and handoff packages): what to scan first, the move that finds the answer, the distractors next to it, and practice items. The underlying material lives in the lessons named along the way. This one is about reading fast and precisely.
 
 <Callout type="mental">
-**Read the artifact before the options, and name the finding in a few words before you look at them.** "Timeout after execution, client retried." "Review queue saturates at 8×." "ADR never mentions the DPO's constraint." Options are written to be plausible on their own. If you read them first, you'll evaluate each against your vague impression of the artifact. With the finding named, three options usually fall away at once, because they fix something else.
+**Read the artifact before the options, and name the finding in a few words first.** "Timeout after execution, client retried." "Review queue saturates at 8×." "ADR never mentions the DPO's constraint." Options are written to be plausible on their own, so reading them first means judging each against a vague impression. With the finding named, three options usually fall away, because they fix something else.
 </Callout>
 
 ## The method
 
 <Steps>
-  <Step title="Read the question line">"Which component fails **first**?", "What's the **root cause**?", "Which commitment **can't** be met?", "What's **missing**?" This tells you what to look for before you look.</Step>
-  <Step title="Identify the artifact and its scan order">Each type below has a short list of where problems hide. Use it instead of reading top to bottom.</Step>
+  <Step title="Read the question line">"Which component fails **first**?", "What's the **root cause**?", "Which commitment **can't** be met?", "What's **missing**?" It tells you what to look for.</Step>
+  <Step title="Identify the artifact and its scan order">Each type below lists where problems hide. Scan those instead of reading top to bottom.</Step>
   <Step title="Find the element">The first anomaly in a trace, the first component to saturate, the setting that makes the bad outcome possible, the commitment with no mechanism behind it.</Step>
   <Step title="Name it, then predict the fix category">Idempotency, least privilege, deterministic gate, re-baseline, degraded mode. Then read the options.</Step>
-  <Step title="Reject the rest with a reason">For each other option, say why it fails: it fixes a later symptom, detects instead of prevents, relies on the model complying, or uses a feature that doesn't exist on that route. The guide asks for this reasoning explicitly.</Step>
+  <Step title="Reject the rest with a reason">Say why each other option fails: it fixes a later symptom, detects instead of prevents, relies on the model complying, or uses a feature the route lacks. The guide asks for this reasoning explicitly.</Step>
 </Steps>
 
 ### Reading under time pressure
 
-Artifacts are longer than prose stems, so budget for them. Skim the artifact's *shape* first (columns, timestamps, section headings) without reading values. Then read the question line, and go back to read only the lines that bear on it: the rows of the slice in question, the steps around the first error, the one setting the invariant depends on. Most artifacts carry two or three lines of context you don't need. If the finding isn't clear after a minute, pick the option that fixes the earliest problem you can see, flag the item, and move on. A second pass with fresh eyes often finds the line you skipped.
+Artifacts are longer than prose stems, so budget for them. Skim the *shape* first (columns, timestamps, section headings) without reading values. Read the question line, then go back for only the lines that bear on it: the rows of the slice in question, the steps around the first error, the one setting the invariant depends on. Most artifacts carry two or three lines you don't need.
+
+If the finding isn't clear after a minute, pick the option that fixes the earliest problem you can see, flag the item and move on. A second pass with fresh eyes often finds the skipped line.
 
 | Question wording | What you're looking for |
 |---|---|
@@ -29,7 +31,7 @@ Artifacts are longer than prose stems, so budget for them. Skim the artifact's *
 | "most appropriate control" | The cheapest control that *guarantees* the property, not one that makes it likely |
 
 <ExamTip>
-Artifacts contain distractor material on purpose: a loud error that's a consequence, a large number that's within limits, a metric that dropped for a harmless reason. The answer is usually tied to a specific line. If you can't point at the line that justifies your choice, re-read before answering.
+Trigger: any artifact item. Right move: **tie your answer to a specific line**. If you can't point at the line that justifies it, re-read. Distractors are planted on purpose: a loud error that's a consequence, a large number that's within limits, a metric that dropped for a harmless reason.
 </ExamTip>
 
 ## Architecture diagrams
@@ -41,10 +43,10 @@ Skills: end-to-end architecture evaluation (1.2), decomposition (1.4), injection
 - **Where untrusted content enters**, and every component it reaches. Does it reach a model that holds write tools or can send data out?
 - **Who holds which credential.** Shared service accounts, admin scopes, tokens passed through.
 - **Where authorization happens.** In code at the tool boundary, or in a prompt?
-- **Capacity figures.** Rate limits, queue staffing, backend throughput. Diagrams on the exam often carry numbers next to boxes for a reason.
+- **Capacity figures.** Rate limits, queue staffing, backend throughput. Exam diagrams put numbers next to boxes for a reason.
 - **Where state lives**, and what depends on a single instance.
 
-**The move:** walk the stated condition (8× load, a new class of user, a malicious document) through the components *in path order*, and stop at the first one that breaks. For load, compute: requests per minute against the rate limit, items per hour against human review capacity, queries per second against the backend. Human review is the component teams most often forget has a capacity. For a trust change, the first failure is usually an assumption baked into the design: authorization enforced in the prompt, one credential for every user, untrusted text reaching a model with tools.
+**The move:** walk the stated condition (8× load, a new class of user, a malicious document) through the components *in path order*, and stop at the first that breaks. For load, compute requests per minute against the rate limit, items per hour against human review capacity, queries per second against the backend. Teams most often forget that human review has a capacity. Under a trust change, the first failure is usually a design assumption: authorization in the prompt, one credential for every user, untrusted text reaching a model with tools.
 
 **Distractors:** a bigger model (rarely the bottleneck), a fix to a component downstream of the first failure, and a monitoring addition when the question asks what fails.
 
@@ -58,7 +60,7 @@ Skills: end-to-end architecture evaluation (1.2), decomposition (1.4), injection
                 [review queue: 2 AP staff]
 ```
 
-Trust walk: the uploaded PDF reaches a model that holds an admin-scoped write tool and unrestricted email. That's the lethal trifecta from *Guardrails & prompt injection*, and it's the first failure under a hostile document, before any question of load. Load walk at quarter-end: two reviewers are the first capacity limit.
+Trust walk: the uploaded PDF reaches a model holding an admin-scoped write tool and unrestricted email. That's the lethal trifecta from *Guardrails & prompt injection*, the first failure under a hostile document, before load matters. Load walk at quarter-end: the two reviewers are the first capacity limit.
 
 <Quiz
   scenario="A benefits-question assistant is being sized for open enrollment, when volume is expected to reach 8× today's peak."
@@ -102,15 +104,15 @@ Skills: least privilege (3.1), Claude Code and Agent SDK configuration (7.2), pa
 
 **Scan first:**
 
-- **The permission mode and what it implies.** `bypassPermissions` approves nearly everything and ignores `allowed_tools`. `dontAsk` denies anything not pre-approved. `auto` uses a classifier and is not a human checkpoint.
+- **The permission mode.** `bypassPermissions` approves nearly everything and ignores `allowed_tools`. `dontAsk` denies anything not pre-approved. `auto` uses a classifier and is not a human checkpoint.
 - **Tool lists against the task.** Which listed tools does the task never need? Does the config *remove* tools (`disallowed_tools`) or only *approve* some (`allowed_tools`)?
 - **Hooks and their failure behavior.** A crashing hook fails open unless the matcher sets `on_failure="block"` (or `onFailure: "block"` in Claude Code settings).
-- **Where the setting lives.** A repo's `.claude/settings.json` can't enforce org policy; managed settings can.
+- **Where the setting lives.** A repo's `.claude/settings.json` can't enforce org policy. Managed settings can.
 - **Credentials inline**, model and effort pinned or defaulted, network rules.
 
 **The move:** state the invariant the scenario cares about ("read-only", "never runs outside the change window", "only approved plugins"), then find the setting that makes violating it *possible*. The fix removes that possibility.
 
-**Distractors:** a system-prompt instruction, a budget or turn cap when the problem is capability, a more capable model, and a callback that the config's auto-approvals skip. (In the Agent SDK, anything auto-approved never reaches `can_use_tool`.)
+**Distractors:** a system-prompt instruction, a budget or turn cap when the problem is capability, a more capable model, and a callback that the config's auto-approvals skip (in the Agent SDK, auto-approved calls never reach `can_use_tool`).
 
 <Quiz
   scenario="A weekly finance-reporting agent should only read files and query the data warehouse, then print a report. It runs unattended in a container that also holds deploy credentials."
@@ -156,7 +158,7 @@ Skills: production reliability controls (3.8), root-cause isolation (4.5), monit
 
 - **Timestamps and ordering.** A timeout followed by a retry, two requests in flight at once, a late completion.
 - **The first anomaly, not the loudest.** The final wrong answer is a consequence. Find the first step whose output is wrong given its inputs.
-- **What each step actually returned.** An empty result that should have been an error. A retrieved document that's the wrong version. A subagent summary that drops a failure.
+- **What each step returned.** An empty result that should have been an error, a retrieved document in the wrong version, a subagent summary that drops a failure.
 - **Repetition.** The same tool with the same arguments, again and again.
 - **Which layer retried.** The model (a new `tool_use`), the client wrapper (invisible to the model), or a queue.
 
@@ -175,7 +177,7 @@ Skills: production reliability controls (3.8), root-cause isolation (4.5), monit
 14:02:16.880  201: label L-5519 (order 88412)   ← the first request completed late
 ```
 
-The first anomaly is at 16.131: the wrapper retried a non-idempotent POST whose first attempt was still running. The model saw one call and one result, so nothing in the prompt can help. The control is an **idempotency key** derived from the order, so the API returns the original label on a repeat. *Production reliability patterns* covers the pattern.
+The first anomaly is at 16.131: the wrapper retried a non-idempotent POST while the first attempt was still running. The model saw one call and one result, so no prompt change can help. The control is an **idempotency key** derived from the order, so the API returns the original label on a repeat (*Production reliability patterns*).
 
 <Quiz
   scenario="An HR policy assistant gave an employee wrong guidance. The team pulls the trace."
@@ -246,7 +248,7 @@ Skills: coverage gaps (4.1), judge bias (4.3), experimental design (4.4), migrat
 - **The grader.** Code, judge or human, and whether the judge agrees with humans.
 - **Missing dimensions.** If a failure reached production, which dimension (groundedness, safety, latency, cost) or grading target (end state vs transcript) would have caught it?
 
-**The move:** for a comparison, discard deltas inside the noise, then apply the floors: the right configuration is usually the cheapest one that meets every stated floor. For judge disagreement, find the slice where disagreement concentrates. Concentrated on long answers points to verbosity bias, on one position to position bias, on outputs from the judge's own model to self-preference, and on a period when nothing in the system changed to judge drift. *Evals: success criteria to test suite* and *Model version migration* cover the corrections.
+**The move:** for a comparison, discard deltas inside the noise, then apply the floors: the right configuration is usually the cheapest that meets every stated floor. For judge disagreement, find where it concentrates. On long answers it points to verbosity bias, on one position to position bias, on the judge's own model's outputs to self-preference, and in a period when nothing in the system changed to judge drift. *Evals: success criteria to test suite* and *Model version migration* cover the corrections.
 
 **Distractors:** the configuration with the best quality (ignores the latency floor), the cheapest (ignores the quality floor), "add more cases graded by the same judge", and treating a delta inside the interval as a result.
 
@@ -297,7 +299,7 @@ Skills: reliability (3.8), auth posture (3.2), caching and cost (2.5, 4.6), prom
 - **Error and stop handling.** Is every `stop_reason` handled? Do tool failures return `is_error`, or an empty success?
 - **Where retries happen**, and whether the retried call has side effects.
 
-**The move:** find the line that produces the symptom in the stem. Code items are usually about one line.
+**The move:** find the line that produces the symptom in the stem. Code items usually turn on one line.
 
 **Distractors:** changes to code that isn't on the failing path, and fixes from an older API era (a temperature setting, a prefill).
 
@@ -346,13 +348,13 @@ Skill: architecture decision records (6.2).
 
 **Scan first:**
 
-- **Context**: are all stakeholder constraints there? Compare it with the scenario's list of who requires what.
+- **Context**: are all stakeholder constraints there? Compare with the scenario's list of who requires what.
 - **Options considered**: is each scored on cost, risk and reversibility, or is there one real option and two straw men?
 - **Consequences**: are downsides and residual risks listed?
 - **Claims about model behavior**: "Claude will never…", "reliably", "eliminates". Is there a measured rate with its sample and interval instead?
 - **Revisit triggers**: measurable, or missing?
 
-**The move:** find the stakeholder constraint the ADR doesn't address, or the sentence that overstates certainty. The right revision makes the trade-off and residual risk explicit: a measured rate with its uncertainty, the control that contains the failures, and a trigger that reopens the decision. The ADR-0007 template in *Communicating trade-offs & documenting* is the model.
+**The move:** find the stakeholder constraint the ADR ignores, or the sentence that overstates certainty. The right revision makes the trade-off and residual risk explicit: a measured rate with its uncertainty, the control that contains failures, and a trigger that reopens the decision. The model is the ADR-0007 template in *Communicating trade-offs & documenting*.
 
 **Distractors:** removing numbers "to avoid confusing stakeholders", adding a prompt instruction as the mitigation, switching to a more capable model "to increase certainty", and an 80-page appendix.
 
@@ -463,7 +465,7 @@ Skill: operational handoff completeness (6.3).
 | **Assumptions** | The assumptions register: what was assumed, by whom, and how it was tested |
 | **Ownership** | Who is responsible and accountable for prompts, evals, models and content (the RACI from *PoC to production and beyond*) |
 
-**The move:** the answer is the gap that would **block operation**, not the one that would be nice to fill. A missing rollback step blocks the first bad deploy. A missing credential owner blocks the first rotation. A missing style guide blocks nothing.
+**The move:** pick the gap that would **block operation**, not one that would be nice to fill. A missing rollback step blocks the first bad deploy. A missing credential owner blocks the first rotation. A missing style guide blocks nothing.
 
 **Distractors:** a more detailed architecture description, more meetings, and documentation of the build history.
 
@@ -507,7 +509,7 @@ Runbook: complete (alerts, degraded mode, rollback)` }}
 
 ## Putting it together
 
-The artifact types differ, but the reading habits repeat:
+The reading habits repeat across artifact types:
 
 | Artifact | Scan first | Typical finding | Typical distractor |
 |---|---|---|---|
@@ -521,17 +523,17 @@ The artifact types differ, but the reading habits repeat:
 | Handoff | Owners, runbook, per-route model facts | The gap that blocks operation | More documentation |
 
 <ExamTip>
-Two habits earn most of the points on artifact items. **Compute when numbers are given.** Capacity, latency sums and intervals are there to be used, and the distractor built on "it sounds like a lot" fails the arithmetic. **Prefer the fix at the first failing element.** The exam's "first", "root cause" and "binding" wording all point at the same discipline: find where the problem starts, and fix it there with a control that doesn't depend on the model's cooperation.
+Two habits earn most of the points. Trigger: numbers in the artifact, or "first", "root cause" or "binding" in the question. Right move: **compute** (capacity, latency sums and intervals are there to be used), and **fix the first failing element** with a control that doesn't depend on the model's cooperation. Distractors: the option built on "it sounds like a lot", which fails the arithmetic, and fixes aimed at later symptoms.
 </ExamTip>
 
 <KeyTakeaways>
-- Read the question line, then the artifact, and name the finding in a few words before reading the options.
-- Architecture: walk the stated load or trust condition through the components in order; the first to break is the answer. Human review queues have capacity too.
-- Config: find the setting that makes the violation possible (`bypassPermissions`, approve-only lists, fail-open hooks, repo-level policy). Remove the possibility.
-- Traces: the first anomaly, not the loudest error. Classify it: prompt, retrieval, hallucination, tool or subagent error, model mismatch. Client-side retries of side effects need idempotency keys.
-- Evals: intervals before deltas, slices before aggregates, floors before preferences. Judge disagreement points to a bias by where it concentrates.
-- ADRs: missing stakeholder constraints and overstated certainty. Revise with measured rates, residual risk, controls and triggers.
-- SLAs: every commitment needs a mechanism. Handoffs: the gap that blocks operation, usually ownership or executable runbook steps.
+- Read the question line, then the artifact, and name the finding before reading the options.
+- Architecture: walk the load or trust condition through the components in order. The first to break is the answer, and human review has capacity too.
+- Config: find the setting that makes the violation possible (`bypassPermissions`, approve-only lists, fail-open hooks, repo-level policy) and remove it.
+- Traces: classify the first anomaly, not the loudest error. Client-side retries of side effects need idempotency keys.
+- Evals: intervals before deltas, slices before aggregates, floors before preferences. Where judge disagreement concentrates names the bias.
+- ADRs: look for missing constraints and overstated certainty. SLAs: every commitment needs a mechanism.
+- Handoffs: find the gap that blocks operation, usually ownership or executable runbook steps.
 </KeyTakeaways>
 
 <QuizSet title="Mixed practice">

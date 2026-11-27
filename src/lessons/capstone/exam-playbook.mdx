@@ -1,9 +1,7 @@
-You've built the understanding. This lesson turns it into exam performance: how the exam is shaped, how to read an item so the decisive constraint jumps out, the instincts the exam rewards in each domain, the distractor patterns it reuses, and a one-sitting review sheet of the facts and numbers the course has established.
-
-Nothing here replaces the lessons. Every heuristic below compresses an argument made properly elsewhere, and on the exam you'll meet scenarios no heuristic quite fits. When that happens, fall back on the reasoning: what's the root cause, what control actually guarantees the requirement, and what's the cheapest way to get evidence?
+This lesson turns understanding into exam performance. Every heuristic below compresses an argument made properly in a lesson, and you'll meet scenarios no heuristic fits. Then fall back on the reasoning: what's the root cause, which control actually guarantees the requirement, and what's the cheapest way to get evidence?
 
 <Callout type="mental">
-**The right answer is what a careful senior architect would defend in a design review:** it addresses the root cause named in the stem, uses the cheapest control that actually *guarantees* what must hold, measures before changing things, and keeps humans where mistakes are irreversible. Distractors are usually real practices applied to the wrong problem, at the wrong time, or with the wrong strength.
+**The right answer is what a careful senior architect would defend in a design review.** It addresses the root cause named in the stem, uses the cheapest control that *guarantees* what must hold, measures before changing things, and keeps humans where mistakes are irreversible. Distractors are usually real practices applied to the wrong problem, at the wrong time or with the wrong strength.
 </Callout>
 
 ## The exam
@@ -25,7 +23,7 @@ This course targets the **v1.1 exam guide** (Version 1.1, effective 7 December 2
 
 The guide applies by test date. An exam taken through 6 December 2026 uses the old blueprint (63 items, v1.0 weights).
 
-The domain weights translate into roughly these counts. The counts are our arithmetic, not official figures:
+The domain weights translate into roughly these counts (our arithmetic, not official figures):
 
 | Domain | Weight | v1.0 | ≈ scored (of 60) | ≈ all items (of 70) |
 |---|---|---|---|---|
@@ -37,7 +35,7 @@ The domain weights translate into roughly these counts. The counts are our arith
 | D6 Stakeholder Communication and Lifecycle Management | **7%** | 14% | 4 | 5 |
 | D7 Developer Productivity and Operational Enablement | 8% | 7% | 5 | 5 |
 
-What this means for study time. D1, D3 and D4 are 56% of the exam, and many items cross domains: a route question is also a compliance question, a cost question is also an eval question. D6 halved, so give the lifecycle lessons a quick pass on their exam-core sections (each one marks them at the top) and spend the time on D3, D4 and D5. D4 and D5 grew, and most of the new skills sit in them.
+For study time: D1, D3 and D4 are 56% of the exam, and many items cross domains (a route question is also a compliance question, a cost question also an eval question). D6 halved, so give the lifecycle lessons a quick pass on their exam-core sections (each marks them at the top). Spend the saved time on D3, D4 and D5. D4 and D5 grew and hold most of the new skills.
 
 <Callout type="info" title="What changed in v1.1">
 - **Seven new skills.** Deployment surface and agent runtime (*Choosing a surface and a runtime*); reasoning effort and context lifecycle (*Context engineering* › Planning a long-running session); production reliability controls, including idempotency (*Production reliability patterns*); LLM-as-judge bias, including drift (*Evals: success criteria to test suite*); model version migration (*Model version migration*); prompt injection surface (*Guardrails & prompt injection* › Mapping the injection surface); packaging and distributing Claude Code workflows (*Enabling teams & CI*).
@@ -48,34 +46,34 @@ What this means for study time. D1, D3 and D4 are 56% of the exam, and many item
 
 ## Time and reading strategy
 
-At 120 minutes for 70 items you have about **1.7 minutes per item**. The 10 unscored items look like the rest, so treat every item as scored. Artifact items take longer than short scenarios, so bank time on the quick ones.
+120 minutes for 70 items is about **1.7 minutes per item**. The 10 unscored items look like the rest, so treat every item as scored. Bank time on short scenarios for the slower artifact items.
 
-- **First pass, about 85 minutes.** Answer everything you can. If an item is still open after about 2½ minutes, pick your best current answer, flag it if the interface lets you, and move on.
-- **Second pass, about 25 minutes.** Return to flagged items. Fresh eyes often spot the line in the artifact you skipped.
-- **Last 10 minutes.** Check that every item has an answer and that every multiple-response item has exactly the number of selections it asks for. Unless the guide says otherwise, a blank scores the same as a wrong answer, so never leave one blank.
+- **First pass, about 85 minutes.** Answer everything you can. If an item is still open after about 2½ minutes, pick your best answer, flag it if the interface allows, and move on.
+- **Second pass, about 25 minutes.** Revisit flagged items. Fresh eyes often spot the artifact line you skipped.
+- **Last 10 minutes.** Check that every item has an answer and every multiple-response item has exactly the requested number of selections. Unless the guide says otherwise, a blank scores the same as a wrong answer, so never leave one.
 
 ### Reading an item
 
 <Steps>
   <Step title="Read the question line first">"What should the team do **first**?", "which component **fails first**", "the **most appropriate** control", "what's **missing**", "which **two**". The question decides what kind of answer wins: a first step, a guarantee, a design, a gap, a pair.</Step>
-  <Step title="Read the artifact, if there is one">Skim its shape (columns, timestamps, headings), then read only the lines the question points at. Find the **first failing element** or the **binding constraint**: the earliest wrong step in a trace, the setting that makes the bad outcome possible, the commitment with no mechanism, the slice that regressed. *Reading the artifact* has a scan order for each artifact type.</Step>
+  <Step title="Read the artifact, if there is one">Skim its shape (columns, timestamps, headings), then read only the lines the question points at. Find the **first failing element** or the **binding constraint**: the earliest wrong step in a trace, the setting that makes the bad outcome possible, the commitment with no mechanism, the slice that regressed. *Reading the artifact* gives a scan order per type.</Step>
   <Step title="Find the decisive constraint in the stem">Usually one phrase does the work: "must never", "inside our cloud boundary", "PHI", "a developer is waiting", "after a document refresh", "nobody reads the results until morning", "the model and prompt are unchanged". Underline it mentally.</Step>
   <Step title="Name the root cause before reading the options">Say it in a few words: "grounding failure", "prefix changed", "retry after the effect", "over-privileged credential", "wrong tier for the SLA". Then look for the option that addresses *that*.</Step>
-  <Step title="Eliminate, with a reason for each">Strike options that ignore the constraint, rely on a feature that doesn't exist on that route, detect after the fact when the stem asks for prevention, or answer a different question. The v1.1 skills ask why each rejected alternative fails, so say it for each one.</Step>
+  <Step title="Eliminate, with a reason for each">Strike options that ignore the constraint, rely on a feature the route lacks, detect after the fact when the stem asks for prevention, or answer a different question. The v1.1 skills ask why each rejected alternative fails, so say it each time.</Step>
   <Step title="Choose between the survivors on strength and cost">If two options both work, prefer the one that guarantees rather than encourages, fixes the cause rather than the symptom, and costs less to try first.</Step>
 </Steps>
 
 ### Multiple-response items
 
-The item tells you how many to select. Treat each option as a separate true-or-false statement about the scenario rather than looking for a pair that "goes together". Two warning signs: two options that say the same thing in different words (usually at most one is right, or both are wrong), and an option that's correct in general but doesn't apply to *this* scenario. Assume no partial credit and make each selection earn its place.
+The item says how many to select. Judge each option as a separate true-or-false statement about the scenario instead of hunting for a pair that "goes together". Two warning signs: two options that say the same thing in different words (usually at most one is right, or both are wrong), and an option that's true in general but doesn't apply to *this* scenario. Assume no partial credit, so each selection must earn its place.
 
 ### "First", "best" and "most"
 
-"First" means the cheapest step that discriminates between causes or fixes the root cause: read the transcript, check the retrieval, fix the tool description, run the eval. "Best long-term" may be a bigger change. "Most reliable" means the control with the strongest guarantee, even if it's less convenient. Answer the question that was asked, not the one you'd have preferred.
+"First" means the cheapest step that discriminates between causes or fixes the root cause: read the transcript, check the retrieval, fix the tool description, run the eval. "Best long-term" may be a bigger change. "Most reliable" means the strongest guarantee, even if less convenient. Answer the question asked, not the one you'd prefer.
 
 ## Heuristics by domain
 
-Each table pairs a cue you'll see in a stem or artifact with the instinct the exam rewards and the distractor that usually sits beside it. Rows marked **(new)** cover the seven skills added in v1.1.
+Each table pairs a cue in a stem or artifact with the instinct the exam rewards and the distractor usually beside it. Rows marked **(new)** cover the seven skills added in v1.1.
 
 ### D1 Solution design and architecture
 
@@ -219,22 +217,22 @@ D6 is now three artifact-review skills: unsupportable commitments, ADRs and hand
 
 ## Distractor patterns
 
-The exam reuses a small set of wrong-answer shapes. Recognizing the shape is often faster than evaluating the content.
+The exam reuses a few wrong-answer shapes, and recognizing the shape is often faster than evaluating the content.
 
 | Pattern | What it looks like | Why it loses | When it's actually right |
 |---|---|---|---|
-| **Prompt harder** | "Add IMPORTANT", "repeat the rule at the end", "tell it not to hallucinate" | Probabilistic; doesn't touch the cause or guarantee an invariant | As an extra layer next to a real control, or when the actual cause is an unclear prompt |
+| **Prompt harder** | "Add IMPORTANT", "repeat the rule at the end", "tell it not to hallucinate" | Probabilistic; doesn't touch the cause or guarantee an invariant | As an extra layer beside a real control, or when the cause really is an unclear prompt |
 | **Bigger model** | "Switch to Fable 5.2", "use the most capable model" | No model knows what isn't in its context; doesn't fix retrieval, tools, permissions or protocol bugs | When evals show a capability gap after cheaper levers (effort, context, descriptions) are exhausted |
 | **Add another agent** | A supervisor, verifier, router or "second opinion" agent | More cost and latency, correlated errors, detection after the fact | Genuinely parallel breadth-first work, or an evaluator with explicit criteria |
 | **Self-reported confidence** | "Escalate below 0.7", "ask it to double-check" | Poorly calibrated; the same model grading itself | As one input among calibrated signals |
 | **Over-engineering first** | A classifier, routing layer, fine-tune or new service as the first step | Skips the cheap root-cause fix (descriptions, criteria, schema) | After the cheap fix is tried and measured |
 | **Plausible but nonexistent** | `temperature: 0`, assistant prefill, `budget_tokens`, forced `tool_choice` on current models, an `"eu"` inference geo, a cache-TTL flag that "fixes" a deploy regression | The feature is legacy, rejected, or doesn't exist | Never on current models |
-| **Availability, not ordering** | "Give the agent a verification tool", "make the check available" | Making a step possible doesn't make it happen first | When the stem's problem really is a missing capability rather than a missing order |
+| **Availability, not ordering** | "Give the agent a verification tool", "make the check available" | Making a step possible doesn't make it happen first | When the problem really is a missing capability, not a missing order |
 | **Detect instead of prevent** | "Log all calls", "review weekly", "alert on violations" | The harm has already happened | As the monitoring layer beside a preventive control |
 | **Persistence instead of load** | "Raise retries", "retry indefinitely", "increase the timeout" | Treats a capacity or design problem as bad luck | For transient transport errors, with backoff and a budget |
 | **Right tool, wrong context** | Batches for a waiting user, tool search for 6 tools, multi-agent for a coupled task, RAG for an 80-page static corpus | The tool's trade-off doesn't match the scenario's constraint | In the context the tool was built for |
 | **The extremes** | Log everything or nothing; a human on every step or on none | Ignores the risk-based middle | Rarely |
-| **Adjacent control** | ZDR for a residency clause, retries for duplicate effects, a bigger judge for a biased judge, redaction for tenant isolation | Real controls that answer a different question than the stem asks | When the stem's question is the one that control answers |
+| **Adjacent control** | ZDR for a residency clause, retries for duplicate effects, a bigger judge for a biased judge, redaction for tenant isolation | Real controls that answer a different question from the stem's | When the stem asks the question that control answers |
 | **Over-gating** | An approval gate on every step "to be safe" | Stalls acceptable-risk paths and trains reviewers to rubber-stamp | When every step is irreversible or regulated |
 | **Wait for certainty** | "Delay until complete data exists", "more analysis" | Cheap, reversible decisions should be made and revisited | When the decision is irreversible and the missing data is obtainable |
 
@@ -245,12 +243,12 @@ Two worked examples of reading the shape:
 **"After connecting eight MCP servers, cost rose and tool selection got worse."** Options: (a) a system prompt listing when to use each server, (b) a bigger model, (c) scope tools per role and use tool search with deferred loading, (d) annotate dangerous tools as destructive. (a) adds tokens to a token problem, (b) doesn't remove ambiguity, (d) confuses a hint with a control. (c) addresses both the cost and the confusion.
 
 <ExamTip>
-When two options both seem right, ask which one would still hold if the model misbehaved. The answer that works *regardless* of model behavior (a removed tool, a precondition in code, a delegated credential, a region boundary) usually beats the one that works *if* the model cooperates.
+Trigger: two options both seem right. Right move: **pick the one that still holds if the model misbehaves**: a removed tool, a precondition in code, a delegated credential, a region boundary. Distractor: the option that works only *if* the model cooperates.
 </ExamTip>
 
 ## The v1.1 sample questions
 
-The v1.1 guide replaced all three v1.0 samples. Each one tests the move this playbook keeps returning to: find the binding constraint or the failing layer, pick the control that fixes it there, and know why each alternative fails. Paraphrased:
+The v1.1 guide replaced all three v1.0 samples. Each tests the move this playbook keeps returning to: find the binding constraint or failing layer, fix it there, and know why each alternative fails. Paraphrased:
 
 | Sample | The situation | Answer | Why the others fail | Lesson |
 |---|---|---|---|---|
@@ -260,7 +258,7 @@ The v1.1 guide replaced all three v1.0 samples. Each one tests the move this pla
 
 ## Last-day review sheet
 
-Facts and numbers established in the lessons. They change with the platform, so treat them as true for November 2026.
+Facts and numbers from the lessons. They change with the platform, so treat them as true for November 2026.
 
 ### Models and the Messages API
 
@@ -368,11 +366,11 @@ Facts and numbers established in the lessons. They change with the platform, so 
 | Cost baseline | About $13 per developer per active day on average |
 
 <KeyTakeaways>
-- This course targets the v1.1 guide (effective 7 December 2026): 70 items (60 scored, 10 unscored and unidentified) in 120 minutes, about 1.7 minutes each, pass at 720. Answer everything, flag and move on after about 2½ minutes, and check selection counts.
+- v1.1 (effective 7 December 2026): 70 items (10 unscored, unidentified) in 120 minutes, pass at 720. Answer everything, move on after about 2½ minutes, and check selection counts.
 - Weights: D3 21%, D1 18%, D4 17%, D5 16%, D2 13%, D7 8%, D6 7%. Spend the time D6 lost on D3, D4 and D5.
-- Read the question line first, then the artifact: find the first failing element or the binding constraint, name the root cause, then eliminate each other option with a reason.
-- The rewarded instincts: least privilege, deterministic controls for invariants, root cause first and cheapest effective fix, evals before changes, caching stable prefixes, tier matched to the SLA, retrieval before model when grounding fails, idempotency where effects repeat, humans routed by risk and reversibility, and residual risk stated as a measurement.
-- Recognize the distractor shapes: prompt harder, bigger model, another agent, self-reported confidence, over-engineering first, nonexistent features, availability without ordering, detection instead of prevention, retrying harder, the adjacent control, over-gating, right tool in the wrong context.
+- Read the question line, then the artifact. Name the first failing element or binding constraint, then eliminate each other option with a reason.
+- Rewarded instincts: least privilege, deterministic controls for invariants, cheapest root-cause fix first, evals before changes, retrieval before model when grounding fails, idempotency where effects repeat, humans routed by risk and reversibility.
+- Distractor shapes: prompt harder, bigger model, another agent, self-reported confidence, over-engineering, nonexistent features, availability without ordering, detection over prevention, retrying harder, adjacent controls, over-gating, right tool in the wrong context.
 - When two answers both work, pick the one that holds even if the model misbehaves.
 </KeyTakeaways>
 
